@@ -251,19 +251,31 @@ export function DownloadsSection() {
                   }}
                 >
                   <a
-                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.0/native-music-player-v0.1.0-windows-x64.exe"
+                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-windows-x64.exe"
                     className="btn-primary"
                     rel="noopener noreferrer"
                   >
                     <Download size={14} aria-hidden="true" />
                     <span>
                       {lang === 'de'
-                        ? 'Windows x64 (.exe) laden — v0.1.0'
-                        : 'Download Windows x64 (.exe) — v0.1.0'}
+                        ? 'Windows x64 (.exe) laden — v0.1.1'
+                        : 'Download Windows x64 (.exe) — v0.1.1'}
                     </span>
                   </a>
                   <a
-                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.0/SHA256SUMS.txt"
+                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-android-arm64.apk"
+                    className="btn-secondary"
+                    rel="noopener noreferrer"
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>
+                      {lang === 'de'
+                        ? 'Android arm64 (.apk) — v0.1.1'
+                        : 'Download Android arm64 (.apk) — v0.1.1'}
+                    </span>
+                  </a>
+                  <a
+                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/SHA256SUMS.txt"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="btn-secondary"
