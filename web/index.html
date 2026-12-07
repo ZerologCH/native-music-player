@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en" class="dark" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZeroLog Native Music Player — MIT Rust Desktop Player</title>
+    <meta
+      name="description"
+      content="MIT-licensed native Rust desktop music player for Windows 11 x64 and Linux x64 built with egui, wgpu, and Symphonia. Includes an interactive local Web Audio preview, multi-provider feasibility matrix, ADRs, and build instructions."
+    />
+    <meta name="robots" content="index,follow" />
+    <meta name="theme-color" content="#09090B" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F7F7F5" media="(prefers-color-scheme: light)" />
+    <link rel="canonical" href="https://zerolog.ch/music-player/" />
+    <link rel="alternate" hreflang="en" href="https://zerolog.ch/music-player/" />
+    <link rel="alternate" hreflang="de-CH" href="https://zerolog.ch/music-player/?lang=de" />
+    <link rel="alternate" hreflang="x-default" href="https://zerolog.ch/music-player/" />
+    <link rel="icon" href="./assets/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./assets/icon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="./assets/icon-16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link
+      rel="preload"
+      href="./assets/fonts/barlow-600-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ZeroLog Native Music Player" />
+    <meta property="og:title" content="ZeroLog Native Music Player — MIT Rust Desktop Player" />
+    <meta
+      property="og:description"
+      content="Native MIT-licensed Rust desktop music player for Windows 11 x64 and Linux x64 built with egui, wgpu, and Symphonia. Switch between Library, Discovery, and Classic layouts with zero telemetry."
+    />
+    <meta property="og:url" content="https://zerolog.ch/music-player/" />
+    <meta property="og:image" content="https://zerolog.ch/music-player/assets/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="ZeroLog Native Music Player interface preview" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ZeroLog Native Music Player — MIT Rust Desktop Player" />
+    <meta
+      name="twitter:description"
+      content="Native MIT-licensed Rust desktop music player for Windows 11 x64 and Linux x64 built with egui, wgpu, and Symphonia. Three layouts, honest provider policy matrix, zero telemetry."
+    />
+    <meta name="twitter:image" content="https://zerolog.ch/music-player/assets/og-image.png" />
+    <meta name="twitter:image:alt" content="ZeroLog Native Music Player interface preview" />
+    <script src="./theme-init.js"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "ZeroLog Native Music Player",
+        "url": "https://zerolog.ch/music-player/",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Windows 11 x64, Linux x64, Modern Web Browser (Local Preview)",
+        "isAccessibleForFree": true,
+        "license": "https://opensource.org/license/mit",
+        "description": "MIT-licensed native Rust desktop music player for Windows 11 x64 and Linux x64 built with egui/eframe, wgpu (iGPU-preferred), and Symphonia. Includes an interactive local Web Audio preview, multi-provider feasibility matrix, Architecture Decision Records, and zero telemetry.",
+        "publisher": {
+          "@type": "Organization",
+          "name": "ZeroLog",
+          "url": "https://zerolog.ch"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root">
+      <main>
+        <h1>ZeroLog Native Music Player</h1>
+        <p>
+          MIT-licensed Rust desktop music player built with egui, wgpu, and Symphonia. Zero
+          telemetry, strict provider isolation, and switchable Library, Discovery, and Classic
+          layouts.
+        </p>
+        <nav aria-label="Primary links">
+          <a href="https://zerolog.ch/public-good">ZeroLog Public Good</a>
+          <a href="https://github.com/ZerologCH/native-music-player">GitHub Repository (MIT)</a>
+        </nav>
+      </main>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

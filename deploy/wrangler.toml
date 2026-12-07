@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 ZeroLog (https://zerolog.ch)
+# Cloudflare Pages static deployment config for ZeroLog Native Music Player
+# Deploy with: wrangler pages deploy ../web/dist --project-name zerolog-music-player
+name = "zerolog-music-player"
+compatibility_date = "2026-12-07"
+pages_build_output_dir = "../web/dist"

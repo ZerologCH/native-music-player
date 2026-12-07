@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/desktop",
+    "crates/core",
+    "crates/gpu",
+    "crates/audio",
+    "crates/storage",
+    "crates/auth",
+    "crates/platform",
+    "crates/providers",
+    "crates/ui",
+    "crates/test-support",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["ZeroLog Public Good <info@zerolog.ch>"]
+repository = "https://github.com/ZerologCH/native-music-player"
+homepage = "https://zerolog.ch/music-player/"
+description = "Fast, native, MIT-licensed Rust desktop music player built with egui/eframe, wgpu (iGPU-preferred), and Symphonia."
+
+[workspace.dependencies]
+nmp-core = { path = "crates/core" }
+nmp-gpu = { path = "crates/gpu" }
+nmp-audio = { path = "crates/audio" }
+nmp-storage = { path = "crates/storage" }
+nmp-auth = { path = "crates/auth" }
+nmp-platform = { path = "crates/platform" }
+nmp-providers = { path = "crates/providers", default-features = false }
+nmp-ui = { path = "crates/ui" }
+nmp-test-support = { path = "crates/test-support" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.31.1"
+egui-wgpu = "0.31.1"
+futures = "0.3"
+keyring = "3.6"
+md-5 = "0.10"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+symphonia = { version = "0.5.4", default-features = false, features = ["flac", "mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm", "opt-simd"] }
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+walkdir = "2.5"
+wgpu = "24.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

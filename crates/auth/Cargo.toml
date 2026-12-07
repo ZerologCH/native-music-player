@@ -1,0 +1,28 @@
+[package]
+name = "nmp-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Security-first OAuth 2.0 + PKCE (RFC 7636/8252), secret redaction, and namespaced token storage for ZeroLog Native Music Player."
+
+[features]
+default = []
+os-keyring = ["dep:keyring"]
+
+[dependencies]
+nmp-core = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+url = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+keyring = { workspace = true, optional = true }

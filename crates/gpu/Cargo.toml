@@ -1,0 +1,19 @@
+[package]
+name = "nmp-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "iGPU-preferred wgpu adapter selection, bounded RGBA8 texture LRU cache, and render-on-demand repaint policy for ZeroLog Native Music Player."
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

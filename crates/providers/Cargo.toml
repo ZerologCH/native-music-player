@@ -1,0 +1,38 @@
+[package]
+name = "nmp-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core music provider trait, pagination/error types, static ProviderRegistry, and provider implementations for native-music-player."
+
+[features]
+default = ["multi-service"]
+multi-service = []
+spotify-standalone = []
+spotify-approved-combined = []
+
+[dependencies]
+nmp-core = { workspace = true }
+nmp-auth = { workspace = true }
+nmp-audio = { workspace = true }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+md-5 = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+nmp-test-support = { workspace = true }
+tempfile = { workspace = true }

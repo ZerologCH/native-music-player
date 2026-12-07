@@ -1,0 +1,17 @@
+[package]
+name = "nmp-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Deterministic fixtures, synthetic MIT-clean WAV audio generation, and fault-injecting mock HTTP server for ZeroLog Native Music Player tests."
+
+[dependencies]
+nmp-core = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }

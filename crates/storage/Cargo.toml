@@ -1,0 +1,23 @@
+[package]
+name = "nmp-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SQLite storage, transactional migrations, settings, playback session persistence, and policy-aware cover cache for ZeroLog Native Music Player."
+
+[dependencies]
+nmp-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

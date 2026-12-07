@@ -1,0 +1,45 @@
+[package]
+name = "native-music-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "native-music-player"
+path = "src/main.rs"
+
+[features]
+default = ["multi-service"]
+multi-service = ["nmp-providers/multi-service"]
+spotify-standalone = ["nmp-providers/spotify-standalone"]
+spotify-approved-combined = ["nmp-providers/spotify-approved-combined"]
+cpal-output = ["nmp-audio/cpal-output"]
+os-keyring = ["nmp-auth/os-keyring"]
+
+[dependencies]
+nmp-core = { workspace = true }
+nmp-gpu = { workspace = true }
+nmp-audio = { workspace = true }
+nmp-storage = { workspace = true }
+nmp-auth = { workspace = true }
+nmp-platform = { workspace = true }
+nmp-providers = { workspace = true, default-features = false }
+nmp-ui = { workspace = true }
+nmp-test-support = { workspace = true }
+
+eframe = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+wgpu = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

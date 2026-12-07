@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust-check-and-test:
+    name: Rust (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (multi-service default profile)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace (multi-service profile)
+        run: cargo test --workspace --locked
+      - name: Verify Spotify standalone profile compiles cleanly
+        run: cargo check -p nmp-providers --no-default-features --features spotify-standalone
+      - name: Verify combined multi-service + spotify-standalone fails closed without approval
+        run: |
+          if cargo check -p nmp-providers --features multi-service,spotify-standalone 2>/dev/null; then
+            echo "ERROR: combined multi-service + spotify-standalone MUST fail without spotify-approved-combined"
+            exit 1
+          fi
+          echo "Policy gate compile-time rejection verified."
+      - name: Release build (locked)
+        run: cargo build --release --locked -p native-music-player
+      - name: Run deterministic diagnostics, capabilities & 10k benchmark
+        run: |
+          ./target/release/native-music-player --diagnostics
+          ./target/release/native-music-player --print-capabilities
+          ./target/release/native-music-player --bench-10k
+
+  rust-windows:
+    name: Rust (Windows 11 x64 Primary Target)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows binary with WASAPI (cpal-output) and OS keyring
+        run: cargo build --release --locked -p native-music-player --features cpal-output,os-keyring
+      - name: Run Windows capability & 10k benchmark gate
+        run: |
+          .\target\release\native-music-player.exe --print-capabilities
+          .\target\release\native-music-player.exe --bench-10k
+
+  web-build-and-test:
+    name: Public Good Web App
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Generate CycloneDX SBOM
+        working-directory: .
+        run: node sbom/generate-sbom.mjs

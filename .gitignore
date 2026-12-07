@@ -1,0 +1,10 @@
+/target
+/web/node_modules
+/web/dist
+/dist
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db

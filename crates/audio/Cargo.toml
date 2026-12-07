@@ -1,0 +1,29 @@
+[package]
+name = "nmp-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Audio decoding, lock-free SPSC ring buffer, 10-band EQ, ReplayGain DSP, HTTP streaming, and output backends for ZeroLog Native Music Player."
+
+[features]
+default = []
+cpal-output = ["dep:cpal"]
+
+[dependencies]
+nmp-core = { workspace = true }
+symphonia = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+url = { workspace = true }
+bytes = { workspace = true }
+cpal = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
