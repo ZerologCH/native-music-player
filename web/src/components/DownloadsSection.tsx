@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
   ExternalLink,
   Film,
   Image as ImageIcon,
@@ -239,6 +240,39 @@ export function DownloadsSection() {
               </div>
 
               <p className="platform-card-notes">{platform.packaging[lang]}</p>
+              {platform.tier === 'primary' ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 'var(--s2)',
+                    marginTop: 'var(--s1)',
+                  }}
+                >
+                  <a
+                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.0/native-music-player-v0.1.0-windows-x64.exe"
+                    className="btn-primary"
+                    rel="noopener noreferrer"
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>
+                      {lang === 'de'
+                        ? 'Windows x64 (.exe) laden — v0.1.0'
+                        : 'Download Windows x64 (.exe) — v0.1.0'}
+                    </span>
+                  </a>
+                  <a
+                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.0/SHA256SUMS.txt"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-secondary"
+                  >
+                    <span>SHA256SUMS</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                </div>
+              ) : null}
               <p
                 style={{
                   margin: 0,
