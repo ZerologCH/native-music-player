@@ -1,0 +1,40 @@
+[package]
+name = "native-music-player-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Android music player sharing nmp-core, nmp-audio, nmp-providers, nmp-storage, and nmp-ui."
+
+[lib]
+name = "native_music_player_android"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[features]
+default = ["multi-service", "cpal-output"]
+multi-service = ["nmp-providers/multi-service"]
+cpal-output = ["nmp-audio/cpal-output"]
+
+[dependencies]
+nmp-core = { workspace = true }
+nmp-audio = { workspace = true }
+nmp-auth = { workspace = true }
+nmp-storage = { workspace = true }
+nmp-providers = { workspace = true, default-features = false }
+nmp-ui = { workspace = true }
+
+egui = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+android-activity = { version = "0.6.0", features = ["native-activity"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { workspace = true }
