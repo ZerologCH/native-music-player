@@ -500,13 +500,7 @@ fn render_media_workspace(
     let backend = vm.active_backend();
     let account_status = vm.active_account().map(|a| a.status.clone());
 
-    render_provider_capability_banner(
-        ui,
-        vm.active_provider,
-        backend,
-        &policy,
-        account_status.as_ref(),
-    );
+    render_provider_capability_banner(ui, vm, backend, &policy, account_status.as_ref(), actions);
 
     if vm.active_section == NavSection::Local {
         ui.horizontal(|ui| {
@@ -528,14 +522,17 @@ fn render_media_workspace(
 }
 
 /// Renders an honest capability/policy banner whenever the active provider
-/// cannot perform native in-app playback (Blocked, External Only, Preview, or Remote Control).
+/// cannot perform native in-app playback (Blocked, External Only, Preview, or Remote Control),
+/// plus the explicit opt-in "Connect at your own risk (BYO yt-dlp)" control for YouTube Music.
 fn render_provider_capability_banner(
     ui: &mut egui::Ui,
-    provider: ProviderId,
+    vm: &mut AppViewModel,
     backend: PlaybackBackend,
     policy: &PolicyGate,
     account_status: Option<&AccountStatus>,
+    actions: &mut Vec<UiAction>,
 ) {
+    let provider = vm.active_provider;
     let dark_mode = ui.visuals().dark_mode;
 
     let is_blocked = backend == PlaybackBackend::Unavailable
@@ -544,6 +541,44 @@ fn render_provider_capability_banner(
 
     let is_external =
         backend == PlaybackBackend::ExternalLink || policy.status == PolicyStatus::ExternalOnly;
+
+    if provider == ProviderId::YouTubeMusic && vm.youtube_opt_in_enabled && !is_blocked {
+        Frame::new()
+            .fill(if dark_mode {
+                Color32::from_rgb(62, 40, 18)
+            } else {
+                Color32::from_rgb(254, 238, 214)
+            })
+            .stroke(Stroke::new(1.0_f32, ui.visuals().warn_fg_color))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("YouTube Music — Connected at Your Own Risk (BYO yt-dlp)")
+                            .strong()
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                    if ui.button("Disconnect").clicked() {
+                        vm.youtube_opt_in_enabled = false;
+                        actions.push(UiAction::SetYouTubeOptIn {
+                            enabled: false,
+                            risk_acknowledged: false,
+                            resolver_binary: vm.youtube_resolver_binary.clone(),
+                        });
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Using local resolver '{}' at your sole responsibility. ZeroLog bundles zero DRM/ad bypass.",
+                        vm.youtube_resolver_binary
+                    ))
+                    .small(),
+                );
+            });
+        ui.add_space(8.0);
+        return;
+    }
 
     if is_blocked {
         let (reason, adr_ref) = match account_status {
@@ -573,11 +608,36 @@ fn render_provider_capability_banner(
                 ui.label(RichText::new(reason).small());
                 ui.label(
                     RichText::new(format!(
-                        "Reference: {adr_ref}  •  Native playback disabled."
+                        "Reference: {adr_ref}  •  Native playback disabled by default."
                     ))
                     .small()
                     .monospace(),
                 );
+                if provider == ProviderId::YouTubeMusic {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Local resolver binary:").small());
+                        ui.text_edit_singleline(&mut vm.youtube_resolver_binary);
+                    });
+                    ui.checkbox(
+                        &mut vm.youtube_opt_in_risk_checked,
+                        "I understand YouTube ToS prohibits audio extraction and connect at my own risk using my local yt-dlp binary.",
+                    );
+                    let can_connect =
+                        vm.youtube_opt_in_risk_checked && !vm.youtube_resolver_binary.trim().is_empty();
+                    if ui
+                        .add_enabled(can_connect, egui::Button::new("Connect at your own risk"))
+                        .clicked()
+                    {
+                        actions.push(UiAction::SetYouTubeOptIn {
+                            enabled: true,
+                            risk_acknowledged: true,
+                            resolver_binary: vm.youtube_resolver_binary.clone(),
+                        });
+                    }
+                }
             });
         ui.add_space(8.0);
     } else if is_external {

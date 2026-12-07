@@ -668,12 +668,12 @@ export const PROVIDERS: readonly ProviderRecord[] = [
       },
     ],
     plannedPath: {
-      en: 'Official YouTube Data API metadata/playlists with OAuth PKCE where permitted, plus an explicitly approved visible official player or system-browser handoff.',
-      de: 'Offizielle YouTube-Data-API-Metadaten/Playlists mit OAuth PKCE soweit zulässig, ergänzt um einen explizit freigegebenen sichtbaren offiziellen Player oder Systembrowser-Übergabe.',
+      en: 'Default: blocked for native streaming (system-browser handoff to music.youtube.com). Optional desktop opt-in ("Connect at your own risk"): user-supplied local yt-dlp binary after explicit ToS risk acknowledgement (zero bundled extraction/DRM bypass).',
+      de: 'Standard: blockiert für natives Streaming (Systembrowser-Übergabe an music.youtube.com). Optionales Desktop-Opt-In („Auf eigene Gefahr verbinden“): nutzereigenes lokales yt-dlp-Binary nach ausdrücklicher ToS-Risikobestätigung (kein gebündelter Extraktor-/DRM-Bypass).',
     },
     gateSummary: {
-      en: 'BLOCKED for full native audio streaming. YouTube Music provides no general public native streaming API; extracting audio streams, bypassing ads/DRM, or hiding embedded players is strictly prohibited.',
-      de: 'BLOCKIERT für vollständiges natives Audiostreaming. YouTube Music bietet kein allgemeines öffentliches natives Streaming-API; Audio-Extraktion, Werbe-/DRM-Umgehung oder versteckte Embed-Player sind strikt untersagt.',
+      en: 'BLOCKED by default for native audio streaming (ADR-002). YouTube Music offers no official public native streaming API — optionally connect at your own risk in the desktop app with your own locally installed yt-dlp binary.',
+      de: 'Standardmässig BLOCKIERT für natives Audiostreaming (ADR-002). YouTube Music bietet kein öffentliches offizielles Streaming-API — optional in der Desktop-App auf eigene Gefahr mit eigenem lokalem yt-dlp-Binary verbindbar.',
     },
     authModel: {
       en: 'OAuth 2.0 Authorization Code + PKCE in system browser with minimal scopes once configured; never asks for Google passwords or reads browser cookies.',

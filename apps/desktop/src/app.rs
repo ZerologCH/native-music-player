@@ -49,6 +49,9 @@ use nmp_platform::{
     MediaPlaybackStatus, MediaSessionBridge, NoopMediaSession, SingleInstanceGuard, TrayConfig,
 };
 use nmp_providers::local::LocalProvider;
+use nmp_providers::youtube::{
+    YouTubeMusicProvider, YouTubeOptInConfig, DEFAULT_YT_RESOLVER_BINARY,
+};
 use nmp_providers::{MusicProvider, PageRequest, ProviderRegistry};
 use nmp_storage::{AppSettings, PlaybackSession, Storage};
 use nmp_ui::{
@@ -214,6 +217,7 @@ pub struct NativeMusicPlayerApp {
     storage: Storage,
     registry: ProviderRegistry,
     local_provider: Option<Arc<LocalProvider>>,
+    youtube_provider: Option<Arc<YouTubeMusicProvider>>,
     token_store: Box<dyn TokenStore>,
     media_session: Box<dyn MediaSessionBridge>,
     texture_cache: TextureCache,
@@ -357,6 +361,13 @@ impl NativeMusicPlayerApp {
         } else {
             None
         };
+        let youtube_provider = if registry.contains(ProviderId::YouTubeMusic) {
+            let yt = Arc::new(YouTubeMusicProvider::new_default());
+            registry.register(Arc::clone(&yt) as Arc<dyn MusicProvider>);
+            Some(yt)
+        } else {
+            None
+        };
 
         let initial_provider = if registry.contains(ProviderId::Local) {
             ProviderId::Local
@@ -424,6 +435,9 @@ impl NativeMusicPlayerApp {
             accounts,
             gpu_diagnostics,
             status_banner: None,
+            youtube_opt_in_enabled: false,
+            youtube_opt_in_risk_checked: false,
+            youtube_resolver_binary: DEFAULT_YT_RESOLVER_BINARY.to_string(),
         };
 
         let mut app = Self {
@@ -433,6 +447,7 @@ impl NativeMusicPlayerApp {
             storage,
             registry,
             local_provider,
+            youtube_provider,
             token_store,
             media_session,
             texture_cache,
@@ -638,6 +653,11 @@ impl NativeMusicPlayerApp {
             UiAction::ClearProviderCache(provider) => self.handle_clear_provider_cache(provider),
             UiAction::OpenExternalUrl(url) => self.handle_open_external_url(&url),
             UiAction::ScanLocalFolder => self.handle_scan_local_folder(),
+            UiAction::SetYouTubeOptIn {
+                enabled,
+                risk_acknowledged,
+                resolver_binary,
+            } => self.handle_set_youtube_opt_in(enabled, risk_acknowledged, resolver_binary),
         }
     }
 
@@ -1147,6 +1167,13 @@ impl NativeMusicPlayerApp {
                 local.clear();
             }
         }
+        if provider == ProviderId::YouTubeMusic {
+            if let Some(yt) = &self.youtube_provider {
+                yt.disable_at_own_risk();
+            }
+            self.vm.youtube_opt_in_enabled = false;
+            self.vm.youtube_opt_in_risk_checked = false;
+        }
 
         if let Err(err) = self.token_store.clear_provider(provider) {
             tracing::warn!(provider = %provider, error = %err, "failed to clear provider tokens");
@@ -1224,6 +1251,70 @@ impl NativeMusicPlayerApp {
             return;
         };
         self.scan_local_directory(&dir);
+    }
+
+    fn handle_set_youtube_opt_in(
+        &mut self,
+        enabled: bool,
+        risk_acknowledged: bool,
+        resolver_binary: String,
+    ) {
+        let Some(yt) = self.youtube_provider.as_ref().map(Arc::clone) else {
+            self.vm.status_banner =
+                Some("YouTube Music provider is not registered in this build.".to_string());
+            return;
+        };
+
+        if enabled {
+            let trimmed = resolver_binary.trim().to_string();
+            let config = YouTubeOptInConfig {
+                enabled: true,
+                risk_acknowledged,
+                resolver_binary: trimmed.clone(),
+            };
+            match yt.enable_at_own_risk(config) {
+                Ok(()) => {
+                    self.vm.youtube_opt_in_enabled = true;
+                    self.vm.youtube_opt_in_risk_checked = true;
+                    self.vm.youtube_resolver_binary = trimmed.clone();
+                    self.vm.accounts = build_provider_account_views(&self.registry, &self.storage);
+                    if self.vm.active_provider == ProviderId::YouTubeMusic {
+                        self.sync_dsp_policy_to_engine();
+                    }
+                    self.vm.status_banner = Some(format!(
+                        "YouTube Music connected at your own risk via local resolver '{trimmed}'. \
+                         ZeroLog bundles no stream extraction or DRM bypass; you assume sole ToS responsibility."
+                    ));
+                }
+                Err(err) => {
+                    self.vm.youtube_opt_in_enabled = yt.is_opt_in_enabled();
+                    self.vm.status_banner = Some(format!("YouTube Music opt-in rejected: {err}"));
+                }
+            }
+        } else {
+            yt.disable_at_own_risk();
+            self.vm.youtube_opt_in_enabled = false;
+            self.vm.youtube_opt_in_risk_checked = false;
+            if self.actor.active_provider() == ProviderId::YouTubeMusic {
+                self.last_audio_pump = None;
+                let _ = self.audio.unload();
+                self.media_session.clear();
+                let gate = self.active_policy_gate();
+                let _ = self.actor.apply_command(PlayerCommand::Stop, &gate);
+                self.actor.queue_mut().clear();
+                self.sync_view_from_actor();
+            }
+            self.vm.accounts = build_provider_account_views(&self.registry, &self.storage);
+            if self.vm.active_provider == ProviderId::YouTubeMusic {
+                self.sync_dsp_policy_to_engine();
+                self.update_provider_policy_banner();
+            } else {
+                self.vm.status_banner = Some(
+                    "YouTube Music disconnected — restored default ADR-002 blocked posture."
+                        .to_string(),
+                );
+            }
+        }
     }
 
     fn load_and_confirm_current_track(&mut self, gate: &PolicyGate, backend: PlaybackBackend) {
@@ -2045,5 +2136,50 @@ mod tests {
             app.step_ui_frame(ctx);
         });
         assert_eq!(*app.player_actor().state(), PlayerState::Playing);
+    }
+
+    #[cfg(not(all(feature = "spotify-standalone", not(feature = "multi-service"))))]
+    #[test]
+    fn youtube_opt_in_connect_at_own_risk_toggles_cleanly() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        let mut app = NativeMusicPlayerApp::new_headless(storage).expect("init headless app");
+
+        app.dispatch_action(UiAction::SwitchProvider(ProviderId::YouTubeMusic));
+        assert!(!app.view_model().youtube_opt_in_enabled);
+        assert!(!app.view_model().active_provider_can_play_in_app());
+
+        // Attempting opt-in without risk acknowledgement MUST fail closed.
+        app.dispatch_action(UiAction::SetYouTubeOptIn {
+            enabled: true,
+            risk_acknowledged: false,
+            resolver_binary: "yt-dlp".to_string(),
+        });
+        assert!(!app.view_model().youtube_opt_in_enabled);
+        assert!(!app.view_model().active_provider_can_play_in_app());
+
+        // Explicit risk acknowledgement enables BYO local yt-dlp mode while keeping DSP disabled.
+        app.dispatch_action(UiAction::SetYouTubeOptIn {
+            enabled: true,
+            risk_acknowledged: true,
+            resolver_binary: "/usr/bin/yt-dlp".to_string(),
+        });
+        assert!(app.view_model().youtube_opt_in_enabled);
+        assert_eq!(app.view_model().youtube_resolver_binary, "/usr/bin/yt-dlp");
+        assert!(app.view_model().active_provider_can_play_in_app());
+        assert!(!app.view_model().is_dsp_allowed());
+
+        // Disabling restores default ADR-002 blocked state.
+        app.dispatch_action(UiAction::SetYouTubeOptIn {
+            enabled: false,
+            risk_acknowledged: false,
+            resolver_binary: "yt-dlp".to_string(),
+        });
+        assert!(!app.view_model().youtube_opt_in_enabled);
+        assert!(!app.view_model().active_provider_can_play_in_app());
+        assert!(app
+            .view_model()
+            .status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("ADR-002")));
     }
 }

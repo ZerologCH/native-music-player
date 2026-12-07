@@ -214,3 +214,13 @@ Before implementing any live YouTube adapter, the client must explicitly select 
    - Complete Google OAuth verification and YouTube API compliance audit if distributing a shared OAuth client ID / quota extension.
    - Run live end-to-end verification in Switzerland (`CH`) with an expressly authorized test account (never production credentials in CI): PKCE login, token refresh, logout and full `Disconnect` data/credential purge, pagination, `401`/`403`/`429`/`5xx`, quota exhaustion, network drop/recovery, RMF visibility compliance (Option C), minimum 30 minutes continuous live playback (Option C), and 100 provider-switch stress tests with zero audio overlap, orphaned processes, or token leaks.
    - Maintain CI policy-gate regression tests confirming `allows_audio_cache == false`, `allows_dsp_pipeline == false`, `background_playback == false`, and `TTL <= 30 days`.
+
+### Addendum: Optional User Opt-In — Connect at Your Own Risk (BYO Local `yt-dlp`)
+
+- **Default remains fail-closed (`Blocked`):** On startup and clean installs, `YouTubeMusicProvider` remains strictly `Blocked` with zero network calls and only external browser handoff (`https://music.youtube.com/`) enabled.
+- **Explicit user opt-in:** Users who explicitly check the YouTube Terms of Service risk acknowledgement and configure their own locally installed `yt-dlp` executable (`YouTubeOptInConfig { enabled: true, risk_acknowledged: true, resolver_binary }`) may delegate search and non-DRM stream URL resolution to that external local process in the desktop app.
+- **Strict safety boundaries:**
+  - ZeroLog ships **zero** bundled stream-extraction, cipher-decryption, ad-blocking, or DRM-bypass code (never passes `--allow-unplayable-formats` or shell strings; invokes `Command::new(&binary)` with fixed argument arrays inside `spawn_blocking`).
+  - Resolved stream URLs are validated strictly as public `https://` URLs with SSRF protection (loopback, RFC1918, link-local, and embedded credentials are rejected).
+  - DSP (`eq_allowed = false`), offline audio caching (`allows_audio_cache = false`), and multi-service queue mixing remain disabled even in opt-in mode.
+  - Disconnecting immediately restores the default `ADR-002` `Blocked` posture.
