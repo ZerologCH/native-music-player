@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ch.zerolog.musicplayer"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="0.1.1">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
 
@@ -16,12 +16,12 @@
     <application
         android:label="ZeroLog Music"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false"
+        android:hasCode="true"
         android:extractNativeLibs="true"
         android:allowBackup="false">
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="ch.zerolog.musicplayer.MainActivity"
             android:label="ZeroLog Music"
             android:exported="true"
             android:launchMode="singleTask"
