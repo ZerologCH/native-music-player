@@ -35,9 +35,11 @@ ZeroLog Music (`native-music-player`, including desktop builds for Windows/Linux
 
 ---
 
-## 4. Privacy & Zero Telemetry
+## 4. Privacy, Offline Boundaries & Zero Telemetry
 
-ZeroLog Music collects **zero telemetry** and operates no ZeroLog user-tracking backend. Full details of local storage, OS-backed encrypted credentials, cache bounds, Disconnect wipes, and direct third-party connections are documented in [`PRIVACY.md`](PRIVACY.md) and published live at <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>).
+ZeroLog Music collects **zero telemetry** and operates no ZeroLog user-tracking backend. Full details of local storage, OS-backed encrypted credentials, cache bounds, Disconnect wipes, encrypted local/synthetic offline vault limits, and direct third-party connections are documented in [`PRIVACY.md`](PRIVACY.md) and published live at <https://zerolog.ch/music-player/privacy/> and <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>).
+
+Offline downloads for commercial streaming services (Spotify Conditional Downloads under Developer Terms §IV.3.2; YouTube Music under API Developer Policies §III.E.1) remain strictly **unavailable (`ApprovalRequired`)** unless and until explicit written provider authorization and approved SDK/DRM specifications are established (`docs/offline/PROVIDER_CAPABILITIES.md`). A personal Premium subscription or local encryption does not grant third-party offline rights.
 
 ---
 

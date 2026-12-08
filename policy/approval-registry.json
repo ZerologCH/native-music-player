@@ -11,6 +11,7 @@
     "email": "info@zerolog.ch",
     "legal_status": "Natural person, not entered in the commercial register; not a company. Not liable for Swiss VAT (Art. 10(2)(a) VAT Act).",
     "verified_public_urls": {
+      "music_player_privacy": "https://zerolog.ch/music-player/privacy/",
       "privacy": "https://zerolog.ch/legal#privacy",
       "privacy_redirect": "https://zerolog.ch/privacy",
       "impressum": "https://zerolog.ch/legal#impressum",
@@ -678,6 +679,121 @@
       ],
       "evidence": "All six adapters fail closed with ProviderError::Blocked / RequiresApproval and issue zero network calls.",
       "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-OFF-01",
+      "provider": "local_and_synthetic_offline",
+      "category": "offline_vault_fixtures_gates_o1_o4",
+      "editions": ["core", "multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": [],
+      "scopes": [],
+      "playback_path": "LocalOnly (Streaming AES-256-GCM ZLOF v1 vault for owner-authorized local/synthetic fixtures only; zero commercial audio)",
+      "cache_rule": "Account- and edition-scoped private vault with 0o600 atomic manifest/journal, zero plaintext temp files, excluded from transfer-* exports & cloud sync",
+      "brand_assets": ["ZeroLog Swiss Console original geometric icons; Synthetic Demo fixtures explicitly labeled"],
+      "official_doc_urls": [
+        {
+          "label": "Offline Architecture & Security/DRM Design",
+          "url": "docs/offline/ARCHITECTURE.md",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Offline Release Gates (O1-O7)",
+          "url": "docs/offline/RELEASE_GATES.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Owner-authorized local & synthetic audio only; OS keyring / Android Keystore with mock rejection; strictly unreachable from commercial provider routes",
+      "implementation_locations": [
+        "crates/music-offline/",
+        "docs/offline/ARCHITECTURE.md",
+        "docs/offline/SECURITY_AND_DRM.md",
+        "docs/offline/COUNCIL.md"
+      ],
+      "evidence": "VERIFIED WITH FIXTURES: docs/offline suite (8 docs) + crates/music-offline (20/20 tests across all 4 editions, 0 clippy warnings, 3/3 compile_error! guards) + apps/desktop lazy Downloads UI + transfer vault export blocking + --bench-offline (321-362 MiB/s AES-256-GCM, 0.16 ms first playable frame, 12.93 MiB idle, 16.61 MiB 100k steady, 45.86 MiB 100k offline manifest, 0.00% idle CPU). Gates O1-O4 verified with fixtures; physical iGPU/1 GiB VM/AT remain HARDWARE NOT TESTED.",
+      "owner": "ZeroLog Core Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-OFF-02",
+      "provider": "spotify_offline",
+      "category": "conditional_downloads_gate_o5s_o6s",
+      "editions": ["spotify-proposal", "multi-provider-gated"],
+      "endpoints": ["NONE — No public desktop download API assumed; provider-approved SDK or provider-managed route required"],
+      "scopes": ["Pending written Spotify authorization under Developer Terms §IV.3.2 / §V and Policy §III.5 / §III.11"],
+      "playback_path": "ApprovalRequired (Fail-closed — zero audio download, zero copying from official Spotify clients, zero librespot/DRM extraction)",
+      "cache_rule": "No Spotify audio cached or stored in ZeroLog vault until written Spotify authorization, approved SDK, DRM, licence lifecycle, and reporting rules are established",
+      "brand_assets": ["Subject to written Spotify approval"],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Developer Terms (§IV.3.2 Conditional Downloads & §V)",
+          "url": "https://developer.spotify.com/terms",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Developer Policy",
+          "url": "https://developer.spotify.com/policy",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Compliance Tips",
+          "url": "https://developer.spotify.com/compliance-tips",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify iOS App Remote SDK (Provider-Managed Distinction)",
+          "url": "https://github.com/spotify/ios-sdk",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Developer Terms §IV.3.2 recognizes temporary Conditional Downloads for Premium subscribers only under agreement; does NOT grant third-party desktop download rights or copying official Spotify files. App Remote SDK is mobile-only and provider-managed.",
+      "implementation_locations": [
+        "crates/music-offline/",
+        "docs/offline/PROVIDER_CAPABILITIES.md",
+        "docs/offline/RELEASE_GATES.md"
+      ],
+      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry queued pending Gate G7/O5-S.",
+      "owner": "Gian-Luca Luongo (ZeroLog) + Spotify AB",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-OFF-03",
+      "provider": "youtube_offline",
+      "category": "offline_playback_gate_o5y_o6y",
+      "editions": ["youtube-proposal", "multi-provider-gated"],
+      "endpoints": ["NONE — Written Google/YouTube partner interface or exception covering BOTH storage and offline playback required"],
+      "scopes": ["Pending written Google/YouTube partner agreement or explicit exception under YouTube API Developer Policies §III.E.1"],
+      "playback_path": "ApprovalRequired (Fail-closed — zero audiovisual caching, zero offline playback, zero background/audio-only extraction)",
+      "cache_rule": "No YouTube audiovisual bytes stored or played offline; approval to cache alone is insufficient without explicit offline playback and any needed background-audio rights",
+      "brand_assets": ["Subject to written Google/YouTube approval"],
+      "official_doc_urls": [
+        {
+          "label": "YouTube API Developer Policies (§III.E.1)",
+          "url": "https://developers.google.com/youtube/terms/developer-policies",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Terms of Service",
+          "url": "https://www.youtube.com/t/terms",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube API Audit & Quota Extension Form",
+          "url": "https://support.google.com/youtube/contact/yt_api_form",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "YouTube API Developer Policies §III.E.1 restrict storing audiovisual copies and prohibit offline playback for ordinary API clients; YouTube Premium does not grant third-party offline rights.",
+      "implementation_locations": [
+        "crates/music-offline/",
+        "docs/offline/PROVIDER_CAPABILITIES.md",
+        "docs/offline/RELEASE_GATES.md"
+      ],
+      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry queued pending Gate G7/O5-Y.",
+      "owner": "Gian-Luca Luongo (ZeroLog) + Google LLC / YouTube",
       "status": "BLOCKED",
       "review_date": "2026-12-08"
     }

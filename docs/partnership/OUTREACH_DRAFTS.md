@@ -1,14 +1,19 @@
 # ZeroLog Music — Partner Outreach Drafts (`docs/partnership/OUTREACH_DRAFTS.md`)
 
-> # DO NOT SEND — AWAITING PREFLIGHT COMPLETION & OWNER APPROVAL (GATE G7)
+> # OUTREACH DISPATCH RECORD (CONSOLIDATED INITIAL INQUIRIES SENT 2026-12-08 — GATE G4/G5/O5 REMAIN STRICTLY BLOCKED)
 >
-> **HARD STOP (GATE G7 / A11):** Neither draft below may be sent, queued, or dispatched automatically. Dispatch requires **ALL** preflight conditions below to be completed, verified, and explicitly signed off by **Gian-Luca Luongo** (`info@zerolog.ch`):
+> Both consolidated initial partnership inquiries below were dispatched via `info@zerolog.ch` on **2026-12-08** after all 6 preflight checks passed (`D1` legacy `v0.2.0` withdrawn `0` assets, `D2` PR #1 merged to `main` `a19d41cf7d65`, `D4` live `https://zerolog.ch/music-player/privacy/` `HTTP/2 200` via Deployzug 695 `bbeb42ec5`, `0` prior sends verified, Final Council `9.4/10` PASS, explicit Owner authorization by Gian-Luca Luongo). **Sending an inquiry or receiving a forwarding/support ticket is NOT provider permission — Gates `G4`, `G5`, `T5`, `O5-S`, `O5-Y`, `O6-S`, `O6-Y`, and `G8` remain strictly `BLOCKED` / `PROVIDER APPROVAL REQUIRED`.**
 >
-> - [x] **D1 — Legacy `v0.2.0` (`dd0e871`) Binary Withdrawal:** Completed 2026-12-08 (`ZeroLogMusic-v0.2.0-arm64-v8a.apk` and `ZeroLogMusic-v0.2.0-windows-x86_64.exe` deleted from GitHub Releases; `0` remaining assets, git tag `dd0e871` intact, factual containment notice published).
-> - [ ] **D2 — Hardened Remediation Merged to `main`:** Merge post-Council-R3 verified `feat/compliance-security-v021` into `main` so `https://github.com/ZerologCH/native-music-player` and `PRIVACY.md` match every statement in these drafts verbatim.
-> - [x] **D4 — Verified Operator Identity & Live Public Legal URLs:** Confirmed verbatim (`Gian-Luca Luongo`, `Dorfstrasse 77, 5430 Wettingen, Switzerland`, `info@zerolog.ch`, natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act; live URLs `https://zerolog.ch/legal#privacy`, `https://zerolog.ch/legal#impressum`, `https://zerolog.ch/music-player/`).
+> | Priority | Provider | Recipient | Timestamp (UTC) | Message-ID | Delivery / Sent Folder | Authorisation Status |
+> | :---: | --- | --- | --- | --- | :---: | :---: |
+> | 1 | **YouTube Music / Google LLC** | `ytmusic-support@google.com` | `2026-12-08T12:27:12Z` | `<a6b5843e-2b21-05c5-48dc-4955eadccf65@zerolog.ch>` | **`SENT`** (`Sent` UID 165, `0` rejected) | **`PROVIDER APPROVAL REQUIRED`** |
+> | 2 | **Spotify AB** | `office@spotify.com` | `2026-12-08T12:27:13Z` | `<c2ad4aa0-b0db-cff7-8418-8fb2f6ee3947@zerolog.ch>` | **`SENT`** (`Sent` UID 166, `0` rejected) | **`PROVIDER APPROVAL REQUIRED`** |
+>
+> - [x] **D1 — Legacy `v0.2.0` (`dd0e871`) Binary Withdrawal:** Completed 2026-12-08 (`0` remaining assets, git tag `dd0e871` intact, containment notice live).
+> - [x] **D2 — Hardened Remediation Merged to `main`:** Completed 2026-12-08 (GitHub PR #1 merged `a19d41cf7d65bf24996b94d919898953fbd89467`; `PRIVACY.md` live at `HTTP/2 200`).
+> - [x] **D4 — Verified Operator Identity & Live Public Legal URLs:** Confirmed live 2026-12-08 (`https://zerolog.ch/music-player/privacy/` `HTTP/2 200`, live `/music-player/` scrubbed via Deployzug 695 `bbeb42ec5`, verified natural-person imprint).
 > - [x] **Independent Preflight Review:** Final Council & Section 9 audit (`9.4/10` — PASS) completed on 2026-12-08; consolidated initial drafts below integrate both base client & Premium offline playback / Conditional Downloads inquiries per owner directive (`zerolog-music-offline-playback-agent-plan.md`, Section 12.3).
-> - [x] **Explicit Owner Dispatch Approval:** Owner-authorized by **Gian-Luca Luongo** (`info@zerolog.ch`) on 2026-12-08 (`zerolog-music-final-remediation-and-outreach-plan.md` & `zerolog-music-offline-playback-agent-plan.md` Section 12), conditioned on D1, D2 (`main` merged), D4 (live privacy URL), and zero prior sends.
+> - [x] **Explicit Owner Dispatch Approval:** Owner-authorized by **Gian-Luca Luongo** (`info@zerolog.ch`) on 2026-12-08 (`zerolog-music-final-remediation-and-outreach-plan.md` & `zerolog-music-offline-playback-agent-plan.md` Section 12).
 
 ---
 
@@ -25,7 +30,7 @@
 
 ## Draft 1 (Priority 1): YouTube Music / Google LLC
 
-> **STATUS:** `CONSOLIDATED INITIAL INQUIRY (SECTION 12.3) — READY FOR DISPATCH ONCE D2 IS MERGED AND /music-player/privacy/ IS LIVE`
+> **STATUS:** `SENT 2026-12-08T12:27:12Z (Message-ID: <a6b5843e-2b21-05c5-48dc-4955eadccf65@zerolog.ch>) — PROVIDER APPROVAL REQUIRED (O5-Y / G4 / G5 BLOCKED)`
 
 - **To:** `ytmusic-support@google.com` *(Request internal forwarding to YouTube Music Product Engineering / Developer Relations / Platform Partnerships; submit official Google Cloud OAuth & YouTube API Audit forms in parallel)*
 - **From:** `Gian-Luca Luongo (ZeroLog) <info@zerolog.ch>`
@@ -82,7 +87,7 @@ https://zerolog.ch/music-player/
 
 ## Draft 2 (Priority 2): Spotify AB
 
-> **STATUS:** `CONSOLIDATED INITIAL INQUIRY (SECTION 12.3) — READY FOR DISPATCH ONCE D2 IS MERGED AND /music-player/privacy/ IS LIVE`
+> **STATUS:** `SENT 2026-12-08T12:27:13Z (Message-ID: <c2ad4aa0-b0db-cff7-8418-8fb2f6ee3947@zerolog.ch>) — PROVIDER APPROVAL REQUIRED (O5-S / G4 / G5 BLOCKED)`
 
 - **To:** `office@spotify.com` *(Request internal forwarding to Spotify Developer Platform / Platform Partnerships / Developer Policy; submit via Spotify Developer Dashboard & Developer Support in parallel)*
 - **From:** `Gian-Luca Luongo (ZeroLog) <info@zerolog.ch>`

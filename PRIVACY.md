@@ -75,6 +75,12 @@ ZeroLog Music is an independent, open-source (MIT-licensed) native music player 
 ### 2.4 Curated Public Radio Streams & Optional Self-Hosted Servers
 - Playing a public HTTPS internet radio station (SRG SSR Radio Swiss Pop/Jazz/Classic, FluxFM, SomaFM) or connecting to your own self-hosted OpenSubsonic/Navidrome, Jellyfin, or Plex server sends direct HTTPS requests from your device to that broadcaster or server, exposing your IP address and HTTP user-agent to that host. Self-hosted credentials are stored exclusively in the OS keyring per `(ProviderId, AccountId)`.
 
+### 2.5 Encrypted Local Offline Vault & Platform Limitations
+- **Scope (`crates/music-offline`):** ZeroLog Music's streaming AES-256-GCM encrypted vault (`ZLOF` v1) is used **exclusively** for owner-authorized local/synthetic fixtures unless and until a commercial streaming provider grants explicit written authorization and an approved SDK/DRM specification (`docs/offline/SECURITY_AND_DRM.md`). No Spotify or YouTube Music audio bytes are downloaded, extracted, copied, or stored in ZeroLog's vault without written provider authorization.
+- **Key isolation & zero-export boundary:** Vault keys are stored exclusively in the OS keyring / Android Keystore (separated from provider OAuth tokens; mock keystores rejected in production; zero central key escrow). Vault directories are excluded from `transfer-*` metadata exports, diagnostic bundles, and cloud backup (`android:allowBackup="false"`).
+- **Account deletion & disconnect:** Logging out, disconnecting, or clearing an offline account wipes that account's vault objects, manifest entries, and vault keys while preserving unrelated user-owned local audio files on disk.
+- **Honest platform limitations:** Local encryption protects vault data at rest against casual inspection and cross-account access, but **cannot** protect against malware running with the same OS user/root privileges on a compromised device and **cannot** guarantee forensic erasure on flash/SSD media with wear leveling.
+
 ---
 
 ## 3. Data Separation Between Providers
@@ -90,6 +96,6 @@ ZeroLog Music is an independent, open-source (MIT-licensed) native music player 
 - **Operator:** Gian-Luca Luongo (ZeroLog — natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act)
 - **Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland
 - **Email:** `info@zerolog.ch`
-- **Live Public Legal URLs:** <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>) · <https://zerolog.ch/legal#impressum> (<https://zerolog.ch/impressum>) · <https://zerolog.ch/music-player/>
-- **Repository:** <https://github.com/ZerologCH/native-music-player> · <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md> *(once merged to `main`)*
+- **Live Public Legal URLs:** <https://zerolog.ch/music-player/privacy/> · <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>) · <https://zerolog.ch/legal#impressum> (<https://zerolog.ch/impressum>) · <https://zerolog.ch/music-player/>
+- **Repository:** <https://github.com/ZerologCH/native-music-player> · <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md>
 - **Related Documents:** [`LEGAL.md`](LEGAL.md) · [`TERMS.md`](TERMS.md) · [`SECURITY.md`](SECURITY.md) · [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md)
