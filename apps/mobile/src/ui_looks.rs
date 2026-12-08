@@ -7,6 +7,8 @@
 //! - Dynamic landscape-capped bottom sheets off `Order::Tooltip` with explicit Close (`×`) & `Key::Escape` / Back dismissal
 //! - All interactive touch targets >= 48x48 dp, minimum text >= 11.5 dp * font_scale, `WidgetInfo` + focus rings
 
+use std::collections::HashSet;
+
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, Id, Order, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, WidgetInfo, WidgetType,
@@ -627,7 +629,21 @@ fn render_library_home(
     render_loading_banner(app, ui, p, scale, usable_w, left_inset);
     render_provider_status_or_connect(app, ui, p, scale, usable_w, left_inset);
 
-    let shortcuts = app.build_shortcuts();
+    let raw_shortcuts = app.build_shortcuts();
+    let mut seen_pl_ids: HashSet<String> = HashSet::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+    let shortcuts: Vec<_> = raw_shortcuts
+        .into_iter()
+        .filter(|item| {
+            if let Some(ref pid) = item.playlist_id {
+                if !seen_pl_ids.insert(pid.clone()) {
+                    return false;
+                }
+            }
+            let norm_title = item.title.trim().to_ascii_lowercase();
+            seen_titles.insert(norm_title)
+        })
+        .collect();
     if !shortcuts.is_empty() {
         let cols: usize = if usable_w >= 840.0 {
             4
@@ -1386,76 +1402,85 @@ fn render_provider_status_or_connect(
             let mut do_open = false;
             ui.horizontal(|ui| {
                 ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
-                egui::Frame::new()
-                    .fill(p.surface_1)
-                    .stroke(Stroke::new(
-                        if p.is_high_contrast { 1.5_f32 } else { 1.0_f32 },
-                        if matches!(
-                            app.spotify_state,
-                            ConnectionState::Expired | ConnectionState::Denied(_)
-                        ) {
-                            badge_col
-                        } else {
-                            p.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width((cw - 28.0).max(160.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("Spotify")
-                                    .font(sfont_bold(15.5, scale))
-                                    .color(p.text_primary),
+                ui.vertical(|ui| {
+                    ui.set_width(cw);
+                    ui.set_max_width(cw);
+                    egui::Frame::new()
+                        .fill(p.surface_1)
+                        .stroke(Stroke::new(
+                            if p.is_high_contrast { 1.5_f32 } else { 1.0_f32 },
+                            if matches!(
+                                app.spotify_state,
+                                ConnectionState::Expired | ConnectionState::Denied(_)
+                            ) {
+                                badge_col
+                            } else {
+                                p.border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            let inner_w = (cw - 28.0).max(160.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            // Row 1: Provider name + Status badge
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("Spotify")
+                                        .font(sfont_bold(15.5, scale))
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(badge_text)
+                                        .font(sfont_semibold(12.0, scale))
+                                        .color(badge_col),
+                                );
+                            });
+                            vspace(ui, 6.0);
+                            // Row 2: Wrapped description text
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note)
+                                        .font(sfont_regular(12.5, scale))
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
                             );
-                            ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                            ui.label(
-                                egui::RichText::new(badge_text)
-                                    .font(sfont_semibold(12.0, scale))
-                                    .color(badge_col),
-                            );
+                            vspace(ui, 10.0);
+                            // Row 3: Wrapped Connect CTA (>= 48 dp) + manual external link pill
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                if small_pill_button(
+                                    ui,
+                                    primary_cta,
+                                    sp_acc,
+                                    sp_on,
+                                    None,
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    do_connect = true;
+                                }
+                                if small_pill_button(
+                                    ui,
+                                    "Spotify öffnen",
+                                    p.surface_2,
+                                    p.text_primary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    do_open = true;
+                                }
+                            });
                         });
-                        vspace(ui, 6.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(note)
-                                    .font(sfont_regular(12.5, scale))
-                                    .color(p.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        vspace(ui, 10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if small_pill_button(
-                                ui,
-                                primary_cta,
-                                sp_acc,
-                                sp_on,
-                                None,
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
-                            {
-                                do_connect = true;
-                            }
-                            ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                            if small_pill_button(
-                                ui,
-                                "Spotify öffnen",
-                                p.surface_2,
-                                p.text_primary,
-                                Some(p.border_stroke()),
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
-                            {
-                                do_open = true;
-                            }
-                        });
-                    });
+                });
             });
             if do_connect {
                 app.start_spotify_one_click_login();
@@ -1474,7 +1499,7 @@ fn render_provider_status_or_connect(
                 ),
                 ConnectionState::Unavailable(m) => {
                     if app.effective_youtube_client_id().is_some() {
-                        ("Bereit", p.warning, m.as_str(), "Connect YouTube Music")
+                        ("Bereit", p.warning, m.as_str(), "Connect YouTube")
                     } else {
                         (
                             "Client ID fehlt",
@@ -1489,13 +1514,13 @@ fn render_provider_status_or_connect(
                     "Abgebrochen",
                     p.text_secondary,
                     "Anmeldung abgebrochen. Erneut verbinden oder YouTube Music direkt im Browser öffnen.",
-                    "Connect YouTube Music",
+                    "Connect YouTube",
                 ),
                 _ => (
                     "Getrennt",
                     p.text_secondary,
                     "Verbinde dein YouTube-Konto per offiziellem Google OAuth 2.0 PKCE.",
-                    "Connect YouTube Music",
+                    "Connect YouTube",
                 ),
             };
             let (yt_acc, yt_on) = mode_accent(LayoutMode::Discovery, app.theme_mode);
@@ -1503,76 +1528,85 @@ fn render_provider_status_or_connect(
             let mut do_open = false;
             ui.horizontal(|ui| {
                 ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
-                egui::Frame::new()
-                    .fill(p.surface_1)
-                    .stroke(Stroke::new(
-                        if p.is_high_contrast { 1.5_f32 } else { 1.0_f32 },
-                        if matches!(
-                            app.youtube_state,
-                            ConnectionState::Expired | ConnectionState::Denied(_)
-                        ) {
-                            badge_col
-                        } else {
-                            p.border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width((cw - 28.0).max(160.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("YouTube Music")
-                                    .font(sfont_bold(15.5, scale))
-                                    .color(p.text_primary),
+                ui.vertical(|ui| {
+                    ui.set_width(cw);
+                    ui.set_max_width(cw);
+                    egui::Frame::new()
+                        .fill(p.surface_1)
+                        .stroke(Stroke::new(
+                            if p.is_high_contrast { 1.5_f32 } else { 1.0_f32 },
+                            if matches!(
+                                app.youtube_state,
+                                ConnectionState::Expired | ConnectionState::Denied(_)
+                            ) {
+                                badge_col
+                            } else {
+                                p.border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            let inner_w = (cw - 28.0).max(160.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            // Row 1: Provider name + Status badge
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("YouTube Music")
+                                        .font(sfont_bold(15.5, scale))
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(badge_text)
+                                        .font(sfont_semibold(12.0, scale))
+                                        .color(badge_col),
+                                );
+                            });
+                            vspace(ui, 6.0);
+                            // Row 2: Wrapped description text
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note)
+                                        .font(sfont_regular(12.5, scale))
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
                             );
-                            ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                            ui.label(
-                                egui::RichText::new(badge_text)
-                                    .font(sfont_semibold(12.0, scale))
-                                    .color(badge_col),
-                            );
+                            vspace(ui, 10.0);
+                            // Row 3: Wrapped Connect CTA (>= 48 dp) + manual external link pill
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                if small_pill_button(
+                                    ui,
+                                    primary_cta,
+                                    yt_acc,
+                                    yt_on,
+                                    None,
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    do_connect = true;
+                                }
+                                if small_pill_button(
+                                    ui,
+                                    "YouTube öffnen",
+                                    p.surface_2,
+                                    p.text_primary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    do_open = true;
+                                }
+                            });
                         });
-                        vspace(ui, 6.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(note)
-                                    .font(sfont_regular(12.5, scale))
-                                    .color(p.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        vspace(ui, 10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if small_pill_button(
-                                ui,
-                                primary_cta,
-                                yt_acc,
-                                yt_on,
-                                None,
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
-                            {
-                                do_connect = true;
-                            }
-                            ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                            if small_pill_button(
-                                ui,
-                                "YouTube öffnen",
-                                p.surface_2,
-                                p.text_primary,
-                                Some(p.border_stroke()),
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
-                            {
-                                do_open = true;
-                            }
-                        });
-                    });
+                });
             });
             if do_connect {
                 app.start_youtube_one_click_login();
@@ -1635,7 +1669,11 @@ fn render_playlists_carousel(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
+                let mut seen_pl_ids: HashSet<&str> = HashSet::new();
                 for (idx, pl) in playlists.iter().enumerate().take(24) {
+                    if !seen_pl_ids.insert(pl.id.opaque_id.as_str()) {
+                        continue;
+                    }
                     let cw = 148.0;
                     let ch = (198.0 + (scale - 1.0).max(0.0) * 24.0).min(230.0);
                     let (rect, resp) = ui.allocate_exact_size(vec2(cw, ch), Sense::click());

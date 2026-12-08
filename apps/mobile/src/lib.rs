@@ -170,6 +170,7 @@ pub struct ShortcutTile {
     pub cover_url: Option<String>,
     pub provider: ProviderId,
     pub is_liked_tile: bool,
+    pub playlist_id: Option<String>,
     pub playlist_index: Option<usize>,
     pub workspace_track_index: Option<usize>,
 }
@@ -1650,6 +1651,9 @@ impl MobileMusicApp {
         if app.youtube_token.is_some() {
             app.sync_youtube_library();
         }
+        if app.workspace == ActiveWorkspace::YouTube || app.youtube_token.is_some() {
+            app.maybe_prewarm_youtube_player();
+        }
         app
     }
 
@@ -2028,6 +2032,7 @@ impl MobileMusicApp {
         self.profile_sheet_open = false;
         self.workspace = ActiveWorkspace::YouTube;
         self.persist_prefs();
+        self.maybe_prewarm_youtube_player();
 
         if let Some(cid) = self.effective_youtube_client_id() {
             let redirect_uri = google_android_redirect_uri(&cid);
@@ -2592,9 +2597,12 @@ impl MobileMusicApp {
             .map(|a| a.track_indices.as_slice())
     }
 
-    /// Builds up to 8 Home shortcut tiles in O(1) without cloning the catalog.
+    /// Builds up to 8 Home shortcut tiles in O(1) without cloning the catalog,
+    /// deduplicating playlists by playlist ID and case-insensitive title.
     pub fn build_shortcuts(&self) -> Vec<ShortcutTile> {
         let mut tiles = Vec::with_capacity(8);
+        let mut seen_playlist_ids: HashSet<String> = HashSet::new();
+        let mut seen_titles: HashSet<String> = HashSet::new();
         let provider = self.workspace.provider_id();
         let tracks = self.workspace_tracks();
         if !tracks.is_empty() {
@@ -2603,17 +2611,29 @@ impl MobileMusicApp {
                 ActiveWorkspace::Spotify => "Spotify Favoriten",
                 ActiveWorkspace::YouTube => "YouTube Favoriten",
             };
+            seen_titles.insert(liked_lbl.to_ascii_lowercase());
             tiles.push(ShortcutTile {
                 title: liked_lbl.to_string(),
                 cover_url: None,
                 provider,
                 is_liked_tile: true,
+                playlist_id: None,
                 playlist_index: None,
                 workspace_track_index: Some(0),
             });
         }
         let playlists = self.workspace_playlists();
-        for (idx, pl) in playlists.iter().enumerate().take(6) {
+        let mut added_playlists = 0usize;
+        for (idx, pl) in playlists.iter().enumerate() {
+            if added_playlists >= 6 {
+                break;
+            }
+            let norm_title = pl.name.trim().to_ascii_lowercase();
+            if !seen_playlist_ids.insert(pl.id.opaque_id.clone())
+                || !seen_titles.insert(norm_title)
+            {
+                continue;
+            }
             tiles.push(ShortcutTile {
                 title: pl.name.clone(),
                 cover_url: self
@@ -2621,20 +2641,24 @@ impl MobileMusicApp {
                     .map(ToString::to_string),
                 provider: pl.id.provider,
                 is_liked_tile: false,
+                playlist_id: Some(pl.id.opaque_id.clone()),
                 playlist_index: Some(idx),
                 workspace_track_index: None,
             });
+            added_playlists += 1;
         }
-        for (idx, t) in tracks.iter().enumerate().take(6) {
+        for (idx, t) in tracks.iter().enumerate() {
             if tiles.len() >= 6 {
                 break;
             }
-            if !tiles.iter().any(|x| x.title == t.title) {
+            let norm_title = t.title.trim().to_ascii_lowercase();
+            if seen_titles.insert(norm_title) {
                 tiles.push(ShortcutTile {
                     title: t.title.clone(),
                     cover_url: track_artwork_url(t).map(ToString::to_string),
                     provider: t.id.provider,
                     is_liked_tile: false,
+                    playlist_id: None,
                     playlist_index: None,
                     workspace_track_index: Some(idx),
                 });
@@ -3469,7 +3493,17 @@ impl MobileMusicApp {
         self.poll_async_events();
         self.drain_media_commands();
         self.sync_background_media_service();
-        if self.last_bridge_poll.elapsed() >= Duration::from_millis(350) {
+        if self.workspace == ActiveWorkspace::YouTube {
+            self.maybe_prewarm_youtube_player();
+        }
+        let bridge_poll_interval = if self.active_domain == PlaybackDomain::YouTube
+            && self.active_yt_video_id.is_some()
+        {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(350)
+        };
+        if self.last_bridge_poll.elapsed() >= bridge_poll_interval {
             self.last_bridge_poll = Instant::now();
             self.poll_java_bridge_files();
             let (insets, _, sys_scale) = jni_get_display_metrics();
@@ -4473,5 +4507,97 @@ mod tests {
             TEST_LAST_OPENED_URL.with(|u| u.borrow().clone()).as_deref(),
             Some("https://open.spotify.com/")
         );
+    }
+
+    #[test]
+    fn shortcuts_deduplicate_playlists_and_status_cards_fit_380dp_phone_width() {
+        let mut app = MobileMusicApp::new(None);
+        app.dismiss_welcome = true;
+        app.switch_workspace(ActiveWorkspace::YouTube);
+        let mk_pl = |id: &str, name: &str| Playlist {
+            id: TrackRef::new(
+                ProviderId::YouTubeMusic,
+                AccountId::new("youtube-oauth"),
+                id.to_string(),
+            ),
+            name: name.to_string(),
+            description: None,
+            owner: Some("Luca".to_string()),
+            track_count: 10,
+            tracks: Vec::new(),
+            editable: false,
+        };
+        app.yt_playlists = vec![
+            mk_pl("PL_1", "Synthwave Drive"),
+            mk_pl("PL_1", "Synthwave Drive"),
+            mk_pl("PL_2", "synthwave drive"),
+            mk_pl("PL_3", "Late Night Acoustic"),
+        ];
+        let shortcuts = app.build_shortcuts();
+        assert_eq!(shortcuts.len(), 2);
+        assert_eq!(shortcuts[0].title, "Synthwave Drive");
+        assert_eq!(shortcuts[1].title, "Late Night Acoustic");
+
+        // Verify disconnected Spotify & YouTube status cards never overflow horizontally on 380 dp phone width
+        let ctx = egui::Context::default();
+        theme::install_mobile_fonts(&ctx);
+        let phone = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(380.0, 844.0),
+            )),
+            ..Default::default()
+        };
+        for ws in [ActiveWorkspace::Spotify, ActiveWorkspace::YouTube] {
+            app.switch_workspace(ws);
+            app.nav_tab = MobileNavTab::Home;
+            let _ = ctx.run(phone.clone(), |ctx| app.render_ui(ctx));
+            let used = ctx.used_rect();
+            assert!(
+                used.right() <= 380.5,
+                "status card for {ws:?} overflowed 380dp phone width: right={}",
+                used.right()
+            );
+        }
+    }
+
+    #[test]
+    fn youtube_prewarm_triggers_on_startup_when_youtube_workspace_or_token_restored() {
+        #[cfg(not(target_os = "android"))]
+        TEST_SECURE_STORE.with(|s| s.borrow_mut().clear());
+
+        let dir = std::env::temp_dir().join(format!(
+            "nmp_mobile_yt_prewarm_startup_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let prefs_json = r#"{
+            "layout": "Library",
+            "workspace": "YouTube",
+            "dismiss_welcome": true
+        }"#;
+        std::fs::write(dir.join("mobile_prefs.json"), prefs_json).expect("write yt prefs");
+
+        let app_ws = MobileMusicApp::new(Some(dir.clone()));
+        assert_eq!(app_ws.workspace, ActiveWorkspace::YouTube);
+        assert!(app_ws.yt_prewarm_triggered);
+
+        // Also test token restore on LocalAndRadio workspace triggers prewarm immediately
+        let prefs_local = r#"{
+            "layout": "Library",
+            "workspace": "LocalAndRadio",
+            "dismiss_welcome": true
+        }"#;
+        std::fs::write(dir.join("mobile_prefs.json"), prefs_local).expect("write local prefs");
+        assert!(save_secure_token(SECURE_KEY_YOUTUBE_TOKEN, "ya29.test_restored"));
+        let app_tok = MobileMusicApp::new(Some(dir.clone()));
+        assert!(app_tok.youtube_token.is_some());
+        assert!(app_tok.yt_prewarm_triggered);
+
+        delete_secure_token(SECURE_KEY_YOUTUBE_TOKEN);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
