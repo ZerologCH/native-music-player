@@ -14,7 +14,7 @@ name = "native-music-player"
 path = "src/main.rs"
 
 [features]
-default = ["multi-service"]
+default = ["multi-service", "os-keyring"]
 multi-service = ["nmp-providers/multi-service"]
 spotify-standalone = ["nmp-providers/spotify-standalone"]
 spotify-approved-combined = ["nmp-providers/spotify-approved-combined"]

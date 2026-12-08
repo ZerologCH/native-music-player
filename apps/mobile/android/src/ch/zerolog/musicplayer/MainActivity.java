@@ -1,7 +1,6 @@
 package ch.zerolog.musicplayer;
 
 import android.Manifest;
-import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.ContentResolver;
 import android.content.Context;
@@ -9,7 +8,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -17,6 +15,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
@@ -29,13 +30,10 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -43,21 +41,28 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * ZeroLog Native Music Player v0.2.0 Android 16 (API 36) Host Activity.
+ * ZeroLog Music Android 16 (API 36) Host Activity — Compliance & Security Hardened.
  *
- * Keeps cold start pure Vulkan/Rust (<200 ms) — zero WebViews are allocated on startup.
- * Provides:
- * - Edge-to-edge display density & system-bar insets
- * - 1-click on-device WebView sign-in modal (YouTube Music / Spotify) with cookie extraction
- * - 1-click Chrome Custom Tab launcher for OAuth 2.0 PKCE (zerologmusic://callback)
- * - Lazy official embedded YouTube IFrame Player host (Song/Video toggle + playback state bridge)
- * - Sub-60 ms MediaStore audio library scanner
+ * - Zero embedded WebView authentication (all OAuth uses system browser / Chrome Custom Tabs)
+ * - Zero cookie harvesting (no SAPISID / sp_dc extraction, no User-Agent tampering)
+ * - Android Keystore AES-256-GCM encrypted token storage (zero plaintext fallback)
+ * - Visible-only official YouTube IFrame Player (>= 220x220 dp, controls:1, pauses immediately
+ *   when hidden, paused, or backgrounded — zero hidden/background audio extraction)
+ * - Sub-60 ms MediaStore local audio scanner
  */
 public class MainActivity extends NativeActivity {
     private static final String TAG = "ZeroLogMusic";
+    private static final String KEYSTORE_ALIAS = "zerolog_music_token_aes256";
     private static final int REQ_MEDIA_PERMISSION = 4201;
+    private static final int MIN_YT_VIEWPORT_DP = 220;
     private static volatile MainActivity activeInstance = null;
 
     private AudioManager audioManager;
@@ -68,30 +73,27 @@ public class MainActivity extends NativeActivity {
     private volatile float cachedBottomInsetDp = 20.0f;
     private volatile float cachedDensity = 3.0f;
 
-    // Lazy YouTube embedded player state (never allocated at startup)
+    // Lazy official visible YouTube IFrame Player host (never allocated at cold start)
     private WebView ytPlayerView = null;
     private FrameLayout ytOverlayHost = null;
     private volatile String ytCurrentVideoId = "";
     private volatile boolean ytIsPlaying = false;
+    private volatile boolean ytViewportVisible = false;
     private volatile long ytPositionMs = 0L;
     private volatile long ytDurationMs = 0L;
-
-    // Active 1-click login dialog
-    private Dialog authDialog = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         activeInstance = this;
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
             Log.e(TAG, "Uncaught Java exception on thread " + thread.getName(), throwable);
-            writeCrashLog("Java uncaught (" + thread.getName() + "): " + Log.getStackTraceString(throwable));
+            writeCrashLog("Java uncaught (" + thread.getName() + "): " + throwable.getClass().getSimpleName());
         });
 
         try {
             super.onCreate(savedInstanceState);
         } catch (Throwable t) {
             Log.e(TAG, "super.onCreate failed", t);
-            writeCrashLog("super.onCreate failed: " + Log.getStackTraceString(t));
             throw t;
         }
 
@@ -160,7 +162,9 @@ public class MainActivity extends NativeActivity {
         try {
             if (intent == null) return;
             Uri data = intent.getData();
-            if (data != null && "zerologmusic".equalsIgnoreCase(data.getScheme())) {
+            if (data != null
+                    && "zerologmusic".equalsIgnoreCase(data.getScheme())
+                    && "callback".equalsIgnoreCase(data.getHost())) {
                 writePrivateFile("oauth_callback.txt", data.toString());
             }
         } catch (Throwable t) {
@@ -185,14 +189,26 @@ public class MainActivity extends NativeActivity {
     }
 
     @Override
-    protected void onDestroy() {
-        if (authDialog != null) {
+    protected void onPause() {
+        // Compliance: NEVER continue hidden/background embedded YouTube playback when app is paused or screen locks.
+        pauseYtPlayerForVisibility("activity_paused");
+        if (ytPlayerView != null) {
             try {
-                authDialog.dismiss();
+                ytPlayerView.onPause();
             } catch (Throwable ignored) {
             }
-            authDialog = null;
         }
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        pauseYtPlayerForVisibility("activity_stopped");
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
         if (ytPlayerView != null) {
             try {
                 ytPlayerView.destroy();
@@ -271,17 +287,97 @@ public class MainActivity extends NativeActivity {
         writePrivateFile("last_java_crash.txt", text);
     }
 
-    private static String extractCookieValue(String cookieHeader, String name) {
-        if (cookieHeader == null || name == null) return null;
-        String[] parts = cookieHeader.split(";");
-        for (String p : parts) {
-            String trimmed = p.trim();
-            int eq = trimmed.indexOf('=');
-            if (eq > 0 && trimmed.substring(0, eq).trim().equals(name)) {
-                return trimmed.substring(eq + 1).trim();
+    // =========================================================================
+    // Android Keystore AES-256-GCM Secure Token Storage (Zero Plaintext Fallback)
+    // =========================================================================
+
+    private SecretKey getOrCreateKeystoreKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            return ((KeyStore.SecretKeyEntry) ks.getEntry(KEYSTORE_ALIAS, null)).getSecretKey();
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return kg.generateKey();
+    }
+
+    private static String sanitizeSecretKey(String key) {
+        if (key == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (Character.isLetterOrDigit(c) || c == '_' || c == '-') {
+                sb.append(c);
             }
         }
-        return null;
+        return sb.toString();
+    }
+
+    public boolean saveSecureSecretInstance(String key, String plaintext) {
+        String safe = sanitizeSecretKey(key);
+        if (safe.isEmpty() || plaintext == null) return false;
+        try {
+            SecretKey sk = getOrCreateKeystoreKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, sk);
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+            JSONObject blob = new JSONObject();
+            blob.put("v", 1);
+            blob.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+            blob.put("ct", Base64.encodeToString(ct, Base64.NO_WRAP));
+            writePrivateFile("sec_" + safe + ".enc", blob.toString());
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "Keystore encrypt failed (refusing plaintext fallback)");
+            return false;
+        }
+    }
+
+    public String loadSecureSecretInstance(String key) {
+        String safe = sanitizeSecretKey(key);
+        if (safe.isEmpty()) return "";
+        try {
+            File dir = getFilesDir();
+            if (dir == null) return "";
+            File f = new File(dir, "sec_" + safe + ".enc");
+            if (!f.exists()) return "";
+            byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+            JSONObject blob = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            byte[] iv = Base64.decode(blob.getString("iv"), Base64.NO_WRAP);
+            byte[] ct = Base64.decode(blob.getString("ct"), Base64.NO_WRAP);
+            SecretKey sk = getOrCreateKeystoreKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
+            byte[] pt = cipher.doFinal(ct);
+            return new String(pt, StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            Log.w(TAG, "Keystore decrypt failed for key " + safe);
+            return "";
+        }
+    }
+
+    public void deleteSecureSecretInstance(String key) {
+        String safe = sanitizeSecretKey(key);
+        if (safe.isEmpty()) return;
+        try {
+            File dir = getFilesDir();
+            if (dir != null) {
+                File f = new File(dir, "sec_" + safe + ".enc");
+                if (f.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     // =========================================================================
@@ -329,8 +425,7 @@ public class MainActivity extends NativeActivity {
                         MediaStore.Audio.Media.ALBUM,
                         MediaStore.Audio.Media.DURATION,
                         MediaStore.Audio.Media.DATA,
-                        MediaStore.Audio.Media.MIME_TYPE,
-                        MediaStore.Audio.Media.ALBUM_ID
+                        MediaStore.Audio.Media.MIME_TYPE
                 };
                 String sel = MediaStore.Audio.Media.IS_MUSIC + "!= 0";
                 String sort = MediaStore.Audio.Media.DATE_ADDED + " DESC";
@@ -368,6 +463,10 @@ public class MainActivity extends NativeActivity {
         }, "nmp-mediastore-scan").start();
     }
 
+    /**
+     * Opens HTTPS OAuth flows or official provider services in the system browser / Chrome Custom Tab.
+     * Never uses an embedded WebView for Google or Spotify authentication.
+     */
     public void openExternalUrlInstance(String url) {
         if (url == null || !url.startsWith("https://")) {
             return;
@@ -375,7 +474,6 @@ public class MainActivity extends NativeActivity {
         runOnUiThread(() -> {
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                // Hint Chrome Custom Tabs without needing androidx.browser dependency
                 Bundle extras = new Bundle();
                 extras.putBinder("android.support.customtabs.extra.SESSION", null);
                 intent.putExtras(extras);
@@ -384,183 +482,6 @@ public class MainActivity extends NativeActivity {
                 startActivity(intent);
             } catch (Throwable t) {
                 Log.w(TAG, "openExternalUrl failed: " + t.getMessage());
-            }
-        });
-    }
-
-    /**
-     * 1-Click on-device WebView Sign-In Modal for YouTube Music / Spotify.
-     * Strips `; wv` from User-Agent so Google Sign-In works cleanly, extracts session cookies
-     * on landing on the target host, flushes CookieManager, writes private JSON, and closes automatically.
-     */
-    public void openAuthWebViewInstance(String provider, String loginUrl, String targetHost) {
-        if (loginUrl == null || !loginUrl.startsWith("https://")) {
-            return;
-        }
-        runOnUiThread(() -> {
-            try {
-                if (authDialog != null) {
-                    try {
-                        authDialog.dismiss();
-                    } catch (Throwable ignored) {
-                    }
-                }
-
-                Dialog dialog = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-                authDialog = dialog;
-
-                LinearLayout root = new LinearLayout(this);
-                root.setOrientation(LinearLayout.VERTICAL);
-                root.setBackgroundColor(Color.parseColor("#121212"));
-
-                // Minimalist dark top bar with provider label + Close button
-                LinearLayout topBar = new LinearLayout(this);
-                topBar.setOrientation(LinearLayout.HORIZONTAL);
-                topBar.setGravity(Gravity.CENTER_VERTICAL);
-                int padH = (int) (16 * cachedDensity);
-                int padV = (int) (12 * cachedDensity);
-                int topPad = (int) (Math.max(cachedTopInsetDp, 28.0f) * cachedDensity);
-                topBar.setPadding(padH, topPad, padH, padV);
-                topBar.setBackgroundColor(Color.parseColor("#181818"));
-
-                TextView title = new TextView(this);
-                title.setText("youtube_music".equals(provider)
-                        ? "Mit YouTube Music anmelden"
-                        : "Mit Spotify anmelden");
-                title.setTextColor(Color.WHITE);
-                title.setTextSize(16.0f);
-                title.setTypeface(Typeface.DEFAULT_BOLD);
-                LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-                topBar.addView(title, titleLp);
-
-                TextView closeBtn = new TextView(this);
-                closeBtn.setText("Schliessen");
-                closeBtn.setTextColor(Color.parseColor("#B3B3B3"));
-                closeBtn.setTextSize(14.0f);
-                closeBtn.setPadding((int) (12 * cachedDensity), (int) (6 * cachedDensity), 0, (int) (6 * cachedDensity));
-                closeBtn.setOnClickListener(v -> {
-                    try {
-                        dialog.dismiss();
-                    } catch (Throwable ignored) {
-                    }
-                });
-                topBar.addView(closeBtn);
-                root.addView(topBar, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                WebView wv = new WebView(this);
-                WebSettings ws = wv.getSettings();
-                ws.setJavaScriptEnabled(true);
-                ws.setDomStorageEnabled(true);
-                ws.setDatabaseEnabled(true);
-                String ua = ws.getUserAgentString();
-                if (ua != null) {
-                    ua = ua.replace("; wv", "").replace("Version/4.0 ", "");
-                    ws.setUserAgentString(ua);
-                }
-
-                CookieManager cm = CookieManager.getInstance();
-                cm.setAcceptCookie(true);
-                cm.setAcceptThirdPartyCookies(wv, true);
-
-                final boolean[] completed = new boolean[]{false};
-
-                Runnable checkSession = () -> {
-                    if (completed[0]) return;
-                    try {
-                        if ("youtube_music".equals(provider)) {
-                            String cookies = cm.getCookie("https://music.youtube.com");
-                            if (cookies != null) {
-                                String sapisid = extractCookieValue(cookies, "SAPISID");
-                                if (sapisid == null || sapisid.isEmpty()) {
-                                    sapisid = extractCookieValue(cookies, "__Secure-3PAPISID");
-                                }
-                                if (sapisid != null && !sapisid.isEmpty()) {
-                                    completed[0] = true;
-                                    cm.flush();
-                                    JSONObject payload = new JSONObject();
-                                    payload.put("cookie", cookies);
-                                    payload.put("sapisid", sapisid);
-                                    payload.put("auth_user", "0");
-                                    payload.put("ts", System.currentTimeMillis());
-                                    writePrivateFile("ytm_session.json", payload.toString());
-                                    wv.post(() -> {
-                                        try {
-                                            dialog.dismiss();
-                                        } catch (Throwable ignored) {
-                                        }
-                                    });
-                                }
-                            }
-                        } else if ("spotify".equals(provider)) {
-                            String cookies = cm.getCookie("https://open.spotify.com");
-                            if (cookies != null) {
-                                String spDc = extractCookieValue(cookies, "sp_dc");
-                                if (spDc != null && !spDc.isEmpty()) {
-                                    completed[0] = true;
-                                    cm.flush();
-                                    JSONObject payload = new JSONObject();
-                                    payload.put("cookie", cookies);
-                                    payload.put("sp_dc", spDc);
-                                    payload.put("ts", System.currentTimeMillis());
-                                    writePrivateFile("spotify_web_session.json", payload.toString());
-                                    wv.post(() -> {
-                                        try {
-                                            dialog.dismiss();
-                                        } catch (Throwable ignored) {
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Auth cookie check skipped: " + t.getMessage());
-                    }
-                };
-
-                wv.setWebViewClient(new WebViewClient() {
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                        Uri u = request != null ? request.getUrl() : null;
-                        if (u != null && "zerologmusic".equalsIgnoreCase(u.getScheme())) {
-                            writePrivateFile("oauth_callback.txt", u.toString());
-                            completed[0] = true;
-                            try {
-                                dialog.dismiss();
-                            } catch (Throwable ignored) {
-                            }
-                            return true;
-                        }
-                        return false;
-                    }
-
-                    @Override
-                    public void onPageFinished(WebView view, String url) {
-                        super.onPageFinished(view, url);
-                        if (url != null && (targetHost == null || targetHost.isEmpty() || url.contains(targetHost))) {
-                            checkSession.run();
-                        }
-                    }
-                });
-
-                root.addView(wv, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
-                dialog.setContentView(root);
-                dialog.setOnDismissListener(d -> {
-                    try {
-                        wv.stopLoading();
-                        wv.destroy();
-                    } catch (Throwable ignored) {
-                    }
-                    if (authDialog == dialog) {
-                        authDialog = null;
-                    }
-                });
-                dialog.show();
-                wv.loadUrl(loginUrl);
-            } catch (Throwable t) {
-                Log.e(TAG, "openAuthWebView failed", t);
             }
         });
     }
@@ -577,7 +498,9 @@ public class MainActivity extends NativeActivity {
     }
 
     // =========================================================================
-    // Lazy Official Embedded YouTube IFrame Player Host (0 ms startup impact)
+    // Lazy Official Visible YouTube IFrame Player Host
+    // Enforces YouTube RMF: >= 220x220 dp visible surface, official controls:1,
+    // ads untouched, immediate pause whenever hidden or backgrounded.
     // =========================================================================
 
     private void ensureYtPlayerHost() {
@@ -588,21 +511,13 @@ public class MainActivity extends NativeActivity {
 
             ytOverlayHost = new FrameLayout(this);
             ytOverlayHost.setBackgroundColor(Color.BLACK);
-            ytOverlayHost.setVisibility(View.INVISIBLE);
+            ytOverlayHost.setVisibility(View.GONE);
 
             WebView wv = new WebView(this);
             WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
             ws.setMediaPlaybackRequiresUserGesture(false);
-            String ua = ws.getUserAgentString();
-            if (ua != null) {
-                ws.setUserAgentString(ua.replace("; wv", ""));
-            }
-
-            CookieManager cm = CookieManager.getInstance();
-            cm.setAcceptCookie(true);
-            cm.setAcceptThirdPartyCookies(wv, true);
 
             wv.addJavascriptInterface(new Object() {
                 @JavascriptInterface
@@ -636,7 +551,7 @@ public class MainActivity extends NativeActivity {
             ytOverlayHost.addView(wv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            int initSize = (int) (240 * cachedDensity);
+            int initSize = (int) (Math.max(MIN_YT_VIEWPORT_DP, 260) * cachedDensity);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(initSize, initSize);
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
             lp.topMargin = (int) (120 * cachedDensity);
@@ -647,9 +562,20 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    private void pauseYtPlayerForVisibility(String reason) {
+        ytViewportVisible = false;
+        ytIsPlaying = false;
+        if (ytPlayerView != null) {
+            try {
+                ytPlayerView.evaluateJavascript("nmpSetPlay(false);", null);
+            } catch (Throwable ignored) {
+            }
+        }
+        Log.d(TAG, "YouTube embedded player paused (" + reason + ")");
+    }
+
     public void ytPlayVideoInstance(String videoId) {
         if (videoId == null || videoId.isEmpty()) return;
-        // Strict videoId sanitization (alphanumeric, -, _)
         for (int i = 0; i < videoId.length(); i++) {
             char c = videoId.charAt(i);
             if (!Character.isLetterOrDigit(c) && c != '-' && c != '_') {
@@ -665,6 +591,7 @@ public class MainActivity extends NativeActivity {
                 ytIsPlaying = true;
                 ytPositionMs = 0L;
                 ytDurationMs = 0L;
+                // Official YouTube IFrame Player API: controls:1, visible player, ads & attribution untouched
                 String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                         + "<style>html,body,#p{margin:0;padding:0;width:100%;height:100%;background:#030303;overflow:hidden;}</style>"
                         + "</head><body><div id='p'></div><script>"
@@ -672,7 +599,7 @@ public class MainActivity extends NativeActivity {
                         + "var player=null;"
                         + "function onYouTubeIframeAPIReady(){"
                         + "player=new YT.Player('p',{width:'100%',height:'100%',videoId:'" + videoId + "',"
-                        + "playerVars:{autoplay:1,playsinline:1,controls:0,rel:0,modestbranding:1,origin:'https://music.youtube.com'},"
+                        + "playerVars:{autoplay:1,playsinline:1,controls:1,rel:0},"
                         + "events:{onReady:function(e){try{e.target.playVideo();}catch(_){}},"
                         + "onStateChange:function(e){report();}}});"
                         + "setInterval(report, 400);"
@@ -687,7 +614,7 @@ public class MainActivity extends NativeActivity {
                         + "function nmpSeekMs(ms){if(!player)return;try{player.seekTo(ms/1000.0,true);report();}catch(_){}}"
                         + "function nmpStop(){if(!player)return;try{player.stopVideo();report();}catch(_){}}"
                         + "</script></body></html>";
-                ytPlayerView.loadDataWithBaseURL("https://music.youtube.com/", html, "text/html", "utf-8", null);
+                ytPlayerView.loadDataWithBaseURL("https://www.youtube.com/", html, "text/html", "utf-8", null);
             } catch (Throwable t) {
                 Log.e(TAG, "ytPlayVideo failed", t);
             }
@@ -696,6 +623,10 @@ public class MainActivity extends NativeActivity {
 
     public void ytSetPlayingInstance(boolean playing) {
         runOnUiThread(() -> {
+            if (playing && !ytViewportVisible) {
+                // Never allow playback while viewport is hidden
+                return;
+            }
             if (ytPlayerView != null) {
                 try {
                     ytPlayerView.evaluateJavascript("nmpSetPlay(" + (playing ? "true" : "false") + ");", null);
@@ -719,9 +650,10 @@ public class MainActivity extends NativeActivity {
     public void ytStopInstance() {
         runOnUiThread(() -> {
             ytIsPlaying = false;
+            ytViewportVisible = false;
             ytCurrentVideoId = "";
             if (ytOverlayHost != null) {
-                ytOverlayHost.setVisibility(View.INVISIBLE);
+                ytOverlayHost.setVisibility(View.GONE);
             }
             if (ytPlayerView != null) {
                 try {
@@ -734,13 +666,15 @@ public class MainActivity extends NativeActivity {
     }
 
     /**
-     * Positions or hides the official YouTube embedded video surface (used for YT Music Song/Video toggle).
+     * Positions the visible official YouTube IFrame Player (>= 220x220 dp).
+     * When hidden or smaller than the YouTube minimum viewport, playback is paused immediately.
      */
     public void ytSetVideoBoxInstance(boolean visible, int leftPx, int topPx, int widthPx, int heightPx) {
         runOnUiThread(() -> {
             if (ytOverlayHost == null) return;
             try {
-                if (visible && widthPx >= 200 && heightPx >= 200) {
+                int minPx = (int) (MIN_YT_VIEWPORT_DP * cachedDensity);
+                if (visible && widthPx >= minPx && heightPx >= minPx) {
                     FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(widthPx, heightPx);
                     lp.gravity = Gravity.TOP | Gravity.START;
                     lp.leftMargin = Math.max(0, leftPx);
@@ -749,10 +683,10 @@ public class MainActivity extends NativeActivity {
                     ytOverlayHost.setAlpha(1.0f);
                     ytOverlayHost.setVisibility(View.VISIBLE);
                     ytOverlayHost.bringToFront();
+                    ytViewportVisible = true;
                 } else {
-                    // Keep attached with minimal footprint while playing audio in Song mode
-                    ytOverlayHost.setAlpha(0.01f);
-                    ytOverlayHost.setVisibility(View.INVISIBLE);
+                    pauseYtPlayerForVisibility("viewport_hidden");
+                    ytOverlayHost.setVisibility(View.GONE);
                 }
             } catch (Throwable ignored) {
             }

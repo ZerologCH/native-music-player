@@ -3,11 +3,11 @@
 //! Zero external HTTP server crates — uses pure `std::net::TcpListener` bound strictly to
 //! `127.0.0.1` (loopback only, never exposed on LAN).
 //!
-//! Provides:
-//! 1. `GET /callback?...` — RFC 8252 OAuth 2.0 PKCE redirect catcher (Spotify / Google 1-click login)
-//! 2. `GET /player` + `GET /api/cmd` + `POST /api/state` — Official YouTube IFrame Player API bridge
-//!    that stays synchronized with Play / Pause / Seek / Next in the Rust desktop UI
-//! 3. `GET /ytm-connect` + `POST /api/ytm-session` — Clean browser-based YouTube Music session connector
+//! Compliance-hardened:
+//! 1. `GET /callback?...` — RFC 8252 OAuth 2.0 PKCE redirect catcher (Spotify & Google OAuth)
+//!    with explicit error/cancellation handling and zero manual cookie-pasting routes.
+//! 2. `GET /player` + `GET /api/cmd` + `POST /api/state` — Visible-only official YouTube IFrame
+//!    Player API host (`controls: 1`, `>= 420x300`, ads & attribution preserved).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,12 +18,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::innertube::YtmSession;
-
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
     OAuthCallback(String),
-    YtmSessionReceived(YtmSession),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,16 +121,8 @@ impl LocalBridge {
         })
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
     pub fn oauth_redirect_uri(&self) -> String {
         format!("http://127.0.0.1:{}/callback", self.port)
-    }
-
-    pub fn ytm_connect_url(&self) -> String {
-        format!("http://127.0.0.1:{}/ytm-connect", self.port)
     }
 
     pub fn player_url(&self, video_id: &str) -> String {
@@ -156,7 +145,7 @@ impl LocalBridge {
             seek_ms: None,
         };
         if !self.is_player_window_alive() {
-            open_compact_app_window(&self.player_url(video_id));
+            open_visible_player_window(&self.player_url(video_id));
         }
     }
 
@@ -189,9 +178,9 @@ impl LocalBridge {
     }
 }
 
-/// Opens a compact frameless Microsoft Edge App window on Windows (zero tabs/address bar),
-/// falling back cleanly to the default system browser.
-pub fn open_compact_app_window(url: &str) {
+/// Opens a visible (`>= 420x300`) official YouTube IFrame Player window via Edge App mode
+/// on Windows (or the system browser elsewhere). Never hidden or minimized.
+pub fn open_visible_player_window(url: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -204,7 +193,7 @@ pub fn open_compact_app_window(url: &str) {
         ];
         for bin in candidates {
             if std::process::Command::new(bin)
-                .args([&app_arg, "--window-size=420,300", "--autoplay-policy=no-user-gesture-required"])
+                .args([&app_arg, "--window-size=480,320"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .is_ok()
@@ -238,13 +227,27 @@ fn handle_connection(
 
     if method == "GET" && target.starts_with("/callback") {
         let full_url = format!("http://127.0.0.1:{port}{target}");
+        let is_err = target.contains("error=");
         let _ = event_tx.send(BridgeEvent::OAuthCallback(full_url));
-        let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>ZeroLog Music</title>
-<style>body{background:#121212;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-.card{background:#1e1e1e;padding:32px 40px;border-radius:16px;text-align:center;max-width:380px}
-h1{font-size:20px;margin:0 0 8px}p{color:#b3b3b3;font-size:14px;margin:0}</style></head>
-<body><div class="card"><h1>Verbunden</h1><p>Du kannst dieses Fenster jetzt schliessen und zu ZeroLog Music zurückkehren.</p></div></body></html>"#;
-        send_response(stream, "200 OK", "text/html; charset=utf-8", html);
+        let (title, msg) = if is_err {
+            (
+                "Anmeldung abgebrochen",
+                "Die Anmeldung wurde abgebrochen oder abgelehnt. Du kannst dieses Fenster schliessen.",
+            )
+        } else {
+            (
+                "Anmeldung abgeschlossen",
+                "Du kannst dieses Fenster jetzt schliessen und zu ZeroLog Music zurückkehren.",
+            )
+        };
+        let html = format!(
+            r#"<!doctype html><html><head><meta charset="utf-8"><title>ZeroLog Music</title>
+<style>body{{background:#121212;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}
+.card{{background:#1e1e1e;padding:32px 40px;border-radius:16px;text-align:center;max-width:400px}}
+h1{{font-size:20px;margin:0 0 8px}}p{{color:#b3b3b3;font-size:14px;margin:0}}</style></head>
+<body><div class="card"><h1>{title}</h1><p>{msg}</p></div></body></html>"#
+        );
+        send_response(stream, "200 OK", "text/html; charset=utf-8", &html);
         return;
     }
 
@@ -259,18 +262,22 @@ h1{font-size:20px;margin:0 0 8px}p{color:#b3b3b3;font-size:14px;margin:0}</style
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect::<String>();
+        // Official visible YouTube IFrame Player API (controls:1, min-width/height >= 220px, ads untouched)
         let html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"><title>ZeroLog Music · YouTube Player</title>
-<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;background:#030303;overflow:hidden;}}</style></head>
+<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;min-width:220px;min-height:220px;background:#030303;overflow:hidden;}}</style></head>
 <body><div id="p"></div><script>
 var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.appendChild(tag);
 var player=null,lastSeq=0,curVid='{init_vid}';
 function onYouTubeIframeAPIReady(){{
   player=new YT.Player('p',{{width:'100%',height:'100%',videoId:curVid,
-    playerVars:{{autoplay:1,playsinline:1,controls:1,rel:0,modestbranding:1}},
+    playerVars:{{autoplay:1,playsinline:1,controls:1,rel:0}},
     events:{{onReady:function(e){{try{{e.target.playVideo();}}catch(_){{}}}}}}}});
   setInterval(syncLoop,350);
 }}
+document.addEventListener('visibilitychange',function(){{
+  if(document.hidden&&player&&player.pauseVideo){{try{{player.pauseVideo();}}catch(_){{}}}}
+}});
 async function syncLoop(){{
   try{{
     if(player&&player.getPlayerState){{
@@ -287,7 +294,7 @@ async function syncLoop(){{
       if(!c.video_id){{player.stopVideo();curVid='';}}
       else if(c.video_id!==curVid){{curVid=c.video_id;player.loadVideoById(curVid);}}
       else if(typeof c.seek_ms==='number'){{player.seekTo(c.seek_ms/1000.0,true);}}
-      else if(c.playing){{player.playVideo();}}
+      else if(c.playing&&!document.hidden){{player.playVideo();}}
       else{{player.pauseVideo();}}
     }}
   }}catch(_){{}}
@@ -311,45 +318,6 @@ async function syncLoop(){{
             *telemetry.lock() = t;
         }
         send_response(stream, "200 OK", "application/json", r#"{"ok":true}"#);
-        return;
-    }
-
-    if method == "GET" && target == "/ytm-connect" {
-        let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>YouTube Music verbinden · ZeroLog Music</title>
-<style>body{background:#0a0a0c;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}
-.card{background:#18181b;padding:28px 32px;border-radius:16px;max-width:460px;width:100%}
-h1{font-size:20px;margin:0 0 8px}p{color:#b3b3b3;font-size:13.5px;line-height:1.5;margin:0 0 14px}
-a.btn,button{display:inline-block;background:#fff;color:#030303;font-weight:700;border:none;border-radius:999px;padding:11px 20px;font-size:14px;text-decoration:none;cursor:pointer;margin-right:8px}
-textarea{width:100%;height:76px;background:#101012;color:#fff;border:1px solid #2e2e33;border-radius:10px;padding:10px;font-family:monospace;font-size:12px;box-sizing:border-box;margin:10px 0 14px}
-#st{font-size:13px;color:#1ed760;margin-top:10px}</style></head>
-<body><div class="card">
-<h1>YouTube Music verbinden</h1>
-<p>1. Öffne YouTube Music und melde dich mit deinem Google-Konto an:<br>
-<a class="btn" href="https://music.youtube.com/" target="_blank" style="margin-top:8px">music.youtube.com öffnen</a></p>
-<p>2. Um Home, Quick Picks &amp; Playlists direkt in ZeroLog Music anzuzeigen, füge deinen <code>Cookie</code>-Header aus <code>music.youtube.com</code> hier ein (bleibt lokal auf deinem PC):</p>
-<textarea id="ck" placeholder="SAPISID=...; SID=...;"></textarea>
-<button onclick="send()">Jetzt verbinden</button>
-<div id="st"></div>
-</div><script>
-async function send(){
-  const ck=document.getElementById('ck').value.trim();
-  const m=ck.match(/(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID)=([^;\s]+)/);
-  if(!m){document.getElementById('st').style.color='#ff5555';document.getElementById('st').textContent='SAPISID fehlt im Cookie-Header.';return;}
-  const r=await fetch('/api/ytm-session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cookie:ck,sapisid:m[1],auth_user:'0',ts:Date.now()})});
-  if(r.ok){document.getElementById('st').style.color='#1ed760';document.getElementById('st').textContent='Verbunden! Du kannst dieses Fenster schliessen.';}
-}
-</script></body></html>"#;
-        send_response(stream, "200 OK", "text/html; charset=utf-8", html);
-        return;
-    }
-
-    if method == "POST" && target == "/api/ytm-session" {
-        if let Ok(sess) = serde_json::from_str::<YtmSession>(body.trim()) {
-            let _ = event_tx.send(BridgeEvent::YtmSessionReceived(sess));
-            send_response(stream, "200 OK", "application/json", r#"{"ok":true}"#);
-        } else {
-            send_response(stream, "400 Bad Request", "application/json", r#"{"ok":false}"#);
-        }
         return;
     }
 

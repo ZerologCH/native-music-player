@@ -22,7 +22,6 @@
 //! and never executes shell commands (`Command::new` with fixed argument arrays only).
 
 use std::net::IpAddr;
-use std::process::Command;
 
 use async_trait::async_trait;
 use nmp_core::{
@@ -442,6 +441,7 @@ impl YouTubeMusicProvider {
         }
     }
 
+    #[allow(dead_code)]
     fn canonical_watch_url(track: &TrackRef) -> Result<String, ProviderError> {
         if track.provider != ProviderId::YouTubeMusic {
             return Err(ProviderError::InvalidInput(format!(
@@ -561,57 +561,11 @@ impl MusicProvider for YouTubeMusicProvider {
         }
     }
 
-    async fn search(&self, query: &str, page: PageRequest) -> Result<SearchResult, ProviderError> {
-        let Some(cfg) = self.opt_in_config() else {
-            return Err(Self::blocked_error());
-        };
-        let trimmed = query.trim().to_string();
-        if trimmed.is_empty() {
-            return Ok(SearchResult::default());
-        }
-        let limit = page.limit.clamp(1, 25);
-        let binary = cfg.resolver_binary;
-
-        let output = tokio::task::spawn_blocking(move || {
-            Command::new(&binary)
-                .args([
-                    "--flat-playlist",
-                    "--dump-json",
-                    "--no-warnings",
-                    "--skip-download",
-                    &format!("ytsearch{limit}:{trimmed}"),
-                ])
-                .output()
-        })
-        .await
-        .map_err(|e| ProviderError::Network(format!("yt-dlp search task failed: {e}")))?
-        .map_err(|e| {
-            ProviderError::Network(format!(
-                "failed to execute local yt-dlp binary (install yt-dlp locally or verify path): {e}"
-            ))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ProviderError::Network(format!(
-                "local yt-dlp search exited with {}: {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let tracks: Vec<Track> = stdout
-            .lines()
-            .filter_map(parse_yt_dlp_search_line)
-            .collect();
-
-        Ok(SearchResult {
-            tracks: Page::from_items(tracks),
-            albums: Vec::new(),
-            artists: Vec::new(),
-            playlists: Vec::new(),
-        })
+    async fn search(&self, _query: &str, _page: PageRequest) -> Result<SearchResult, ProviderError> {
+        // Compliance gate (ADR-002 / Provider Compliance Plan §4):
+        // External stream extractors (yt-dlp) are isolated from publicly executable provider paths.
+        // Official YouTube Data API v3 search + visible official IFrame Player are used instead.
+        Err(Self::blocked_error())
     }
 
     async fn library_tracks(&self, _page: PageRequest) -> Result<Page<Track>, ProviderError> {
@@ -630,60 +584,11 @@ impl MusicProvider for YouTubeMusicProvider {
         }
     }
 
-    async fn resolve_playback(&self, track: &TrackRef) -> Result<PlaybackSource, ProviderError> {
-        let Some(cfg) = self.opt_in_config() else {
-            return Err(Self::blocked_error());
-        };
-        let watch_url = Self::canonical_watch_url(track)?;
-        let binary = cfg.resolver_binary;
-
-        let output = tokio::task::spawn_blocking(move || {
-            Command::new(&binary)
-                .args([
-                    "-f",
-                    "bestaudio/best",
-                    "--get-url",
-                    "--no-playlist",
-                    "--no-warnings",
-                    &watch_url,
-                ])
-                .output()
-        })
-        .await
-        .map_err(|e| ProviderError::Network(format!("yt-dlp resolve task failed: {e}")))?
-        .map_err(|e| {
-            ProviderError::Network(format!(
-                "failed to execute local yt-dlp binary (install yt-dlp locally or verify path): {e}"
-            ))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ProviderError::Network(format!(
-                "local yt-dlp stream resolution exited with {}: {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let first_url = stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .ok_or_else(|| {
-                ProviderError::Upstream(
-                    404,
-                    "local yt-dlp returned no playable audio URL".to_string(),
-                )
-            })?;
-
-        let validated = validate_resolved_stream_url(first_url)?;
-        Ok(PlaybackSource::AuthorizedHttpStream {
-            url: validated.into(),
-            content_type: Some("audio/webm".to_string()),
-            is_live: false,
-        })
+    async fn resolve_playback(&self, _track: &TrackRef) -> Result<PlaybackSource, ProviderError> {
+        // Compliance gate (ADR-002 / Provider Compliance Plan §4):
+        // Direct audio stream extraction via yt-dlp is disabled in public builds.
+        // Use the official visible YouTube IFrame Player or official service handoff instead.
+        Err(Self::blocked_error())
     }
 
     async fn disconnect(&self) -> Result<(), ProviderError> {
