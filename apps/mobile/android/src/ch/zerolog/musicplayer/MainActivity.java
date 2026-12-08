@@ -253,9 +253,14 @@ public class MainActivity extends NativeActivity {
         try {
             if (intent == null) return;
             Uri data = intent.getData();
-            if (data != null
-                    && "zerologmusic".equalsIgnoreCase(data.getScheme())
-                    && "callback".equalsIgnoreCase(data.getHost())) {
+            if (data == null) return;
+            String scheme = data.getScheme();
+            boolean isAppCallback = "zerologmusic".equalsIgnoreCase(scheme)
+                    && "callback".equalsIgnoreCase(data.getHost());
+            boolean isGoogleReverseCallback = scheme != null
+                    && scheme.toLowerCase(java.util.Locale.ROOT).startsWith("com.googleusercontent.apps.")
+                    && "/oauth2redirect".equals(data.getPath());
+            if (isAppCallback || isGoogleReverseCallback) {
                 writePrivateFile("oauth_callback.txt", data.toString());
             }
         } catch (Throwable t) {
