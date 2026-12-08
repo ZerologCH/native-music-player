@@ -1,4 +1,4 @@
-//! ZeroLog Native Music Player v0.1.2 — Pure Rust Android 16 Mobile App (RedMagic 11 Pro / API 36).
+//! ZeroLog Native Music Player v0.1.3 — Pure Rust Android 16 Mobile App (RedMagic 11 Pro / API 36).
 //!
 //! Shares `nmp-core`, `nmp-audio`, `nmp-storage`, `nmp-providers`, and `nmp-ui` directly
 //! with the desktop client. Renders a touch-first mobile interface via `egui 0.31` + `eframe`
@@ -717,7 +717,7 @@ impl MobileMusicApp {
             youtube_risk_checked: false,
             youtube_resolver_binary: DEFAULT_YT_RESOLVER_BINARY.to_string(),
             status_banner: Some(
-                "ZeroLog Music v0.1.2 (Android 16 · Vulkan) · Tap Studio Check, Radio, or Scan."
+                "ZeroLog Music v0.1.3 (Android 16 · Vulkan) · Tap Studio Check, Radio, or Scan."
                     .to_string(),
             ),
             music_dirs,
@@ -928,7 +928,7 @@ impl MobileMusicApp {
         };
         rt.spawn(async move {
             let client = match reqwest::Client::builder()
-                .user_agent("ZeroLogNativeMusicPlayer/0.1.2")
+                .user_agent("ZeroLogNativeMusicPlayer/0.1.3")
                 .connect_timeout(Duration::from_secs(10))
                 .build()
             {
@@ -1718,7 +1718,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
         }
     }));
 
-    log::info!("ZeroLog Music v0.1.2 starting on Android 16 (wgpu Vulkan + GLES fallback)");
+    log::info!("ZeroLog Music v0.1.3 starting on Android 16 (wgpu Vulkan + GLES fallback)");
 
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     wgpu_setup.instance_descriptor = eframe::wgpu::InstanceDescriptor {
