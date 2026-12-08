@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:bc5b94f6-a1b2-58bd-b6cb-37b076976483",
+  "serialNumber": "urn:uuid:dbcfc484-183b-5885-b287-ca23df6b8b46",
   "version": 1,
   "metadata": {
     "tools": {
@@ -29,9 +29,9 @@
     ],
     "component": {
       "type": "application",
-      "bom-ref": "pkg:cargo/native-music-player@0.2.0",
+      "bom-ref": "pkg:cargo/native-music-player@0.2.1",
       "name": "native-music-player",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "Fast, native, MIT-licensed Rust desktop music player built with egui/eframe, wgpu (iGPU-preferred), and Symphonia.",
       "licenses": [
         {
@@ -40,7 +40,7 @@
           }
         }
       ],
-      "purl": "pkg:cargo/native-music-player@0.2.0",
+      "purl": "pkg:cargo/native-music-player@0.2.1",
       "externalReferences": [
         {
           "type": "vcs",
@@ -6677,10 +6677,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/music-power@0.2.0",
+      "bom-ref": "pkg:cargo/music-power@0.2.1",
       "name": "music-power",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/music-power@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/music-power@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6703,10 +6703,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/music-sdk@0.2.0",
+      "bom-ref": "pkg:cargo/music-sdk@0.2.1",
       "name": "music-sdk",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/music-sdk@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/music-sdk@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6755,10 +6755,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/native-music-player-android@0.2.0",
+      "bom-ref": "pkg:cargo/native-music-player-android@0.2.1",
       "name": "native-music-player-android",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/native-music-player-android@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/native-music-player-android@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6937,10 +6937,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-audio@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-audio@0.2.1",
       "name": "nmp-audio",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-audio@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-audio@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6963,10 +6963,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-auth@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-auth@0.2.1",
       "name": "nmp-auth",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-auth@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-auth@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6989,10 +6989,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-core@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-core@0.2.1",
       "name": "nmp-core",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-core@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-core@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7014,10 +7014,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-gpu@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-gpu@0.2.1",
       "name": "nmp-gpu",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-gpu@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-gpu@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7040,10 +7040,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-platform@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-platform@0.2.1",
       "name": "nmp-platform",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-platform@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-platform@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7066,10 +7066,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-providers@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-providers@0.2.1",
       "name": "nmp-providers",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-providers@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-providers@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7092,10 +7092,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-storage@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-storage@0.2.1",
       "name": "nmp-storage",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-storage@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-storage@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7118,10 +7118,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-test-support@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-test-support@0.2.1",
       "name": "nmp-test-support",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-test-support@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-test-support@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -7144,10 +7144,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-ui@0.2.0",
+      "bom-ref": "pkg:cargo/nmp-ui@0.2.1",
       "name": "nmp-ui",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/nmp-ui@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-ui@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -12084,10 +12084,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/transfer-core@0.2.0",
+      "bom-ref": "pkg:cargo/transfer-core@0.2.1",
       "name": "transfer-core",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/transfer-core@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-core@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -12110,10 +12110,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/transfer-formats@0.2.0",
+      "bom-ref": "pkg:cargo/transfer-formats@0.2.1",
       "name": "transfer-formats",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/transfer-formats@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-formats@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -12136,10 +12136,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/transfer-provider-api@0.2.0",
+      "bom-ref": "pkg:cargo/transfer-provider-api@0.2.1",
       "name": "transfer-provider-api",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/transfer-provider-api@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-provider-api@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -12162,10 +12162,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/transfer-spotify@0.2.0",
+      "bom-ref": "pkg:cargo/transfer-spotify@0.2.1",
       "name": "transfer-spotify",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/transfer-spotify@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-spotify@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -12188,10 +12188,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/transfer-youtube@0.2.0",
+      "bom-ref": "pkg:cargo/transfer-youtube@0.2.1",
       "name": "transfer-youtube",
-      "version": "0.2.0",
-      "purl": "pkg:cargo/transfer-youtube@0.2.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-youtube@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -23579,7 +23579,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:cargo/native-music-player@0.2.0",
+      "ref": "pkg:cargo/native-music-player@0.2.1",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/clap@4.6.10",
@@ -23588,18 +23588,18 @@
         "pkg:cargo/egui@0.31.1",
         "pkg:cargo/futures@0.3.34",
         "pkg:cargo/image@0.25.10",
-        "pkg:cargo/music-power@0.2.0",
-        "pkg:cargo/music-sdk@0.2.0",
-        "pkg:cargo/native-music-player-android@0.2.0",
-        "pkg:cargo/nmp-audio@0.2.0",
-        "pkg:cargo/nmp-auth@0.2.0",
-        "pkg:cargo/nmp-core@0.2.0",
-        "pkg:cargo/nmp-gpu@0.2.0",
-        "pkg:cargo/nmp-platform@0.2.0",
-        "pkg:cargo/nmp-providers@0.2.0",
-        "pkg:cargo/nmp-storage@0.2.0",
-        "pkg:cargo/nmp-test-support@0.2.0",
-        "pkg:cargo/nmp-ui@0.2.0",
+        "pkg:cargo/music-power@0.2.1",
+        "pkg:cargo/music-sdk@0.2.1",
+        "pkg:cargo/native-music-player-android@0.2.1",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-platform@0.2.1",
+        "pkg:cargo/nmp-providers@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
+        "pkg:cargo/nmp-test-support@0.2.1",
+        "pkg:cargo/nmp-ui@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/reqwest@0.12.28",
         "pkg:cargo/serde@1.0.229",
@@ -23608,11 +23608,11 @@
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tracing-subscriber@0.3.23",
         "pkg:cargo/tracing@0.1.44",
-        "pkg:cargo/transfer-core@0.2.0",
-        "pkg:cargo/transfer-formats@0.2.0",
-        "pkg:cargo/transfer-provider-api@0.2.0",
-        "pkg:cargo/transfer-spotify@0.2.0",
-        "pkg:cargo/transfer-youtube@0.2.0",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-formats@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
+        "pkg:cargo/transfer-spotify@0.2.1",
+        "pkg:cargo/transfer-youtube@0.2.1",
         "pkg:cargo/url@2.5.9",
         "pkg:cargo/walkdir@2.5.1",
         "pkg:cargo/webbrowser@1.2.8",
@@ -25210,7 +25210,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/music-power@0.2.0",
+      "ref": "pkg:cargo/music-power@0.2.1",
       "dependsOn": [
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
@@ -25218,13 +25218,13 @@
       ]
     },
     {
-      "ref": "pkg:cargo/music-sdk@0.2.0",
+      "ref": "pkg:cargo/music-sdk@0.2.1",
       "dependsOn": [
-        "pkg:cargo/music-power@0.2.0",
-        "pkg:cargo/nmp-audio@0.2.0",
-        "pkg:cargo/nmp-core@0.2.0",
-        "pkg:cargo/nmp-gpu@0.2.0",
-        "pkg:cargo/nmp-storage@0.2.0",
+        "pkg:cargo/music-power@0.2.1",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/thiserror@2.0.21"
@@ -25250,7 +25250,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/native-music-player-android@0.2.0",
+      "ref": "pkg:cargo/native-music-player-android@0.2.1",
       "dependsOn": [
         "pkg:cargo/android-activity@0.6.1",
         "pkg:cargo/android_logger@0.14.1",
@@ -25261,13 +25261,13 @@
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/jni@0.21.1",
         "pkg:cargo/log@0.4.35",
-        "pkg:cargo/nmp-audio@0.2.0",
-        "pkg:cargo/nmp-auth@0.2.0",
-        "pkg:cargo/nmp-core@0.2.0",
-        "pkg:cargo/nmp-gpu@0.2.0",
-        "pkg:cargo/nmp-providers@0.2.0",
-        "pkg:cargo/nmp-storage@0.2.0",
-        "pkg:cargo/nmp-ui@0.2.0",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-providers@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
+        "pkg:cargo/nmp-ui@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/reqwest@0.12.28",
         "pkg:cargo/serde@1.0.229",
@@ -25325,11 +25325,11 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-audio@0.2.0",
+      "ref": "pkg:cargo/nmp-audio@0.2.1",
       "dependsOn": [
         "pkg:cargo/bytes@1.12.2",
         "pkg:cargo/cpal@0.15.3",
-        "pkg:cargo/nmp-core@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/reqwest@0.12.28",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/symphonia@0.5.5",
@@ -25341,12 +25341,12 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-auth@0.2.0",
+      "ref": "pkg:cargo/nmp-auth@0.2.1",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/keyring@3.6.3",
-        "pkg:cargo/nmp-core@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/serde@1.0.229",
@@ -25358,7 +25358,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-core@0.2.0",
+      "ref": "pkg:cargo/nmp-core@0.2.1",
       "dependsOn": [
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/rand@0.8.8",
@@ -25370,7 +25370,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-gpu@0.2.0",
+      "ref": "pkg:cargo/nmp-gpu@0.2.1",
       "dependsOn": [
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
@@ -25380,9 +25380,9 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-platform@0.2.0",
+      "ref": "pkg:cargo/nmp-platform@0.2.1",
       "dependsOn": [
-        "pkg:cargo/nmp-core@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/tempfile@3.27.0",
@@ -25392,15 +25392,15 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-providers@0.2.0",
+      "ref": "pkg:cargo/nmp-providers@0.2.1",
       "dependsOn": [
         "pkg:cargo/async-trait@0.1.92",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/md-5@0.10.6",
-        "pkg:cargo/nmp-audio@0.2.0",
-        "pkg:cargo/nmp-auth@0.2.0",
-        "pkg:cargo/nmp-core@0.2.0",
-        "pkg:cargo/nmp-test-support@0.2.0",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-test-support@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/reqwest@0.12.28",
@@ -25415,10 +25415,10 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-storage@0.2.0",
+      "ref": "pkg:cargo/nmp-storage@0.2.1",
       "dependsOn": [
         "pkg:cargo/chrono@0.4.45",
-        "pkg:cargo/nmp-core@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rusqlite@0.32.1",
         "pkg:cargo/serde@1.0.229",
@@ -25429,9 +25429,9 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-test-support@0.2.0",
+      "ref": "pkg:cargo/nmp-test-support@0.2.1",
       "dependsOn": [
-        "pkg:cargo/nmp-core@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
@@ -25440,11 +25440,11 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-ui@0.2.0",
+      "ref": "pkg:cargo/nmp-ui@0.2.1",
       "dependsOn": [
         "pkg:cargo/egui@0.31.1",
-        "pkg:cargo/nmp-core@0.2.0",
-        "pkg:cargo/nmp-gpu@0.2.0",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157"
       ]
@@ -26736,7 +26736,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/transfer-core@0.2.0",
+      "ref": "pkg:cargo/transfer-core@0.2.1",
       "dependsOn": [
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/parking_lot@0.12.5",
@@ -26750,7 +26750,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/transfer-formats@0.2.0",
+      "ref": "pkg:cargo/transfer-formats@0.2.1",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/chrono@0.4.45",
@@ -26760,14 +26760,14 @@
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/tempfile@3.27.0",
         "pkg:cargo/thiserror@2.0.21",
-        "pkg:cargo/transfer-core@0.2.0",
+        "pkg:cargo/transfer-core@0.2.1",
         "pkg:cargo/url@2.5.9",
         "pkg:cargo/uuid@1.29.3",
         "pkg:cargo/zeroize@1.9.2"
       ]
     },
     {
-      "ref": "pkg:cargo/transfer-provider-api@0.2.0",
+      "ref": "pkg:cargo/transfer-provider-api@0.2.1",
       "dependsOn": [
         "pkg:cargo/async-trait@0.1.92",
         "pkg:cargo/chrono@0.4.45",
@@ -26777,11 +26777,11 @@
         "pkg:cargo/tempfile@3.27.0",
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/tokio@1.54.1",
-        "pkg:cargo/transfer-core@0.2.0"
+        "pkg:cargo/transfer-core@0.2.1"
       ]
     },
     {
-      "ref": "pkg:cargo/transfer-spotify@0.2.0",
+      "ref": "pkg:cargo/transfer-spotify@0.2.1",
       "dependsOn": [
         "pkg:cargo/async-trait@0.1.92",
         "pkg:cargo/chrono@0.4.45",
@@ -26793,14 +26793,14 @@
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tracing@0.1.44",
-        "pkg:cargo/transfer-core@0.2.0",
-        "pkg:cargo/transfer-provider-api@0.2.0",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
         "pkg:cargo/url@2.5.9",
         "pkg:cargo/zeroize@1.9.2"
       ]
     },
     {
-      "ref": "pkg:cargo/transfer-youtube@0.2.0",
+      "ref": "pkg:cargo/transfer-youtube@0.2.1",
       "dependsOn": [
         "pkg:cargo/async-trait@0.1.92",
         "pkg:cargo/chrono@0.4.45",
@@ -26812,8 +26812,8 @@
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tracing@0.1.44",
-        "pkg:cargo/transfer-core@0.2.0",
-        "pkg:cargo/transfer-provider-api@0.2.0",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
         "pkg:cargo/url@2.5.9",
         "pkg:cargo/zeroize@1.9.2"
       ]

@@ -2586,7 +2586,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "music-power"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "music-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "music-power",
  "nmp-audio",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "native-music-player"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "native-music-player-android"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "cpal",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-auth"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-gpu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "nmp-core",
  "parking_lot",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-providers"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "nmp-core",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-test-support"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "nmp-core",
  "rand 0.8.8",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "nmp-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "egui",
  "nmp-core",
@@ -4884,7 +4884,7 @@ dependencies = [
 
 [[package]]
 name = "transfer-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4899,7 +4899,7 @@ dependencies = [
 
 [[package]]
 name = "transfer-formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "transfer-provider-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4932,7 +4932,7 @@ dependencies = [
 
 [[package]]
 name = "transfer-spotify"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "transfer-youtube"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
