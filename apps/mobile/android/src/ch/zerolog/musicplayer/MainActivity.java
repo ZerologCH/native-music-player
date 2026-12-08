@@ -916,12 +916,20 @@ public class MainActivity extends NativeActivity {
 
             ytOverlayHost = new FrameLayout(this);
             ytOverlayHost.setBackgroundColor(Color.BLACK);
-            ytOverlayHost.setVisibility(View.GONE);
+            ytOverlayHost.setClickable(false);
+            ytOverlayHost.setFocusable(false);
+            ytOverlayHost.setAlpha(0.0f);
+            // Keep View.INVISIBLE (not View.GONE) so Chromium retains a >=260x260dp layout
+            // surface during silent prewarm while remaining non-interactive and invisible.
+            ytOverlayHost.setVisibility(View.INVISIBLE);
 
             WebView wv = new WebView(this);
+            wv.setClickable(false);
+            wv.setFocusable(false);
             WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
+            ws.setCacheMode(WebSettings.LOAD_DEFAULT);
             ws.setMediaPlaybackRequiresUserGesture(false);
             ws.setAllowContentAccess(false);
             ws.setAllowFileAccess(false);
@@ -942,14 +950,11 @@ public class MainActivity extends NativeActivity {
                     final String vid = ytCurrentVideoId;
                     if (vid != null && !vid.isEmpty()) {
                         runOnUiThread(() -> {
-                            if (ytPlayerView != null && vid.equals(ytCurrentVideoId)) {
-                                boolean playNow = ytViewportVisible;
-                                if (playNow) {
-                                    ytPendingPlayWhenVisible = false;
-                                }
+                            if (ytPlayerView != null && vid.equals(ytCurrentVideoId) && ytViewportVisible) {
+                                ytPendingPlayWhenVisible = false;
                                 ytPlayerView.evaluateJavascript(
                                         "if(typeof nmpLoadVideo==='function'){nmpLoadVideo('"
-                                                + vid + "'," + (playNow ? "true" : "false") + ");}",
+                                                + vid + "',true);}",
                                         null);
                             }
                         });
@@ -1040,6 +1045,19 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    private void setYtOverlayHiddenWarm() {
+        if (ytOverlayHost != null) {
+            ytOverlayHost.setClickable(false);
+            ytOverlayHost.setFocusable(false);
+            ytOverlayHost.setAlpha(0.0f);
+            ytOverlayHost.setVisibility(View.INVISIBLE);
+        }
+        if (ytPlayerView != null) {
+            ytPlayerView.setClickable(false);
+            ytPlayerView.setFocusable(false);
+        }
+    }
+
     private void pauseYtPlayerForVisibility(String reason) {
         ytViewportVisible = false;
         ytPendingPlayWhenVisible = false;
@@ -1077,6 +1095,9 @@ public class MainActivity extends NativeActivity {
         ytShellLoaded = false;
         ytPlayerReady = false;
         if (ytOverlayHost != null) {
+            ytOverlayHost.setClickable(false);
+            ytOverlayHost.setFocusable(false);
+            ytOverlayHost.setAlpha(0.0f);
             ytOverlayHost.setVisibility(View.GONE);
         }
         if (ytPlayerView != null) {
@@ -1117,7 +1138,7 @@ public class MainActivity extends NativeActivity {
                 + ",loadedVideoId='',reportTimer=null;"
                 + "function isVis(){try{return typeof NmpBridge!=='undefined'&&NmpBridge.isViewportVisible();}catch(_){return false;}}"
                 + "function ensureReportTimer(active){"
-                + "if(active&&!reportTimer){reportTimer=setInterval(report,400);}"
+                + "if(active&&!reportTimer){reportTimer=setInterval(report,250);}"
                 + "else if(!active&&reportTimer){clearInterval(reportTimer);reportTimer=null;}}"
                 + "function report(){if(!player||!ytReady||!player.getPlayerState)return;"
                 + "var st=player.getPlayerState();"
@@ -1126,18 +1147,23 @@ public class MainActivity extends NativeActivity {
                 + "var pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);"
                 + "var dur=Math.floor((player.getDuration?player.getDuration():0)*1000);"
                 + "try{NmpBridge.onState(playing,pos,dur);}catch(_){}}"
+                + "function nmpStageVideo(id,shouldPlay){"
+                + "pendingVideoId=id||'';pendingShouldPlay=!!shouldPlay;}"
                 + "function nmpLoadVideo(id,shouldPlay){"
                 + "pendingVideoId=id||'';pendingShouldPlay=!!shouldPlay;"
                 + "if(!player||!ytReady)return;"
                 + "try{"
                 + "if(!pendingVideoId){loadedVideoId='';ensureReportTimer(false);player.stopVideo();report();return;}"
                 + "if(loadedVideoId===pendingVideoId){"
-                + "if(pendingShouldPlay&&isVis()){player.playVideo();ensureReportTimer(true);}"
+                + "if(pendingShouldPlay&&isVis()){"
+                + "var st=player.getPlayerState?player.getPlayerState():-1;"
+                + "if(st!==1&&st!==3){player.playVideo();}"
+                + "ensureReportTimer(true);}"
                 + "else if(!pendingShouldPlay){player.pauseVideo();ensureReportTimer(false);}"
                 + "report();return;}"
-                + "loadedVideoId=pendingVideoId;"
-                + "if(pendingShouldPlay&&isVis()){player.loadVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(true);}"
-                + "else{player.cueVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(false);}"
+                + "if(pendingShouldPlay&&isVis()){loadedVideoId=pendingVideoId;player.loadVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(true);}"
+                + "else if(!pendingShouldPlay){loadedVideoId=pendingVideoId;player.cueVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(false);}"
+                + "else{ensureReportTimer(false);}"
                 + "report();"
                 + "}catch(_){}}"
                 + "function nmpSetPlay(p){"
@@ -1159,9 +1185,9 @@ public class MainActivity extends NativeActivity {
                 + "playerVars:{autoplay:0,playsinline:1,controls:1,rel:0,enablejsapi:1,origin:'" + YT_APP_ORIGIN + "'},"
                 + "events:{"
                 + "onReady:function(e){ytReady=true;try{if(typeof NmpBridge!=='undefined')NmpBridge.onPlayerReady();}catch(_){}"
-                + "if(pendingVideoId){"
-                + "if(loadedVideoId===pendingVideoId){if(pendingShouldPlay&&isVis()){try{e.target.playVideo();ensureReportTimer(true);}catch(_){}}}"
-                + "else{nmpLoadVideo(pendingVideoId,pendingShouldPlay);}"
+                + "if(pendingVideoId&&pendingShouldPlay&&isVis()){"
+                + "if(loadedVideoId===pendingVideoId){try{var st=e.target.getPlayerState?e.target.getPlayerState():-1;if(st!==1&&st!==3){e.target.playVideo();}ensureReportTimer(true);}catch(_){}}"
+                + "else{nmpLoadVideo(pendingVideoId,true);}"
                 + "}},"
                 + "onStateChange:function(e){"
                 + "var active=(e.data===1||e.data===3);"
@@ -1177,8 +1203,10 @@ public class MainActivity extends NativeActivity {
 
     /**
      * Lazily prewarms the official YouTube IFrame API shell when the user enters the YouTube tab.
-     * Strictly zero audio/playback (`autoplay:0`, empty videoId, hidden host) until a user selects
-     * a track while the viewport is visible (>= 220x220 dp).
+     * Uses View.INVISIBLE (with real >=260x260 dp layout, alpha=0, non-clickable/non-focusable)
+     * so Chromium WebView actually downloads, parses, and initializes iframe_api + YT.Player
+     * in the background with strictly zero audio/playback (`autoplay:0`, empty videoId,
+     * `ytViewportVisible = false`) until a user selects a track while visible (>= 220x220 dp).
      */
     public void ytPrewarmPlayerInstance() {
         runOnUiThread(() -> {
@@ -1188,13 +1216,17 @@ public class MainActivity extends NativeActivity {
             try {
                 ensureYtPlayerHost();
                 if (ytPlayerView == null) return;
-                if (ytOverlayHost != null && !ytViewportVisible) {
-                    ytOverlayHost.setVisibility(View.GONE);
+                if (!ytViewportVisible) {
+                    setYtOverlayHiddenWarm();
                 }
                 ytPendingPlayWhenVisible = false;
                 ytIsPlaying = false;
                 ytShellLoaded = true;
                 ytPlayerReady = false;
+                try {
+                    ytPlayerView.onResume();
+                } catch (Throwable ignored) {
+                }
                 String html = buildYtPlayerShellHtml("", false);
                 ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
             } catch (Throwable t) {
@@ -1227,13 +1259,24 @@ public class MainActivity extends NativeActivity {
                 if (!ytShellLoaded) {
                     ytShellLoaded = true;
                     ytPlayerReady = false;
+                    if (!vis) {
+                        setYtOverlayHiddenWarm();
+                    }
                     String html = buildYtPlayerShellHtml(videoId, vis);
                     ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
-                } else {
-                    // Warm persistent YT.Player fast path: switch video inside existing iframe without reloading!
+                } else if (vis) {
+                    // Warm persistent YT.Player fast path: viewport is already visible (>= 220x220 dp),
+                    // immediately loadVideoById inside existing iframe without reloading DOM!
                     ytPlayerView.evaluateJavascript(
                             "if(typeof nmpLoadVideo==='function'){nmpLoadVideo('"
-                                    + videoId + "'," + (vis ? "true" : "false") + ");}",
+                                    + videoId + "',true);}",
+                            null);
+                } else {
+                    // Stage videoId without cueVideoById roundtrip: ytSetVideoBoxInstance(true) arrives
+                    // on the next frame (~7 ms) and starts loadVideoById cleanly in a single transition!
+                    ytPlayerView.evaluateJavascript(
+                            "if(typeof nmpStageVideo==='function'){nmpStageVideo('"
+                                    + videoId + "',true);}",
                             null);
                 }
             } catch (Throwable t) {
@@ -1280,9 +1323,7 @@ public class MainActivity extends NativeActivity {
             ytPositionMs = 0L;
             ytDurationMs = 0L;
             ytStateJson = "";
-            if (ytOverlayHost != null) {
-                ytOverlayHost.setVisibility(View.GONE);
-            }
+            setYtOverlayHiddenWarm();
             if (ytPlayerView != null) {
                 try {
                     // Preserve warm YT.Player instance for instant next track start;
@@ -1296,7 +1337,9 @@ public class MainActivity extends NativeActivity {
 
     /**
      * Positions the visible official YouTube IFrame Player (>= 220x220 dp).
-     * When hidden or smaller than the YouTube minimum viewport, playback is paused immediately.
+     * When hidden or smaller than the YouTube minimum viewport, playback is paused immediately
+     * and the host stays View.INVISIBLE (alpha=0, non-clickable) so YT.Player remains warm
+     * with strictly zero hidden playback.
      */
     public void ytSetVideoBoxInstance(boolean visible, int leftPx, int topPx, int widthPx, int heightPx) {
         runOnUiThread(() -> {
@@ -1309,20 +1352,29 @@ public class MainActivity extends NativeActivity {
                     lp.leftMargin = Math.max(0, leftPx);
                     lp.topMargin = Math.max(0, topPx);
                     ytOverlayHost.setLayoutParams(lp);
+                    ytOverlayHost.setClickable(true);
+                    ytOverlayHost.setFocusable(true);
+                    if (ytPlayerView != null) {
+                        ytPlayerView.setClickable(true);
+                        ytPlayerView.setFocusable(true);
+                    }
                     ytOverlayHost.setAlpha(1.0f);
                     ytOverlayHost.setVisibility(View.VISIBLE);
                     ytOverlayHost.bringToFront();
                     ytViewportVisible = true;
                     if (ytPendingPlayWhenVisible && ytPlayerView != null && !ytCurrentVideoId.isEmpty()) {
                         ytPendingPlayWhenVisible = false;
+                        final String vid = ytCurrentVideoId;
                         try {
-                            ytPlayerView.evaluateJavascript("nmpSetPlay(true);", null);
+                            ytPlayerView.evaluateJavascript(
+                                    "if(typeof nmpLoadVideo==='function'){nmpLoadVideo('" + vid + "',true);}",
+                                    null);
                         } catch (Throwable ignored) {
                         }
                     }
                 } else {
                     pauseYtPlayerForVisibility("viewport_hidden");
-                    ytOverlayHost.setVisibility(View.GONE);
+                    setYtOverlayHiddenWarm();
                 }
             } catch (Throwable ignored) {
             }

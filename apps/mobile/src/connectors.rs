@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use nmp_core::{AccountId, ArtworkRef, Playlist, ProviderId, Track, TrackRef};
@@ -156,10 +157,17 @@ pub fn validate_oauth_callback_strict(
         return OAuthCallbackResult::Rejected("Ungültige Redirect-URI-Konfiguration.".to_string());
     };
 
+    fn norm_path(p: &str) -> &str {
+        if p == "/" {
+            ""
+        } else {
+            p
+        }
+    }
     if parsed.scheme() != expected.scheme()
         || parsed.host_str() != expected.host_str()
         || parsed.port() != expected.port()
-        || parsed.path() != expected.path()
+        || norm_path(parsed.path()) != norm_path(expected.path())
     {
         return OAuthCallbackResult::Rejected(
             "Redirect-URI stimmt nicht exakt überein (Callback abgewiesen).".to_string(),
@@ -223,12 +231,22 @@ pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
     (base + jitter).min(10_000)
 }
 
-fn build_client() -> Result<reqwest::Client, ConnectorError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(CONNECTOR_USER_AGENT)
-        .build()
-        .map_err(|e| ConnectorError::Message(format!("HTTP Client Fehler: {e}")))
+static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn shared_client() -> Result<&'static reqwest::Client, ConnectorError> {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .user_agent(CONNECTOR_USER_AGENT)
+                .build()
+                .map_err(|e| format!("HTTP Client Fehler: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| ConnectorError::Message(e.clone()))
 }
 
 async fn send_with_backoff<F>(make_req: F) -> Result<reqwest::Response, ConnectorError>
@@ -284,7 +302,7 @@ pub async fn fetch_youtube_my_playlists(
             "Bitte zuerst mit YouTube anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let url = "https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=25";
     let resp = send_with_backoff(|| client.get(url).bearer_auth(token)).await?;
     if resp.status().as_u16() == 401 {
@@ -308,13 +326,21 @@ pub async fn fetch_youtube_my_playlists(
 pub fn parse_youtube_playlists_json(json: &Value) -> (Vec<Playlist>, Vec<(String, String)>) {
     let mut playlists = Vec::new();
     let mut covers = Vec::new();
+    let mut seen_ids = HashSet::new();
     let Some(items) = json.get("items").and_then(Value::as_array) else {
         return (playlists, covers);
     };
     for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
             continue;
         };
+        if !seen_ids.insert(id.to_string()) {
+            continue;
+        }
         let title = item
             .pointer("/snippet/title")
             .and_then(Value::as_str)
@@ -354,7 +380,179 @@ pub fn parse_youtube_playlists_json(json: &Value) -> (Vec<Playlist>, Vec<(String
     (playlists, covers)
 }
 
-/// Fetches the authenticated user's liked videos via official YouTube Data API v3 (`myRating=like`).
+const YOUTUBE_LIKED_MAX_PAGES: usize = 3;
+const YOUTUBE_LIKED_MUSIC_TARGET: usize = 30;
+
+/// Parses an ISO 8601 duration string (e.g. `PT3M42S`, `PT1H2M3S`, `P1DT2H`) into milliseconds.
+pub fn parse_iso8601_duration_ms(raw: &str) -> u64 {
+    let s = raw.trim();
+    let Some(rest) = s.strip_prefix('P') else {
+        return 0;
+    };
+    if rest.is_empty() {
+        return 0;
+    }
+    let mut in_time = false;
+    let mut total_secs: u64 = 0;
+    let mut num_buf: u64 = 0;
+    let mut has_digits = false;
+    let mut in_fraction = false;
+    for ch in rest.chars() {
+        if ch == 'T' {
+            in_time = true;
+            num_buf = 0;
+            has_digits = false;
+            in_fraction = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            if !in_fraction {
+                num_buf = num_buf
+                    .saturating_mul(10)
+                    .saturating_add((ch as u8 - b'0') as u64);
+                has_digits = true;
+            }
+            continue;
+        }
+        if ch == '.' || ch == ',' {
+            in_fraction = true;
+            continue;
+        }
+        if !has_digits {
+            return 0;
+        }
+        let mult = match (in_time, ch) {
+            (false, 'D') => 86_400u64,
+            (true, 'H') => 3_600u64,
+            (true, 'M') => 60u64,
+            (true, 'S') => 1u64,
+            _ => return 0,
+        };
+        total_secs = total_secs.saturating_add(num_buf.saturating_mul(mult));
+        num_buf = 0;
+        has_digits = false;
+        in_fraction = false;
+    }
+    if has_digits {
+        return 0;
+    }
+    total_secs.saturating_mul(1000)
+}
+
+fn is_youtube_music_item(item: &Value) -> bool {
+    if item
+        .pointer("/snippet/categoryId")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.trim() == "10")
+    {
+        return true;
+    }
+    if let Some(channel) = item.pointer("/snippet/channelTitle").and_then(Value::as_str) {
+        let lower = channel.trim().to_ascii_lowercase();
+        if lower.ends_with(" - topic") || lower.ends_with("vevo") {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_youtube_liked_page_into(
+    json: &Value,
+    seen_ids: &mut HashSet<String>,
+    music_tracks: &mut Vec<Track>,
+    fallback_tracks: &mut Vec<Track>,
+) {
+    let Some(items) = json.get("items").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let Some(vid) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+        else {
+            continue;
+        };
+        if !seen_ids.insert(vid.to_string()) {
+            continue;
+        }
+        let title = item
+            .pointer("/snippet/title")
+            .and_then(Value::as_str)
+            .unwrap_or("YouTube Video")
+            .to_string();
+        let channel = item
+            .pointer("/snippet/channelTitle")
+            .and_then(Value::as_str)
+            .unwrap_or("YouTube")
+            .to_string();
+        let duration_ms = item
+            .pointer("/contentDetails/duration")
+            .and_then(Value::as_str)
+            .map(parse_iso8601_duration_ms)
+            .unwrap_or(0);
+        let artwork = item
+            .pointer("/snippet/thumbnails/high/url")
+            .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+            .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
+            .unwrap_or(ArtworkRef::None);
+        let track = Track {
+            id: TrackRef::new(
+                ProviderId::YouTubeMusic,
+                AccountId::new("youtube-oauth"),
+                vid.to_string(),
+            ),
+            title,
+            artist: channel,
+            album: "YouTube".to_string(),
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms,
+            year: None,
+            genre: None,
+            artwork,
+            codec: Some("YouTube".to_string()),
+            sample_rate_hz: None,
+            bitrate_kbps: None,
+            external_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+            attribution: Some("YouTube".to_string()),
+            replay_gain_db: None,
+        };
+        if is_youtube_music_item(item) {
+            music_tracks.push(track);
+        } else {
+            fallback_tracks.push(track);
+        }
+    }
+}
+
+/// Parses one or more YouTube Data API v3 `videos?myRating=like` pages, prioritizing official Music
+/// items (`categoryId == "10"` or `" - Topic"` / `"VEVO"` channels) with graceful fallback when an
+/// account has zero music-categorized likes.
+pub fn parse_youtube_liked_videos_pages(pages: &[Value]) -> Vec<Track> {
+    let mut seen_ids = HashSet::new();
+    let mut music_tracks = Vec::new();
+    let mut fallback_tracks = Vec::new();
+    for page in pages {
+        collect_youtube_liked_page_into(page, &mut seen_ids, &mut music_tracks, &mut fallback_tracks);
+    }
+    let mut out = if !music_tracks.is_empty() {
+        music_tracks
+    } else {
+        fallback_tracks
+    };
+    for (idx, track) in out.iter_mut().enumerate() {
+        track.track_number = Some((idx + 1) as u32);
+    }
+    out
+}
+
+/// Fetches the authenticated user's liked Music videos via official YouTube Data API v3 (`myRating=like`).
+/// Paginates up to 3 pages (stopping early once >= 30 Music tracks are found), parses ISO 8601 durations,
+/// and falls back gracefully if zero liked videos match Music.
 pub async fn fetch_youtube_my_liked_videos(
     oauth_token: &str,
 ) -> Result<Vec<Track>, ConnectorError> {
@@ -364,72 +562,65 @@ pub async fn fetch_youtube_my_liked_videos(
             "Bitte zuerst mit YouTube anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
-    let url =
-        "https://www.googleapis.com/youtube/v3/videos?part=snippet&myRating=like&maxResults=50";
-    let resp = send_with_backoff(|| client.get(url).bearer_auth(token)).await?;
-    if resp.status().as_u16() == 401 {
-        return Err(ConnectorError::Unauthorized(
-            "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(ConnectorError::Message(format!(
-            "YouTube Liked Videos HTTP {}",
-            resp.status()
-        )));
-    }
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
-    let mut out = Vec::new();
-    if let Some(items) = json.get("items").and_then(Value::as_array) {
-        for (i, item) in items.iter().enumerate() {
-            let Some(vid) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let title = item
-                .pointer("/snippet/title")
-                .and_then(Value::as_str)
-                .unwrap_or("YouTube Video")
-                .to_string();
-            let channel = item
-                .pointer("/snippet/channelTitle")
-                .and_then(Value::as_str)
-                .unwrap_or("YouTube")
-                .to_string();
-            let artwork = item
-                .pointer("/snippet/thumbnails/high/url")
-                .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
-                .and_then(Value::as_str)
-                .filter(|u| u.starts_with("https://"))
-                .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
-                .unwrap_or(ArtworkRef::None);
-            out.push(Track {
-                id: TrackRef::new(
-                    ProviderId::YouTubeMusic,
-                    AccountId::new("youtube-oauth"),
-                    vid.to_string(),
-                ),
-                title,
-                artist: channel,
-                album: "YouTube".to_string(),
-                album_artist: None,
-                track_number: Some((i + 1) as u32),
-                disc_number: None,
-                duration_ms: 0,
-                year: None,
-                genre: None,
-                artwork,
-                codec: Some("YouTube".to_string()),
-                sample_rate_hz: None,
-                bitrate_kbps: None,
-                external_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
-                attribution: Some("YouTube".to_string()),
-                replay_gain_db: None,
-            });
+    let client = shared_client()?;
+    let mut seen_ids = HashSet::new();
+    let mut music_tracks = Vec::new();
+    let mut fallback_tracks = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    for _page in 0..YOUTUBE_LIKED_MAX_PAGES {
+        let mut url = Url::parse("https://www.googleapis.com/youtube/v3/videos")
+            .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("part", "snippet,contentDetails")
+                .append_pair("myRating", "like")
+                .append_pair("maxResults", "50");
+            if let Some(ref pt) = page_token {
+                pairs.append_pair("pageToken", pt);
+            }
         }
+        let resp = send_with_backoff(|| client.get(url.clone()).bearer_auth(token)).await?;
+        if resp.status().as_u16() == 401 {
+            return Err(ConnectorError::Unauthorized(
+                "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(ConnectorError::Message(format!(
+                "YouTube Liked Videos HTTP {}",
+                resp.status()
+            )));
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
+        collect_youtube_liked_page_into(
+            &json,
+            &mut seen_ids,
+            &mut music_tracks,
+            &mut fallback_tracks,
+        );
+        let next_token = json
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if music_tracks.len() >= YOUTUBE_LIKED_MUSIC_TARGET || next_token.is_none() {
+            break;
+        }
+        page_token = next_token;
+    }
+
+    let mut out = if !music_tracks.is_empty() {
+        music_tracks
+    } else {
+        fallback_tracks
+    };
+    for (idx, track) in out.iter_mut().enumerate() {
+        track.track_number = Some((idx + 1) as u32);
     }
     Ok(out)
 }
@@ -445,7 +636,7 @@ pub async fn fetch_youtube_api_playlist_tracks(
             "Bitte zuerst mit YouTube anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let mut url = Url::parse("https://www.googleapis.com/youtube/v3/playlistItems")
         .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
@@ -534,7 +725,7 @@ pub async fn fetch_youtube_api_search(
             "Bitte zuerst mit YouTube anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let mut url = Url::parse("https://www.googleapis.com/youtube/v3/search")
         .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
@@ -760,7 +951,7 @@ pub async fn fetch_spotify_library(
             "Bitte zuerst mit Spotify anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let pl_resp = send_with_backoff(|| {
         client
             .get("https://api.spotify.com/v1/me/playlists?limit=25")
@@ -838,7 +1029,7 @@ pub async fn fetch_spotify_playlist_tracks(
             "Bitte zuerst mit Spotify anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=50");
     let resp = send_with_backoff(|| client.get(&url).bearer_auth(token)).await?;
     if resp.status().as_u16() == 401 {
@@ -885,7 +1076,7 @@ pub async fn fetch_spotify_search(
             "Bitte zuerst mit Spotify anmelden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let mut url = Url::parse("https://api.spotify.com/v1/search")
         .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
@@ -944,7 +1135,7 @@ pub async fn spotify_connect_play(
             "Kein Spotify-Token vorhanden.".to_string(),
         ));
     }
-    let client = build_client()?;
+    let client = shared_client()?;
     let body = serde_json::json!({
         "uris": [format!("spotify:track:{track_id}")]
     });
@@ -1000,7 +1191,7 @@ pub async fn exchange_oauth_pkce_token(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<String, ConnectorError> {
-    let client = build_client()?;
+    let client = shared_client()?;
     let resp = send_with_backoff(|| {
         client.post(token_url).form(&[
             ("grant_type", "authorization_code"),
@@ -1027,4 +1218,214 @@ pub async fn exchange_oauth_pkce_token(
         .ok_or_else(|| {
             ConnectorError::Message("OAuth-Antwort enthielt kein access_token.".to_string())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_callback_normalizes_root_slash_and_rejects_evil_subpath() {
+        let mut seen = HashSet::new();
+
+        // Android / Chrome Custom Tabs frequently appends trailing `/` to custom-scheme redirect URIs
+        let ok_trailing_slash = validate_oauth_callback_strict(
+            "zerologmusic://callback/?code=abc&state=st_android_1",
+            MOBILE_OAUTH_REDIRECT_URI,
+            "st_android_1",
+            &mut seen,
+        );
+        assert_eq!(
+            ok_trailing_slash,
+            OAuthCallbackResult::Authorized {
+                code: "abc".to_string()
+            }
+        );
+
+        // Non-root subpath MUST still be strictly rejected!
+        let evil = validate_oauth_callback_strict(
+            "zerologmusic://callback/evil?code=abc&state=st_android_2",
+            MOBILE_OAUTH_REDIRECT_URI,
+            "st_android_2",
+            &mut seen,
+        );
+        assert!(matches!(evil, OAuthCallbackResult::Rejected(_)));
+
+        // Non-root expected path (Google reverse-client-ID) MUST still match exactly
+        let google_redirect = "com.googleusercontent.apps.123456-abc:/oauth2redirect";
+        let ok_google = validate_oauth_callback_strict(
+            "com.googleusercontent.apps.123456-abc:/oauth2redirect?code=g123&state=st_g1",
+            google_redirect,
+            "st_g1",
+            &mut seen,
+        );
+        assert_eq!(
+            ok_google,
+            OAuthCallbackResult::Authorized {
+                code: "g123".to_string()
+            }
+        );
+
+        let bad_google = validate_oauth_callback_strict(
+            "com.googleusercontent.apps.123456-abc:/oauth2redirect/evil?code=g123&state=st_g2",
+            google_redirect,
+            "st_g2",
+            &mut seen,
+        );
+        assert!(matches!(bad_google, OAuthCallbackResult::Rejected(_)));
+    }
+
+    #[test]
+    fn parse_iso8601_duration_ms_handles_standard_and_edge_cases() {
+        assert_eq!(parse_iso8601_duration_ms("PT3M42S"), 222_000);
+        assert_eq!(parse_iso8601_duration_ms("PT1H2M3S"), 3_723_000);
+        assert_eq!(parse_iso8601_duration_ms("PT45S"), 45_000);
+        assert_eq!(parse_iso8601_duration_ms("PT5M"), 300_000);
+        assert_eq!(parse_iso8601_duration_ms("P1DT2H3M4S"), 93_784_000);
+        assert_eq!(parse_iso8601_duration_ms("PT3M42.5S"), 222_000);
+        assert_eq!(parse_iso8601_duration_ms("PT0S"), 0);
+        assert_eq!(parse_iso8601_duration_ms(""), 0);
+        assert_eq!(parse_iso8601_duration_ms("invalid"), 0);
+        assert_eq!(parse_iso8601_duration_ms("PT3M42"), 0);
+    }
+
+    #[test]
+    fn youtube_liked_videos_filters_music_only_and_falls_back_when_none_match() {
+        let page1 = serde_json::json!({
+            "items": [
+                {
+                    "id": "vid_music_10",
+                    "snippet": {
+                        "title": "Daft Punk - Instant Crush",
+                        "channelTitle": "Daft Punk",
+                        "categoryId": "10"
+                    },
+                    "contentDetails": { "duration": "PT5M37S" }
+                },
+                {
+                    "id": "vid_vlog_22",
+                    "snippet": {
+                        "title": "Daily Vlog #42",
+                        "channelTitle": "SomeVlogger",
+                        "categoryId": "22"
+                    },
+                    "contentDetails": { "duration": "PT12M10S" }
+                },
+                {
+                    "id": "vid_meme_23",
+                    "snippet": {
+                        "title": "Funny Meme Compilation",
+                        "channelTitle": "MemeCentral",
+                        "categoryId": "23"
+                    },
+                    "contentDetails": { "duration": "PT4M05S" }
+                },
+                {
+                    "id": "vid_react_24",
+                    "snippet": {
+                        "title": "Reaction Video",
+                        "channelTitle": "ReactTV",
+                        "categoryId": "24"
+                    },
+                    "contentDetails": { "duration": "PT18M00S" }
+                },
+                {
+                    "id": "vid_topic",
+                    "snippet": {
+                        "title": "Nightcall",
+                        "channelTitle": "Kavinsky - Topic",
+                        "categoryId": "24"
+                    },
+                    "contentDetails": { "duration": "PT4M18S" }
+                },
+                {
+                    "id": "vid_vevo",
+                    "snippet": {
+                        "title": "Rolling in the Deep",
+                        "channelTitle": "AdeleVEVO",
+                        "categoryId": "24"
+                    },
+                    "contentDetails": { "duration": "PT3M48S" }
+                }
+            ]
+        });
+
+        let filtered = parse_youtube_liked_videos_pages(&[page1]);
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered[0].id.opaque_id, "vid_music_10");
+        assert_eq!(filtered[0].duration_ms, 337_000);
+        assert_eq!(filtered[0].track_number, Some(1));
+        assert_eq!(filtered[1].id.opaque_id, "vid_topic");
+        assert_eq!(filtered[1].duration_ms, 258_000);
+        assert_eq!(filtered[1].track_number, Some(2));
+        assert_eq!(filtered[2].id.opaque_id, "vid_vevo");
+        assert_eq!(filtered[2].duration_ms, 228_000);
+        assert_eq!(filtered[2].track_number, Some(3));
+
+        // Fallback: if ZERO liked videos match Music across all pages, keep fetched items gracefully
+        let non_music_only = serde_json::json!({
+            "items": [
+                {
+                    "id": "vid_only_22",
+                    "snippet": {
+                        "title": "Acoustic Tutorial",
+                        "channelTitle": "GuitarCoach",
+                        "categoryId": "22"
+                    },
+                    "contentDetails": { "duration": "PT6M15S" }
+                }
+            ]
+        });
+        let fallback = parse_youtube_liked_videos_pages(&[non_music_only]);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id.opaque_id, "vid_only_22");
+        assert_eq!(fallback[0].duration_ms, 375_000);
+    }
+
+    #[test]
+    fn youtube_playlists_parser_deduplicates_by_playlist_id() {
+        let json = serde_json::json!({
+            "items": [
+                {
+                    "id": "PL_ALPHA",
+                    "snippet": {
+                        "title": "Roadtrip Synthwave",
+                        "channelTitle": "Luca",
+                        "thumbnails": { "high": { "url": "https://i.ytimg.com/vi/a/hqdefault.jpg" } }
+                    },
+                    "contentDetails": { "itemCount": 14 }
+                },
+                {
+                    "id": "PL_ALPHA",
+                    "snippet": {
+                        "title": "Roadtrip Synthwave",
+                        "channelTitle": "Luca",
+                        "thumbnails": { "high": { "url": "https://i.ytimg.com/vi/a/hqdefault.jpg" } }
+                    },
+                    "contentDetails": { "itemCount": 14 }
+                },
+                {
+                    "id": "PL_BETA",
+                    "snippet": {
+                        "title": "Late Night Jazz",
+                        "channelTitle": "Luca"
+                    },
+                    "contentDetails": { "itemCount": 8 }
+                }
+            ]
+        });
+
+        let (playlists, covers) = parse_youtube_playlists_json(&json);
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].id.opaque_id, "PL_ALPHA");
+        assert_eq!(playlists[1].id.opaque_id, "PL_BETA");
+        assert_eq!(covers.len(), 1);
+    }
+
+    #[test]
+    fn shared_client_reuses_singleton_http2_pool() {
+        let c1 = shared_client().expect("shared client initializes");
+        let c2 = shared_client().expect("shared client reuses singleton");
+        assert!(std::ptr::eq(c1, c2));
+    }
 }
