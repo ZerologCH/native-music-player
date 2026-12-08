@@ -1,23 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ch.zerolog.musicplayer"
-    android:versionCode="2"
-    android:versionName="0.1.1">
+    android:versionCode="3"
+    android:versionName="0.1.2">
 
-    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:required="false" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="false" />
 
     <application
         android:label="ZeroLog Music"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="true"
-        android:extractNativeLibs="true"
+        android:extractNativeLibs="false"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="false">
 
         <activity
@@ -25,8 +27,9 @@
             android:label="ZeroLog Music"
             android:exported="true"
             android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
-            android:theme="@android:style/Theme.NoTitleBar">
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|density|fontScale"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
             <meta-data
                 android:name="android.app.lib_name"

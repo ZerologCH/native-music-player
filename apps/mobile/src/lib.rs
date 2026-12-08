@@ -1,9 +1,9 @@
-//! ZeroLog Native Music Player v0.1.1 — Pure Rust Android Mobile App (RedMagic 11 Pro / Android 15 ready).
+//! ZeroLog Native Music Player v0.1.2 — Pure Rust Android 16 Mobile App (RedMagic 11 Pro / API 36).
 //!
 //! Shares `nmp-core`, `nmp-audio`, `nmp-storage`, `nmp-providers`, and `nmp-ui` directly
 //! with the desktop client. Renders a touch-first mobile interface via `egui 0.31` + `eframe`
-//! (`glow` OpenGL ES 3.0 + `android-native-activity`) and drives native PCM playback on a
-//! dedicated background audio thread (`cpal` / Oboe / AAudio) with zero UI-thread lock contention.
+//! (`wgpu` Vulkan 1.3 + GLES fallback + `android-native-activity`) and drives native PCM playback
+//! on a dedicated background audio thread (`cpal` / Oboe / AAudio) with zero UI-thread lock contention.
 
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -414,11 +414,11 @@ pub struct MobileMusicApp {
     telemetry: Arc<Mutex<AudioTelemetry>>,
     audio_stop: Arc<AtomicBool>,
     radio_gen: Arc<AtomicU64>,
-    _storage: Storage,
+    _storage: Option<Storage>,
     registry: ProviderRegistry,
     local_provider: Arc<LocalProvider>,
     youtube_provider: Arc<YouTubeMusicProvider>,
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     eq_enabled: bool,
     eq_gains_db: [f32; EQ_BAND_COUNT],
     volume: f32,
@@ -448,9 +448,7 @@ impl MobileMusicApp {
                 let _ = std::fs::create_dir_all(dir);
                 Storage::open(&dir.join("zerolog-music.db")).ok()
             })
-            .unwrap_or_else(|| {
-                Storage::open_in_memory().expect("in-memory SQLite storage must open")
-            });
+            .or_else(|| Storage::open_in_memory().ok());
 
         let mut registry = ProviderRegistry::with_default_providers();
         let local_provider = Arc::new(LocalProvider::new_default());
@@ -475,7 +473,13 @@ impl MobileMusicApp {
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("tokio runtime must start");
+            .ok()
+            .or_else(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+            });
 
         let mut music_dirs = vec![
             PathBuf::from("/storage/emulated/0/Music"),
@@ -712,10 +716,16 @@ impl MobileMusicApp {
             shuffle: false,
             youtube_risk_checked: false,
             youtube_resolver_binary: DEFAULT_YT_RESOLVER_BINARY.to_string(),
-            status_banner: None,
+            status_banner: Some(
+                "ZeroLog Music v0.1.2 (Android 16 · Vulkan) · Tap Studio Check, Radio, or Scan."
+                    .to_string(),
+            ),
             music_dirs,
         };
 
+        // Do not walk external storage synchronously during startup (avoids ANR / permission races
+        // on Android 16 before first frame). Users can tap Scan anytime.
+        #[cfg(not(target_os = "android"))]
         app.scan_local_music();
         app
     }
@@ -776,8 +786,12 @@ impl MobileMusicApp {
             self.tracks.clear();
             return;
         };
+        let Some(rt) = self.rt.as_ref() else {
+            self.tracks.clear();
+            return;
+        };
         let page = PageRequest::new(500);
-        match self.rt.block_on(provider.library_tracks(page)) {
+        match rt.block_on(provider.library_tracks(page)) {
             Ok(p) => {
                 self.tracks = p.items;
             }
@@ -908,9 +922,13 @@ impl MobileMusicApp {
         let url = station.url.clone();
         let name = station.name.clone();
 
-        self.rt.spawn(async move {
+        let Some(rt) = self.rt.as_ref() else {
+            self.status_banner = Some("Async radio runtime unavailable.".to_string());
+            return;
+        };
+        rt.spawn(async move {
             let client = match reqwest::Client::builder()
-                .user_agent("ZeroLogNativeMusicPlayer/0.1.1")
+                .user_agent("ZeroLogNativeMusicPlayer/0.1.2")
                 .connect_timeout(Duration::from_secs(10))
                 .build()
             {
@@ -1082,10 +1100,10 @@ impl MobileMusicApp {
             self.status_banner = Some(msg);
         }
 
-        // Top safe-area + header bar (clears RedMagic 11 Pro / Android 15 status bar cleanly)
+        // Top safe-area + header bar (clears RedMagic 11 Pro / Android 16 edge-to-edge status bar)
         egui::TopBottomPanel::top("mobile_top_bar").show(ctx, |ui| {
             #[cfg(target_os = "android")]
-            ui.add_space(28.0);
+            ui.add_space(40.0);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading("ZeroLog Music");
@@ -1181,7 +1199,7 @@ impl MobileMusicApp {
                 }
             });
             #[cfg(target_os = "android")]
-            ui.add_space(18.0);
+            ui.add_space(22.0);
             ui.add_space(4.0);
         });
 
@@ -1683,15 +1701,70 @@ impl eframe::App for MobileMusicApp {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub fn android_main(app: android_activity::AndroidApp) {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("ZeroLogMusic"),
+    );
+
     let data_dir = app.internal_data_path();
+    let crash_dir = data_dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("ZeroLogMusic Rust panic: {info}");
+        log::error!("{msg}");
+        if let Some(dir) = &crash_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("last_rust_crash.txt"), msg);
+        }
+    }));
+
+    log::info!("ZeroLog Music v0.1.2 starting on Android 16 (wgpu Vulkan + GLES fallback)");
+
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    wgpu_setup.instance_descriptor = eframe::wgpu::InstanceDescriptor {
+        backends: eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL,
+        flags: eframe::wgpu::InstanceFlags::empty(),
+        backend_options: eframe::wgpu::BackendOptions::default(),
+    };
+    wgpu_setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        let limits = eframe::wgpu::Limits::downlevel_webgl2_defaults()
+            .using_resolution(adapter.limits());
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("zerolog-music-android16"),
+            required_features: eframe::wgpu::Features::empty(),
+            required_limits: limits,
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+        }
+    });
+
     let mut options = eframe::NativeOptions::default();
     options.android_app = Some(app);
+    options.renderer = eframe::Renderer::Wgpu;
+    options.depth_buffer = 0;
+    options.stencil_buffer = 0;
+    options.multisampling = 0;
+    options.persist_window = false;
+    options.persistence_path = None;
+    options.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::AutoVsync,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        ..Default::default()
+    };
 
-    let _ = eframe::run_native(
+    let err_dir = data_dir.clone();
+    if let Err(err) = eframe::run_native(
         "ZeroLog Music",
         options,
         Box::new(move |_cc| Ok(Box::new(MobileMusicApp::new(data_dir)))),
-    );
+    ) {
+        let msg = format!("eframe::run_native failed: {err}");
+        log::error!("{msg}");
+        if let Some(dir) = &err_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("last_rust_crash.txt"), msg);
+        }
+    }
 }
 
 #[cfg(test)]

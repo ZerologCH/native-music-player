@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Pure-Rust Android music player sharing nmp-core, nmp-audio, nmp-providers, nmp-storage, and nmp-ui."
+description = "Pure-Rust Android 16 music player sharing nmp-core, nmp-audio, nmp-providers, nmp-storage, and nmp-ui."
 
 [lib]
 name = "native_music_player_android"
@@ -37,8 +37,11 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
+wgpu = { version = "24.0", default-features = false, features = ["wgsl"] }
 android-activity = { version = "0.6.0", features = ["native-activity"] }
+android_logger = "0.14"
+log = "0.4"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { workspace = true }
