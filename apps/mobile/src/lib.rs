@@ -1285,8 +1285,25 @@ struct PendingOAuth {
     provider: ProviderId,
     client_id: String,
     token_url: String,
+    redirect_uri: String,
     pkce: PkceChallenge,
     created_at: Instant,
+}
+
+/// Computes the Google Android reverse-client-ID redirect URI (`com.googleusercontent.apps.<id>:/oauth2redirect`)
+/// for Google Android OAuth 2.0 PKCE clients, falling back to `MOBILE_OAUTH_REDIRECT_URI` for other IDs.
+pub fn google_android_redirect_uri(client_id: &str) -> String {
+    let trimmed = client_id.trim();
+    if let Some(prefix) = trimmed.strip_suffix(".apps.googleusercontent.com") {
+        if !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return format!("com.googleusercontent.apps.{prefix}:/oauth2redirect");
+        }
+    }
+    MOBILE_OAUTH_REDIRECT_URI.to_string()
 }
 
 #[derive(serde::Deserialize)]
@@ -2013,12 +2030,13 @@ impl MobileMusicApp {
         self.persist_prefs();
 
         if let Some(cid) = self.effective_youtube_client_id() {
+            let redirect_uri = google_android_redirect_uri(&cid);
             let pkce = PkceChallenge::generate();
             if let Ok(mut url) = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
                 url.query_pairs_mut()
                     .append_pair("client_id", &cid)
                     .append_pair("response_type", "code")
-                    .append_pair("redirect_uri", MOBILE_OAUTH_REDIRECT_URI)
+                    .append_pair("redirect_uri", &redirect_uri)
                     .append_pair("code_challenge_method", "S256")
                     .append_pair("code_challenge", &pkce.challenge)
                     .append_pair("state", &pkce.state)
@@ -2027,6 +2045,7 @@ impl MobileMusicApp {
                     provider: ProviderId::YouTubeMusic,
                     client_id: cid,
                     token_url: "https://oauth2.googleapis.com/token".to_string(),
+                    redirect_uri,
                     pkce,
                     created_at: Instant::now(),
                 });
@@ -2075,6 +2094,7 @@ impl MobileMusicApp {
                         provider: ProviderId::Spotify,
                         client_id: cid,
                         token_url: "https://accounts.spotify.com/api/token".to_string(),
+                        redirect_uri: MOBILE_OAUTH_REDIRECT_URI.to_string(),
                         pkce,
                         created_at: Instant::now(),
                     });
@@ -3156,9 +3176,10 @@ impl MobileMusicApp {
         }
 
         let expected_state = pending_ref.pkce.state.clone();
+        let expected_redirect_uri = pending_ref.redirect_uri.clone();
         let outcome = validate_oauth_callback_strict(
             callback_url,
-            MOBILE_OAUTH_REDIRECT_URI,
+            &expected_redirect_uri,
             &expected_state,
             &mut self.consumed_oauth_states,
         );
@@ -3183,7 +3204,7 @@ impl MobileMusicApp {
                             &pending.client_id,
                             &code,
                             pending.pkce.verifier.expose_secret(),
-                            MOBILE_OAUTH_REDIRECT_URI,
+                            &pending.redirect_uri,
                         )
                         .await
                         {
@@ -3911,6 +3932,7 @@ mod tests {
             provider: ProviderId::YouTubeMusic,
             client_id: "test-client".to_string(),
             token_url: "https://oauth2.googleapis.com/token".to_string(),
+            redirect_uri: MOBILE_OAUTH_REDIRECT_URI.to_string(),
             pkce,
             created_at: Instant::now(),
         });
@@ -3934,6 +3956,7 @@ mod tests {
             provider: ProviderId::YouTubeMusic,
             client_id: "test-client".to_string(),
             token_url: "https://oauth2.googleapis.com/token".to_string(),
+            redirect_uri: MOBILE_OAUTH_REDIRECT_URI.to_string(),
             pkce: pkce2,
             created_at: Instant::now() - Duration::from_secs(301),
         });
@@ -4353,7 +4376,7 @@ mod tests {
                 .expect("Google OAuth PKCE URL opened");
             assert!(opened.starts_with("https://accounts.google.com/o/oauth2/v2/auth"));
             assert!(opened.contains("code_challenge_method=S256"));
-            assert!(opened.contains("zerologmusic%3A%2F%2Fcallback"));
+            assert!(opened.contains("com.googleusercontent.apps.9876543210-android%3A%2Foauth2redirect"));
             assert!(opened.contains(test_cid));
             assert!(!opened.contains("client_secret"));
         }
