@@ -3,12 +3,12 @@
 **Date:** 2026-12-08  
 **Branch:** `feat/compliance-security-v021` (remediation of baseline `v0.2.0` / `dd0e871`)  
 **Operator / Owner:** Gian-Luca Luongo (ZeroLog — natural person, Dorfstrasse 77, 5430 Wettingen, Switzerland; `info@zerolog.ch`)  
-**Build & Test Host:** `zl-build-lnx` (`Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz`, 32 vCPU, 31 GiB RAM, Linux `x86_64`)  
+**Build & Test Host:** Linux `x86_64` CI build VM (`Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz`, 32 vCPU, 31 GiB RAM)  
 **Canonical Gate References:** [`docs/ACCEPTANCE_GATES_A1_A11.md`](../ACCEPTANCE_GATES_A1_A11.md) (`A1` Existing scope · `A2` Council · `A3` 1,000 FPS · `A4` 1 GiB RAM · `A5` Performance 20x/50x · `A6` Accessibility · `A7` Energy · `A8` Library · `A9` Platform · `A10` SDK · `A11` Compliance) · [`docs/RELEASE_GATES.md`](../RELEASE_GATES.md) (`G0`–`G8`) · [`docs/transfer/RELEASE_GATES.md`](../transfer/RELEASE_GATES.md) (`T0`–`T7`)
 
 ---
 
-## 1. Automated Unit, Integration & Release Performance Tests (**283 passed, 0 failed**)
+## 1. Automated Unit, Integration & Release Performance Tests (**289 passed, 0 failed**)
 
 | Suite / Crate | Command | Result |
 |---|---|---|
@@ -74,7 +74,7 @@
 | Live Google OAuth + YouTube Data API v3 + Visible IFrame + Data Portability | **BLOCKED (Gate `G4` / `T5` / `A11`)** | Requires Google Cloud OAuth consent screen verification (`youtube.readonly` / write scopes) + YouTube API Audit + authorized test account |
 | Competitor Benchmarking vs Spotify Desktop / YouTube Music Web (`20x`/`50x` & `50%`/`80%`) | **BLOCKED (Gate `G5` / `A5` / `A7` / `A11`)** | Spotify Developer Policy §III (3.13) restricts benchmarking without written permission |
 | Physical iGPU `>= 1,000 FPS` `GpuCompletedPresent >= 60s` | **NOT TESTED (Gate `A3`)** | Headless Xeon Linux build VM has no physical iGPU (`CpuSceneThroughput` verified at `3,510.3 FPS` / `mean 0.285 ms` / `15.82 MiB` RSS); real-device owner run scripted in [`OWNER_TEST_GUIDE.md`](../../OWNER_TEST_GUIDE.md) |
-| Whole-System `1 GiB` Linux VM + Official Browser/Player Soak | **NOT TESTED (Gate `A4`)** | Native component budgets all PASS (`12.68 MiB` idle, `16.00 MiB` 100k steady, `17.58 MiB` playback+EQ); `qemu-system-x86_64` is not installed on `zl-build-lnx`, so whole-system `1 GiB` Linux VM + 60-min soak requires a QEMU/KVM runner or physical low-end device per [`docs/performance/1GB_RAM_TEST_PLAN.md`](../performance/1GB_RAM_TEST_PLAN.md) |
+| Whole-System `1 GiB` Linux VM + Official Browser/Player Soak | **NOT TESTED (Gate `A4`)** | Native component budgets all PASS (`12.68 MiB` idle, `16.00 MiB` 100k steady, `17.58 MiB` playback+EQ); `qemu-system-x86_64` is not installed on the CI build VM, so whole-system `1 GiB` Linux VM + 60-min soak requires a QEMU/KVM runner or physical low-end device per [`docs/performance/1GB_RAM_TEST_PLAN.md`](../performance/1GB_RAM_TEST_PLAN.md) |
 | Manual Assistive Technology (Narrator/NVDA, VoiceOver, Orca, Android TalkBack) | **NOT TESTED (Gate `A6`)** | Requires physical desktop & smartphone AT sessions per [`docs/accessibility/WCAG2ICT_MATRIX.md`](../accessibility/WCAG2ICT_MATRIX.md) & [`OWNER_TEST_GUIDE.md`](../../OWNER_TEST_GUIDE.md) |
 | Physical Energy / Battery & External Power-Meter Trials | **NOT TESTED (Gate `A7`)** | Requires physical laptop/battery + external USB-C/wall power meter per [`docs/performance/ENERGY_PROTOCOL.md`](../performance/ENERGY_PROTOCOL.md) |
 | Physical Laptop & Android 16 Smartphone Real-Device Validation | **NOT TESTED (Gate `A9` / `OWNER_TEST_GUIDE.md`)** | Turnkey local validation scripts (`scripts/owner-test/run-laptop-validation.{ps1,sh}`) and smartphone guide ready for owner execution |

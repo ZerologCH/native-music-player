@@ -5,7 +5,7 @@
 
 **Report Date:** 2026-12-08  
 **Branch:** `feat/compliance-security-v021` · **Version:** `v0.2.1` · **Schema:** `v2.1.0`  
-**Host Hardware:** `zl-build-lnx` (`Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz`, 32 logical cores, 31 GiB RAM, Linux `x86_64`, headless CPU tessellation — no physical iGPU attached)  
+**Host Hardware:** Linux `x86_64` CI build VM (`Intel(R) Xeon(R) Silver 4210 CPU @ 2.20GHz`, 32 logical cores, 31 GiB RAM, headless CPU tessellation — no physical iGPU attached)  
 **Compliance Gate Status (Section 3.2 / Gate G5):** **BLOCKED / NOT VERIFIED** for Spotify Desktop and YouTube Music Web competitor comparisons pending written provider benchmarking permission (Spotify Developer Policy §III / 3.13).
 
 ---
@@ -23,7 +23,7 @@ Implementing SQLite columnar sliding-window pagination (`4 × 128 = <= 512` trac
 | **Loaded 100k Library Steady-State RSS** | **`<= 60 MiB`** | **`204.52 MiB`** *(FAIL)* | **`16.00 MiB`** (`Pss 13.91 MiB` / `PrivDirty 7.50 MiB`) | **`-92.2%` — PASS** |
 | **Active Streaming Playback + 10-Band EQ RSS** | `<= 100 MiB` | full-track PCM | **`17.58 MiB`** (`VmHWM 17.58 MiB`, `73 KiB` decoder scratch) | **PASS** |
 
-*Note on Whole-System 1 GiB Gate `A4`:* All native component memory budgets (`<= 30 MiB` idle, `<= 60 MiB` loaded 100k, `<= 100 MiB` playback) now **PASS** by large margins (`12.68 / 16.00 / 17.58 MiB`). Whole-system `1 GiB` lightweight Linux VM (`qemu-system-x86_64 -m 1024M` + 60-minute soak) remains **`NOT TESTED`** on `zl-build-lnx` because `qemu-system-x86_64` is not installed on the build host (requires physical low-end hardware or a dedicated QEMU/KVM test runner).
+*Note on Whole-System 1 GiB Gate `A4`:* All native component memory budgets (`<= 30 MiB` idle, `<= 60 MiB` loaded 100k, `<= 100 MiB` playback) now **PASS** by large margins (`12.68 / 16.00 / 17.58 MiB`). Whole-system `1 GiB` lightweight Linux VM (`qemu-system-x86_64 -m 1024M` + 60-minute soak) remains **`NOT TESTED`** on the CI build VM because `qemu-system-x86_64` is not installed there (requires physical low-end hardware or a dedicated QEMU/KVM test runner).
 
 ### Primary Workload Measurements (100,000 Tracks, Disk-Backed SQLite FTS5)
 
@@ -43,7 +43,7 @@ Implementing SQLite columnar sliding-window pagination (`4 × 128 = <= 512` trac
 
 ## 2. Absolute Budget & Gate Summary
 
-| Budget / Gate | Target | Measured (`zl-build-lnx`) | Status |
+| Budget / Gate | Target | Measured (Linux `x86_64` CI VM) | Status |
 |---|---|---|---|
 | Cold native shell startup | `<= 300 ms` median | **`40.24 ms`** (`--validate-device`: `23.97 ms`) | **PASS** (headless) / **PENDING** live GPU window |
 | Warm native shell startup | `<= 100 ms` median | **`23.89 ms`** `[23.65–24.86 ms]` | **PASS** (headless) / **PENDING** live GPU window |
