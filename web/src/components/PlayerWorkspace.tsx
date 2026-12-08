@@ -484,72 +484,6 @@ export function PlayerWorkspace({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [dropNotice, setDropNotice] = useState<string | null>(null);
   const [uploadedLocalCatalog, setUploadedLocalCatalog] = useState<AudioTrack[]>([]);
-  const [youtubeOptInEnabled, setYoutubeOptInEnabled] = useState<boolean>(() => {
-    try {
-      const raw = window.localStorage.getItem('nmp.youtube_opt_in.v1');
-      if (!raw) return false;
-      const parsed = JSON.parse(raw) as { enabled?: boolean; riskAcknowledged?: boolean };
-      return Boolean(parsed.enabled && parsed.riskAcknowledged);
-    } catch {
-      return false;
-    }
-  });
-  const [youtubeRiskChecked, setYoutubeRiskChecked] = useState<boolean>(() => {
-    try {
-      const raw = window.localStorage.getItem('nmp.youtube_opt_in.v1');
-      if (!raw) return false;
-      const parsed = JSON.parse(raw) as { riskAcknowledged?: boolean };
-      return Boolean(parsed.riskAcknowledged);
-    } catch {
-      return false;
-    }
-  });
-  const [youtubeResolverBin, setYoutubeResolverBin] = useState<string>(() => {
-    try {
-      const raw = window.localStorage.getItem('nmp.youtube_opt_in.v1');
-      if (!raw) return 'yt-dlp';
-      const parsed = JSON.parse(raw) as { resolverBinary?: string };
-      return typeof parsed.resolverBinary === 'string' && parsed.resolverBinary.trim().length > 0
-        ? parsed.resolverBinary.trim()
-        : 'yt-dlp';
-    } catch {
-      return 'yt-dlp';
-    }
-  });
-
-  const handleToggleYouTubeOptIn = useCallback(
-    (connect: boolean) => {
-      const trimmed = youtubeResolverBin.trim();
-      if (connect) {
-        if (!youtubeRiskChecked || trimmed.length === 0) {
-          return;
-        }
-        setYoutubeOptInEnabled(true);
-        setYoutubeResolverBin(trimmed);
-        try {
-          window.localStorage.setItem(
-            'nmp.youtube_opt_in.v1',
-            JSON.stringify({
-              enabled: true,
-              riskAcknowledged: true,
-              resolverBinary: trimmed,
-            }),
-          );
-        } catch {
-          // Ignore storage quota or sandbox errors
-        }
-      } else {
-        setYoutubeOptInEnabled(false);
-        setYoutubeRiskChecked(false);
-        try {
-          window.localStorage.removeItem('nmp.youtube_opt_in.v1');
-        } catch {
-          // Ignore storage quota or sandbox errors
-        }
-      }
-    },
-    [youtubeResolverBin, youtubeRiskChecked],
-  );
 
   const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -943,16 +877,13 @@ export function PlayerWorkspace({
     }
 
     const isYouTube = activeProvider.id === 'youtube';
-    const isYouTubeConnected = isYouTube && youtubeOptInEnabled;
     const isBlocked = activeProvider.gateStatus === 'blocked';
     const isApproval = activeProvider.gateStatus === 'requires-approval';
-    const bannerClass = isYouTubeConnected
-      ? 'policy-banner is-warn'
-      : isBlocked
-        ? 'policy-banner is-error'
-        : isApproval
-          ? 'policy-banner is-warn'
-          : 'policy-banner is-info';
+    const bannerClass = isBlocked
+      ? 'policy-banner is-error'
+      : isApproval
+        ? 'policy-banner is-warn'
+        : 'policy-banner is-info';
 
     return (
       <div
@@ -993,15 +924,10 @@ export function PlayerWorkspace({
             }}
           >
             <p className="policy-banner-title" style={{ margin: 0 }}>
-              {activeProvider.name}:{' '}
-              {isYouTubeConnected
-                ? lang === 'de'
-                  ? 'Auf eigene Gefahr verbunden (eigenes yt-dlp)'
-                  : 'Connected at your own risk (BYO yt-dlp)'
-                : getGateStatusHeadline(activeProvider, lang)}
+              {activeProvider.name}: {getGateStatusHeadline(activeProvider, lang)}
             </p>
             <span className="track-codec-pill">
-              {isYouTubeConnected ? 'BYO yt-dlp (Opt-In)' : activeProvider.playbackBackend}
+              {activeProvider.playbackBackend}
             </span>
             <span className="track-codec-pill">{activeProvider.adrId}</span>
           </div>
@@ -1045,7 +971,7 @@ export function PlayerWorkspace({
 
           {isYouTube ? (
             <div
-              data-testid="yt-opt-in-panel"
+              data-testid="yt-official-handoff-panel"
               style={{
                 marginTop: 12,
                 padding: '10px 12px',
@@ -1053,115 +979,31 @@ export function PlayerWorkspace({
                 border: '1px solid var(--border)',
                 background: 'var(--surface-2)',
                 display: 'flex',
-                flexDirection: 'column',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
                 gap: 8,
               }}
             >
-              {isYouTubeConnected ? (
-                <>
-                  <p
-                    className="policy-banner-text"
-                    style={{ margin: 0, fontSize: 12 }}
-                    data-testid="yt-opt-in-active-note"
-                  >
-                    {lang === 'de'
-                      ? `Opt-In aktiv für lokalen Resolver „${youtubeResolverBin}“. Die eigentliche Ausführung erfolgt ausschliesslich lokal in der nativen Rust-Desktop-App (0 Browser-Netzwerkaufrufe, kein gebündelter DRM-/Werbe-Bypass).`
-                      : `Opt-in active for local resolver "${youtubeResolverBin}". Actual execution runs locally only inside the native Rust desktop app (0 browser network calls, zero bundled DRM/ad bypass).`}
-                  </p>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => handleToggleYouTubeOptIn(false)}
-                      data-testid="yt-disconnect-risk-btn"
-                    >
-                      {lang === 'de'
-                        ? 'Trennen (ADR-002-Standard wiederherstellen)'
-                        : 'Disconnect (restore ADR-002 default)'}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                    <label
-                      htmlFor="yt-resolver-input"
-                      style={{ fontSize: 12, color: 'var(--ink-2)', fontWeight: 500 }}
-                    >
-                      {lang === 'de' ? 'Lokales yt-dlp-Binary:' : 'Local yt-dlp binary:'}
-                    </label>
-                    <input
-                      id="yt-resolver-input"
-                      data-testid="yt-resolver-input"
-                      type="text"
-                      value={youtubeResolverBin}
-                      onChange={(e) => setYoutubeResolverBin(e.target.value)}
-                      placeholder="yt-dlp"
-                      style={{
-                        background: 'var(--surface)',
-                        color: 'var(--ink)',
-                        border: '1px solid var(--border)',
-                        borderRadius: 6,
-                        padding: '4px 8px',
-                        fontSize: 12,
-                        fontFamily: 'var(--font-mono)',
-                        minWidth: 160,
-                      }}
-                    />
-                  </div>
-                  <label
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      gap: 8,
-                      fontSize: 12,
-                      color: 'var(--ink-2)',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid="yt-risk-checkbox"
-                      checked={youtubeRiskChecked}
-                      onChange={(e) => setYoutubeRiskChecked(e.target.checked)}
-                      style={{ marginTop: 2 }}
-                    />
-                    <span>
-                      {lang === 'de'
-                        ? 'Ich übernehme die alleinige Verantwortung für YouTube-Nutzungsbedingungen (ToS) und nutze mein eigenes lokales yt-dlp-Binary in der Desktop-App.'
-                        : 'I accept sole responsibility for YouTube Terms of Service (ToS) risks and use my own locally installed yt-dlp binary in the desktop app.'}
-                    </span>
-                  </label>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={!youtubeRiskChecked || youtubeResolverBin.trim().length === 0}
-                      onClick={() => handleToggleYouTubeOptIn(true)}
-                      data-testid="yt-connect-risk-btn"
-                      style={{
-                        opacity:
-                          !youtubeRiskChecked || youtubeResolverBin.trim().length === 0 ? 0.5 : 1,
-                      }}
-                    >
-                      {lang === 'de'
-                        ? 'Auf eigene Gefahr verbinden'
-                        : 'Connect at your own risk'}
-                    </button>
-                    <a
-                      href="https://music.youtube.com/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn-secondary"
-                    >
-                      <ExternalLink size={14} aria-hidden="true" />
-                      <span>
-                        {lang === 'de' ? 'Im Browser öffnen' : 'Open in browser'}
-                      </span>
-                    </a>
-                  </div>
-                </>
-              )}
+              <p
+                className="policy-banner-text"
+                style={{ margin: 0, fontSize: 12 }}
+              >
+                {lang === 'de'
+                  ? 'Ausschliesslich offizielle Dienste: keine Stream-Extraktoren, kein verstecktes WebView, kein Werbe- oder DRM-Bypass.'
+                  : 'Official services only: zero stream extractors, zero hidden WebViews, and zero ad or DRM bypass.'}
+              </p>
+              <a
+                href="https://music.youtube.com/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-secondary"
+              >
+                <ExternalLink size={14} aria-hidden="true" />
+                <span>
+                  {lang === 'de' ? 'Offizielles YouTube Music öffnen' : 'Open official YouTube Music'}
+                </span>
+              </a>
             </div>
           ) : null}
         </div>

@@ -1,82 +1,112 @@
-# ZeroLog Native Music Player
+# ZeroLog Music
 
-**A fast, lightweight, good-looking native Rust alternative to the Spotify app and YouTube Music — built for Windows, Linux, and Android 16.**
+> **ZeroLog Music is a free, open-source native Rust music player for Windows, Linux, and Android 16 — built with Concept A ("ZeroLog Swiss Console") precision design, local 100k-track playback, zero Electron, zero ZeroLog telemetry, and strict provider compliance. MIT licensed.**
 
-YouTube Music has no native desktop app and its Android app lags heavily on modern high-refresh-rate phones, while the official Spotify desktop client ships a heavy embedded browser. **ZeroLog Native Music Player** replaces that bloat with a single, 100% MIT-licensed Rust application powered by **`egui`/`eframe`**, **`wgpu` (Vulkan / DX12 / iGPU-preferred)**, **`Symphonia`**, and **Oboe / AAudio / WASAPI** — running smoothly at **144 Hz** with **zero Electron**, **zero hidden scraping**, **zero DRM bypass**, and **zero telemetry**.
+Built in pure Rust with **`egui`/`eframe` 0.31**, **`wgpu` 24 (DX12 / Vulkan / iGPU-preferred)**, **`Symphonia`**, **SQLite FTS5**, and **WASAPI / PipeWire / Oboe (AAudio)**, ZeroLog Music delivers responsive high-refresh-rate rendering, true `0 Hz` render-on-demand idle behavior, low memory overhead, and full offline local playback without shipping an embedded browser runtime.
 
-🌐 **Live Web Preview & Docs:** https://zerolog.ch/music-player/  
-🏛️ **ZeroLog Public Good:** https://zerolog.ch/public-good  
-📦 **Releases (Windows `.exe` & Android 16 `.apk`):** https://github.com/ZerologCH/native-music-player/releases
-
----
-
-## Why ZeroLog Native Music Player?
-
-- **Switch between 3 familiar looks on the fly — without stopping playback:**
-  - **Spotify Look (`Library`):** emerald accent (`#1ED760`), rounded playlist shelves, sleek dark library cards, and quick-play hero controls (`Alt+1` on desktop, 1-tap header pill on Android).
-  - **YouTube Music Look (`Discovery`):** crimson accent (`#FF3B30`), search-first header, horizontal visual album/playlist shelf, and Quick Picks feed (`Alt+2`).
-  - **VLC Classic Look (`Classic`):** amber accent (`#FF9C40`), dense numbered track table, and monospace audio engine telemetry (`Alt+3`).
-- **Built for Spotify & YouTube Music users first (not just self-hosting):**
-  - **Spotify:** Connect via official **Spotify Web API v1 (OAuth 2.0 PKCE `zerologmusic://callback`)** or Bearer token to browse your playlists, Liked Songs, live search, and trigger **Spotify Connect** playback (or open tracks directly in Spotify).
-  - **YouTube Music:** Import any public/unlisted YouTube Music playlist URL instantly (no login needed), sign in with **Google OAuth 2.0 PKCE / YouTube Data API v3** for private playlists and search, or connect your own optional **BYO resolver / Piped server** at your own risk (strictly fail-closed by default under `ADR-002`).
-  - **Local Audio, Radio & Optional Self-Hosted Servers:** Plays local FLAC, MP3, AAC, Ogg Vorbis, and WAV files natively with a real-time **10-band biquad EQ** and ReplayGain, streams curated live HTTPS radio (Radio Swiss Pop/Jazz/Classic, FluxFM, SomaFM), and also supports Subsonic / Navidrome, Jellyfin, and Plex if you run a personal server.
-- **Native Performance, Zero Bloat:**
-  - Pure Rust UI & audio pipeline (`egui 0.31` + `wgpu 24` + `Symphonia 0.5`).
-  - **Android 16 (API 36) native `arm64-v8a` APK:** 16 KB page-size aligned (`-Wl,-z,max-page-size=16384`, `extractNativeLibs=false`, `zipalign -P 16 4`), Vulkan 1.3 + GLES fallback, native Oboe / AAudio 48 kHz stereo output.
-  - **Windows 11 x64 native `.exe`:** DX12 / Vulkan iGPU-preferred rendering, WASAPI audio, Windows Credential Manager.
+- **Web Docs:** https://zerolog.ch/music-player/
+- **ZeroLog Public Good:** https://zerolog.ch/public-good
+- **Releases:** https://github.com/ZerologCH/native-music-player/releases
+- **Architecture & Threat Model:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
+- **Design Council & Parity:** [`docs/design/COUNCIL.md`](docs/design/COUNCIL.md) · [`docs/FEATURE_PARITY.md`](docs/FEATURE_PARITY.md)
+- **Performance & Benchmarks:** [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) · [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+- **Compliance & Release Gates:** [`policy/PROVIDER_COMPLIANCE.md`](policy/PROVIDER_COMPLIANCE.md) · [`docs/RELEASE_GATES.md`](docs/RELEASE_GATES.md)
+- **Privacy, Security & Legal:** [`PRIVACY.md`](PRIVACY.md) · [`SECURITY.md`](SECURITY.md) · [`LEGAL.md`](LEGAL.md) · [`TERMS.md`](TERMS.md) · [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md)
 
 ---
 
-## Downloads
+## Key Features
 
-| Platform | Asset | Link |
-|---|---|---|
-| **Android 16 (`arm64-v8a`)** | `native-music-player-v0.1.4-android16-arm64.apk` | [Download APK (v0.1.4)](https://github.com/ZerologCH/native-music-player/releases/download/v0.1.4/native-music-player-v0.1.4-android16-arm64.apk) |
-| **Windows 11 (`x64`)** | `native-music-player-v0.1.1-windows-x64.exe` | [Download EXE (v0.1.1)](https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-windows-x64.exe) |
-| **Checksums** | `SHA256SUMS.txt` | [v0.1.4 SHA256SUMS](https://github.com/ZerologCH/native-music-player/releases/download/v0.1.4/SHA256SUMS.txt) · [v0.1.1 SHA256SUMS](https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/SHA256SUMS.txt) |
+- **Concept A — "ZeroLog Swiss Console" Visual Identity (WCAG 2.2 AA):**
+  - Clean neutral matte dark/light surfaces, crisp `1 px` structural hierarchy, `Figtree` + tabular `JetBrains Mono` typography, visible keyboard focus rings, AccessKit screen-reader semantics, a collapsible **Queue Drawer**, and an optional **OKLCH-clamped artwork tint** that preserves contrast guarantees.
+- **Three Neutral Layouts — Instant Live Switch Without Stopping Playback:**
+  - **`Library`** (`Ctrl+1` / `Alt+1`): Card-driven library layout with quick-access grid, shelves, and virtualized track table.
+  - **`Discovery`** (`Ctrl+2` / `Alt+2`): Search-first visual browsing layout with compact shelf headers and high-contrast typography.
+  - **`Classic`** (`Ctrl+3` / `Alt+3`): Dense sortable track table with inline audio/GPU engine telemetry.
+  - Switch instantaneously on desktop (`Ctrl+1/2/3` or `Alt+1/2/3`) or with 1 tap on Android without pausing playback or losing queue/search state.
+- **100,000-Track Native Local Audio, Public Radio & Self-Hosted Servers:**
+  - Plays local `FLAC`, `MP3`, `AAC`, `Ogg Vorbis`, and `WAV` files natively via `Symphonia` + WASAPI / PipeWire / AAudio with a real-time **10-band biquad EQ**, ReplayGain, SQLite **FTS5** search, virtualized scrolling, and full background playback.
+  - Streams curated public HTTPS internet radio stations directly from their broadcasters.
+  - Supports optional user-operated OpenSubsonic/Navidrome, Jellyfin, and Plex servers (`ADR-012`) and Bandcamp local imports / `https://` handoff (`ADR-010`).
+- **Four Cleanly Auditable Editions & Strict Provider Compliance:**
+  - `ZeroLog Music Core` (local + radio + self-hosted), `ZeroLog Music Multi-Provider [Gated]`, `YouTube Music Integration Proposal`, and `Spotify Integration Proposal` (`--no-default-features --features spotify-standalone`).
+  - Strict `ActiveWorkspace` isolation (`Local & Radio`, `Spotify`, `YouTube`) — zero cross-provider catalog, search, or queue mixing.
+  - System browser / Android Chrome Custom Tabs OAuth 2.0 PKCE (`S256`) only — zero embedded WebView login, zero cookie capture, zero `Piped` / `yt-dlp` / InnerTube extractors.
+  - OS-backed encrypted credential storage (**Windows Credential Manager**, **Linux Secret Service**, **Android Keystore `AES-256-GCM` `sec_<key>.enc`**) with zero plaintext disk fallback and automatic `401` / Disconnect wipe.
 
 ---
 
-## Architecture & Workspace Layout
+## Integration Availability & Compliance Status
+
+| Integration | Status in `feat/compliance-security-v021` | Playback & API Path | Notes / External Gates |
+|---|---|---|---|
+| **Local Audio (`FLAC`/`MP3`/`AAC`/`OGG`/`WAV`)** | **`Available`** | Native `Symphonia` + 10-band EQ + WASAPI/PipeWire/AAudio | Works 100% offline with zero external accounts |
+| **Public Internet Radio** | **`Available`** | Direct HTTPS broadcast streams (SRG SSR, FluxFM, SomaFM) | User-selected public stations; SSRF & TLS verified |
+| **Self-Hosted (Subsonic / Jellyfin / Plex)** | **`Available`** *(User server)* | Direct HTTPS connection to user-operated servers | Credentials isolated in OS keyring per account |
+| **YouTube / YouTube Music** | **`Gated / Approval Pending`** / **`Official Handoff`** | Official Google OAuth 2.0 PKCE (`youtube.readonly`) + YouTube Data API v3 + visible official YouTube IFrame Player (`controls=1`, pauses on hide/background) & official YouTube Music handoff | Zero hidden/background playback, zero ad modification, zero stream extractors (`Piped`/`yt-dlp`/InnerTube purged). Broad public OAuth requires Google consent screen verification & YouTube API audit ([`docs/compliance/permissions.md`](docs/compliance/permissions.md)). |
+| **Spotify** | **`Gated / Approval Pending`** / **`Official Handoff`** | Official OAuth 2.0 PKCE (4 minimal scopes) + Spotify Web API v1 + Spotify Connect device control & official `open.spotify.com` handoff | Zero raw stream extraction; local EQ hard-blocked (`PlaybackDomain::Spotify`). Development Mode is capped at 5 users; public multi-user distribution requires Extended Quota Mode (registered business + launched service + 250k MAU) and written policy approval (§III.5, §III.11; [`docs/compliance/permissions.md`](docs/compliance/permissions.md)). |
+
+---
+
+## Workspace Layout
 
 ```text
-apps/desktop/       Native Rust desktop app (Windows x64 / Linux x64)
-apps/mobile/        Pure Rust Android 16 (API 36) app (Vulkan + Oboe/AAudio + OAuth PKCE)
-crates/core/        Player state machine, queue isolation, policy gates, layout modes
-crates/audio/       Symphonia decoding, lock-free ring buffer, 10-band EQ, cpal/Oboe output
-crates/auth/        PKCE S256 OAuth 2.0, SecretString zeroing, OS keyring token store
-crates/gpu/         iGPU-preferred wgpu adapter selection, render-on-demand, LRU texture cache
-crates/providers/   14-provider honest capability & compliance matrix (ADR-001 through ADR-012)
-crates/storage/     Bundled SQLite library, playlists, and settings
-crates/ui/          Unified egui desktop UI (Spotify / YT Music / VLC Classic layouts)
-web/                ZeroLog /music-player/ interactive local Web Audio preview & docs site
+apps/desktop/         Native Rust desktop app (Windows x64 / Linux x64) + v2.0.0 benchmark CLI
+apps/mobile/          Native Rust Android 16 (API 36, 16 KB aligned) app (Vulkan + Oboe + Keystore)
+crates/core/          PlayerActor state machine, exclusive PlaybackLease, PolicyGate, Queue, M3U/PLS guard
+crates/audio/         Symphonia decoding, lock-free SpscRingBuffer, 10-band EQ, CPAL/Oboe output
+crates/auth/          PKCE S256 OAuth 2.0, SecretString zeroing, OS keyring token store
+crates/gpu/           iGPU-preferred wgpu adapter ranking, 0 Hz RepaintPolicy, LRU TextureCache
+crates/providers/     Static ProviderRegistry (14 providers, compile-time spotify-standalone profile)
+crates/storage/       Bundled SQLite FTS5 partitioned library, playlists, settings & 24h/7d CoverCachePolicy
+crates/ui/            Shared Concept A Swiss Console AppViewModel & virtualized layouts
+benchmarks/           Frozen v2.0.0 benchmark protocol (README.md) & JSON schema (schema-v2.json)
+policy/               Machine-readable approval-registry.json & PROVIDER_COMPLIANCE.md matrix
+docs/                 Architecture, Desktop+Android Threat Model, Council, Parity, Gates, Partnership dossier
+scripts/bench/        Gate G5 compliant ZeroLog-only + synthetic benchmark harnesses (.ps1 / .sh)
+web/                  Static Public Good companion web app (zero telemetry, strict CSP)
 ```
 
 ---
 
-## Build From Source
+## Build, Test & Reproduce Benchmarks
 
 ### Desktop (Windows / Linux)
 ```bash
 cargo run --release --locked -p native-music-player
 ```
 
-### Android 16 (`arm64-v8a`, 16 KB page-aligned)
+### Run Reproducible Benchmarks (Gate G5 Compliant — ZeroLog-Only + Synthetic Workloads)
+> **Gate G5 Compliance Notice (Spotify Developer Policy §III 3.13):** Default benchmark scripts **never** launch or benchmark Spotify Desktop (`Spotify.exe`) or YouTube Music Web. Competitor comparison cells in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) remain explicitly `BLOCKED / NOT VERIFIED` pending written provider benchmarking permission.
+
+```bash
+# Linux (Standard + Constrained Low-End 2-Core, single-run JSON -> Markdown):
+./scripts/bench/run-benchmarks.sh
+
+# Windows 10/11 PowerShell (Standard or -LowEnd2Core, Job-Object scoped):
+# .\scripts\bench\run-benchmarks.ps1 -ZeroLogExe .\target\release\native-music-player.exe
+# .\scripts\bench\run-benchmarks.ps1 -ZeroLogExe .\target\release\native-music-player.exe -LowEnd2Core
+```
+
+### Android 16 (`arm64-v8a`, 16 KB Page-Size Aligned)
 ```bash
 RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--no-undefined -C link-arg=-lc++_static -C link-arg=-lc++abi" \
   cargo ndk -t arm64-v8a --platform 28 -o ./jniLibs \
   build -p native-music-player-android --release
 ```
 
-### Tests & Verification
+### Tests
 ```bash
-cargo test --workspace --locked
+cargo test --workspace --locked --exclude native-music-player-android
+cd web && npm test
 ```
 
 ---
 
-## Privacy, Compliance & License
+## Disclaimer, Privacy & License
 
-- **100% MIT Licensed** — see [LICENSE](LICENSE).
-- **Zero Telemetry** — no analytics, crash beacons, or background tracking.
-- **Honest Provider Policy Gates** — see [ARCHITECTURE.md](ARCHITECTURE.md), [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md), and `docs/adr/` for full compliance boundaries.
+> ZeroLog Music is an independent, MIT-licensed music player and is not affiliated with or endorsed by Spotify AB, Google LLC, YouTube, or VideoLAN. Third-party marks and content remain the property of their respective owners. Users connect their own accounts and remain subject to applicable service terms. Provider integrations may be limited or discontinued. ZeroLog Music does not host or redistribute provider music, bypass subscriptions, or interfere with advertisements. The software is provided "as is" under the MIT License.
+
+- **License:** [MIT License](LICENSE) (applies to ZeroLog-authored code only; see [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md) and [`LEGAL.md`](LEGAL.md)).
+- **Privacy & Terms:** [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md) — zero ZeroLog telemetry; third-party services apply their own policies.
+- **Compliance & Security Contact:** `info@zerolog.ch`

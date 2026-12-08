@@ -55,11 +55,13 @@ pub enum AudioError {
 }
 
 pub use decoder::{
-    decode_bytes, decode_file, supported_codecs, AudioDecoder, AudioFormat, DecodedMetadata,
+    decode_bytes, decode_file, probe_bytes_metadata, probe_file_metadata, supported_codecs,
+    AudioDecoder, AudioFormat, DecodedMetadata,
 };
 pub use dsp::{
-    soft_clip_buffer, soft_clip_sample, ReplayGainConfig, TenBandEq, EQ_BAND_COUNT,
-    EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, SOFT_CLIP_CEILING,
+    soft_clip_buffer, soft_clip_sample, ReplayGainConfig, TenBandEq,
+    DEFAULT_PREALLOCATED_EQ_CHANNELS, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB,
+    EQ_MIN_GAIN_DB, SOFT_CLIP_CEILING,
 };
 pub use engine::{AudioEngine, LoadedTrack, PlaybackPolicyContext, DEFAULT_ENGINE_RINGBUF_SAMPLES};
 pub use http_stream::{

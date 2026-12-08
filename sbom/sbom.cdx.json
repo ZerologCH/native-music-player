@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:8e5d1cbb-0107-51da-8ea8-173a831e6a6d",
+  "serialNumber": "urn:uuid:dbcfc484-183b-5885-b287-ca23df6b8b46",
   "version": 1,
   "metadata": {
     "tools": {
@@ -29,9 +29,9 @@
     ],
     "component": {
       "type": "application",
-      "bom-ref": "pkg:cargo/native-music-player@0.1.0",
+      "bom-ref": "pkg:cargo/native-music-player@0.2.1",
       "name": "native-music-player",
-      "version": "0.1.0",
+      "version": "0.2.1",
       "description": "Fast, native, MIT-licensed Rust desktop music player built with egui/eframe, wgpu (iGPU-preferred), and Symphonia.",
       "licenses": [
         {
@@ -40,7 +40,7 @@
           }
         }
       ],
-      "purl": "pkg:cargo/native-music-player@0.1.0",
+      "purl": "pkg:cargo/native-music-player@0.2.1",
       "externalReferences": [
         {
           "type": "vcs",
@@ -333,6 +333,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/aes@0.8.4",
+      "name": "aes",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/aes@0.8.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/ahash@0.8.16",
       "name": "ahash",
       "version": "0.8.16",
@@ -478,6 +504,58 @@
         {
           "alg": "SHA-256",
           "content": "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/android_log-sys@0.3.2",
+      "name": "android_log-sys",
+      "version": "0.3.2",
+      "purl": "pkg:cargo/android_log-sys@0.3.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/android_logger@0.14.1",
+      "name": "android_logger",
+      "version": "0.14.1",
+      "purl": "pkg:cargo/android_logger@0.14.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "05b07e8e73d720a1f2e4b6014766e6039fd2e96a4fa44e2a78d0e1fa2ff49826"
         }
       ],
       "externalReferences": [
@@ -1425,6 +1503,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/block-padding@0.3.3",
+      "name": "block-padding",
+      "version": "0.3.3",
+      "purl": "pkg:cargo/block-padding@0.3.3",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/block2@0.5.1",
       "name": "block2",
       "version": "0.5.1",
@@ -1607,6 +1711,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/byteorder@1.5.1",
+      "name": "byteorder",
+      "version": "1.5.1",
+      "purl": "pkg:cargo/byteorder@1.5.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/bytes@1.12.2",
       "name": "bytes",
       "version": "1.12.2",
@@ -1726,6 +1856,32 @@
         {
           "alg": "SHA-256",
           "content": "43b32313e937c8721c9d17ee9bf60699a6402b4b7c2cb6ac1bee0ffcaa4b4e5e"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cbc@0.1.2",
+      "name": "cbc",
+      "version": "0.1.2",
+      "purl": "pkg:cargo/cbc@0.1.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
         }
       ],
       "externalReferences": [
@@ -1934,6 +2090,32 @@
         {
           "alg": "SHA-256",
           "content": "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cipher@0.4.4",
+      "name": "cipher",
+      "version": "0.4.4",
+      "purl": "pkg:cargo/cipher@0.4.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
         }
       ],
       "externalReferences": [
@@ -2220,6 +2402,32 @@
         {
           "alg": "SHA-256",
           "content": "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/core-foundation@0.10.1",
+      "name": "core-foundation",
+      "version": "0.10.1",
+      "purl": "pkg:cargo/core-foundation@0.10.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
         }
       ],
       "externalReferences": [
@@ -2610,6 +2818,58 @@
         {
           "alg": "SHA-256",
           "content": "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/dbus-secret-service@4.2.0",
+      "name": "dbus-secret-service",
+      "version": "4.2.0",
+      "purl": "pkg:cargo/dbus-secret-service@4.2.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f09471353f53b2f583ca422638cfe48a375050cdcb9e46a442b04123e74163f5"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/dbus@0.9.12",
+      "name": "dbus",
+      "version": "0.9.12",
+      "purl": "pkg:cargo/dbus@0.9.12",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3ab69f03cc8c4340c9c8e315114e1658e6775a9b16a04357973aa21cec22b32e"
         }
       ],
       "externalReferences": [
@@ -3141,6 +3401,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/env_filter@0.1.4",
+      "name": "env_filter",
+      "version": "0.1.4",
+      "purl": "pkg:cargo/env_filter@0.1.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/epaint@0.31.1",
       "name": "epaint",
       "version": "0.31.1",
@@ -3583,6 +3869,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/foreign-types-shared@0.1.1",
+      "name": "foreign-types-shared",
+      "version": "0.1.1",
+      "purl": "pkg:cargo/foreign-types-shared@0.1.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/foreign-types-shared@0.3.1",
       "name": "foreign-types-shared",
       "version": "0.3.1",
@@ -3598,6 +3910,32 @@
         {
           "alg": "SHA-256",
           "content": "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/foreign-types@0.3.2",
+      "name": "foreign-types",
+      "version": "0.3.2",
+      "purl": "pkg:cargo/foreign-types@0.3.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
         }
       ],
       "externalReferences": [
@@ -3702,6 +4040,32 @@
         {
           "alg": "SHA-256",
           "content": "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-executor@0.3.34",
+      "name": "futures-executor",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-executor@0.3.34",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
         }
       ],
       "externalReferences": [
@@ -3858,6 +4222,32 @@
         {
           "alg": "SHA-256",
           "content": "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures@0.3.34",
+      "name": "futures",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures@0.3.34",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
         }
       ],
       "externalReferences": [
@@ -4545,6 +4935,58 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/hkdf@0.12.4",
+      "name": "hkdf",
+      "version": "0.12.4",
+      "purl": "pkg:cargo/hkdf@0.12.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hmac@0.12.1",
+      "name": "hmac",
+      "version": "0.12.1",
+      "purl": "pkg:cargo/hmac@0.12.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/http-body-util@0.1.5",
       "name": "http-body-util",
       "version": "0.1.5",
@@ -5013,6 +5455,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/image-webp@0.2.4",
+      "name": "image-webp",
+      "version": "0.2.4",
+      "purl": "pkg:cargo/image-webp@0.2.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/image@0.25.10",
       "name": "image",
       "version": "0.25.10",
@@ -5080,6 +5548,32 @@
         {
           "alg": "SHA-256",
           "content": "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/inout@0.1.4",
+      "name": "inout",
+      "version": "0.1.4",
+      "purl": "pkg:cargo/inout@0.1.4",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
         }
       ],
       "externalReferences": [
@@ -5522,6 +6016,32 @@
         {
           "alg": "SHA-256",
           "content": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libdbus-sys@0.2.7",
+      "name": "libdbus-sys",
+      "version": "0.2.7",
+      "purl": "pkg:cargo/libdbus-sys@0.2.7",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
         }
       ],
       "externalReferences": [
@@ -6157,6 +6677,58 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/music-power@0.2.1",
+      "name": "music-power",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/music-power@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Adaptive performance profiles, 1 GiB low-memory resource budgets, memory pressure monitoring, and strictly local opt-in performance HUD diagnostics for ZeroLog Music.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/music-sdk@0.2.1",
+      "name": "music-sdk",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/music-sdk@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Provider-neutral MIT-licensed native desktop music SDK facade for ZeroLog Music.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/naga@24.0.0",
       "name": "naga",
       "version": "24.0.0",
@@ -6178,6 +6750,32 @@
         {
           "type": "distribution",
           "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/native-music-player-android@0.2.1",
+      "name": "native-music-player-android",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/native-music-player-android@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Pure-Rust Android 16 music player sharing nmp-core, nmp-audio, nmp-providers, nmp-storage, and nmp-ui.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
         }
       ]
     },
@@ -6339,10 +6937,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-audio@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-audio@0.2.1",
       "name": "nmp-audio",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-audio@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-audio@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6365,10 +6963,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-auth@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-auth@0.2.1",
       "name": "nmp-auth",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-auth@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-auth@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6391,10 +6989,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-core@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-core@0.2.1",
       "name": "nmp-core",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-core@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-core@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6416,10 +7014,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-gpu@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-gpu@0.2.1",
       "name": "nmp-gpu",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-gpu@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-gpu@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6442,10 +7040,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-platform@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-platform@0.2.1",
       "name": "nmp-platform",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-platform@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-platform@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6468,10 +7066,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-providers@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-providers@0.2.1",
       "name": "nmp-providers",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-providers@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-providers@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6494,10 +7092,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-storage@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-storage@0.2.1",
       "name": "nmp-storage",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-storage@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-storage@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6520,10 +7118,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-test-support@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-test-support@0.2.1",
       "name": "nmp-test-support",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-test-support@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-test-support@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6546,10 +7144,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/nmp-ui@0.1.0",
+      "bom-ref": "pkg:cargo/nmp-ui@0.2.1",
       "name": "nmp-ui",
-      "version": "0.1.0",
-      "purl": "pkg:cargo/nmp-ui@0.1.0",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/nmp-ui@0.2.1",
       "scope": "required",
       "properties": [
         {
@@ -6650,6 +7248,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/num-bigint@0.4.8",
+      "name": "num-bigint",
+      "version": "0.4.8",
+      "purl": "pkg:cargo/num-bigint@0.4.8",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/num-complex@0.4.6",
       "name": "num-complex",
       "version": "0.4.6",
@@ -6728,6 +7352,58 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/num-iter@0.1.46",
+      "name": "num-iter",
+      "version": "0.1.46",
+      "purl": "pkg:cargo/num-iter@0.1.46",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num-rational@0.4.2",
+      "name": "num-rational",
+      "version": "0.4.2",
+      "purl": "pkg:cargo/num-rational@0.4.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/num-traits@0.2.19",
       "name": "num-traits",
       "version": "0.2.19",
@@ -6743,6 +7419,32 @@
         {
           "alg": "SHA-256",
           "content": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num@0.4.3",
+      "name": "num",
+      "version": "0.4.3",
+      "purl": "pkg:cargo/num@0.4.3",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
         }
       ],
       "externalReferences": [
@@ -7523,6 +8225,110 @@
         {
           "alg": "SHA-256",
           "content": "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/openssl-macros@0.1.1",
+      "name": "openssl-macros",
+      "version": "0.1.1",
+      "purl": "pkg:cargo/openssl-macros@0.1.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/openssl-src@300.6.1%2B3.6.3",
+      "name": "openssl-src",
+      "version": "300.6.1+3.6.3",
+      "purl": "pkg:cargo/openssl-src@300.6.1%2B3.6.3",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/openssl-sys@0.9.118",
+      "name": "openssl-sys",
+      "version": "0.9.118",
+      "purl": "pkg:cargo/openssl-sys@0.9.118",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/openssl@0.10.82",
+      "name": "openssl",
+      "version": "0.10.82",
+      "purl": "pkg:cargo/openssl@0.10.82",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
         }
       ],
       "externalReferences": [
@@ -9239,6 +10045,110 @@
         {
           "alg": "SHA-256",
           "content": "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/secret-service@4.0.0",
+      "name": "secret-service",
+      "version": "4.0.0",
+      "purl": "pkg:cargo/secret-service@4.0.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e4d35ad99a181be0a60ffcbe85d680d98f87bdc4d7644ade319b87076b9dbfd4"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/security-framework-sys@2.17.0",
+      "name": "security-framework-sys",
+      "version": "2.17.0",
+      "purl": "pkg:cargo/security-framework-sys@2.17.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/security-framework@2.11.1",
+      "name": "security-framework",
+      "version": "2.11.1",
+      "purl": "pkg:cargo/security-framework@2.11.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/security-framework@3.7.0",
+      "name": "security-framework",
+      "version": "3.7.0",
+      "purl": "pkg:cargo/security-framework@3.7.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
         }
       ],
       "externalReferences": [
@@ -11174,6 +12084,136 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/transfer-core@0.2.1",
+      "name": "transfer-core",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-core@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Canonical transfer schema, high-precision local matching engine, resumable atomic job journal, and rate-limit scheduler for ZeroLog Music Import & Export.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/transfer-formats@0.2.1",
+      "name": "transfer-formats",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-formats@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Streaming JSON, RFC 4180 CSV, M3U/M3U8, Google Takeout parsers/writers, atomic file writer, and vetted AES-256-GCM export encryption for ZeroLog Music Import & Export.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/transfer-provider-api@0.2.1",
+      "name": "transfer-provider-api",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-provider-api@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Transfer-only provider trait, capability manifest, end-to-end resumable transfer runner, and deterministic fault-injecting mock provider for ZeroLog Music Import & Export.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/transfer-spotify@0.2.1",
+      "name": "transfer-spotify",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-spotify@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Transfer-only Spotify Web API adapter aligned to February 2026 endpoint changes with strict base62 validation and policy honesty manifest.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/transfer-youtube@0.2.1",
+      "name": "transfer-youtube",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/transfer-youtube@0.2.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "zerolog:workspaceMember",
+          "value": "true"
+        }
+      ],
+      "description": "Transfer-only YouTube Data API v3 adapter with explicit quota cost estimator, Google Data Portability API / Takeout separation, and honest Liked Songs write blocking.",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/transpose@0.2.3",
       "name": "transpose",
       "version": "0.2.3",
@@ -12994,6 +14034,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/windows-sys@0.60.2",
+      "name": "windows-sys",
+      "version": "0.60.2",
+      "purl": "pkg:cargo/windows-sys@0.60.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/windows-sys@0.61.2",
       "name": "windows-sys",
       "version": "0.61.2",
@@ -13061,6 +14127,32 @@
         {
           "alg": "SHA-256",
           "content": "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-targets@0.53.5",
+      "name": "windows-targets",
+      "version": "0.53.5",
+      "purl": "pkg:cargo/windows-targets@0.53.5",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3"
         }
       ],
       "externalReferences": [
@@ -13176,6 +14268,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/windows_aarch64_gnullvm@0.53.1",
+      "name": "windows_aarch64_gnullvm",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_aarch64_gnullvm@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a9d8416fa8b42f5c947f8482c43e7d89e73a173cead56d044f6a56104a6d1b53"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/windows_aarch64_msvc@0.42.2",
       "name": "windows_aarch64_msvc",
       "version": "0.42.2",
@@ -13217,6 +14335,32 @@
         {
           "alg": "SHA-256",
           "content": "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_aarch64_msvc@0.53.1",
+      "name": "windows_aarch64_msvc",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_aarch64_msvc@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b9d782e804c2f632e395708e99a94275910eb9100b2114651e04744e9b125006"
         }
       ],
       "externalReferences": [
@@ -13280,6 +14424,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_gnu@0.53.1",
+      "name": "windows_i686_gnu",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_i686_gnu@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "960e6da069d81e09becb0ca57a65220ddff016ff2d6af6a223cf372a506593a3"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/windows_i686_gnullvm@0.52.6",
       "name": "windows_i686_gnullvm",
       "version": "0.52.6",
@@ -13295,6 +14465,32 @@
         {
           "alg": "SHA-256",
           "content": "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_gnullvm@0.53.1",
+      "name": "windows_i686_gnullvm",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_i686_gnullvm@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fa7359d10048f68ab8b09fa71c3daccfb0e9b559aed648a8f95469c27057180c"
         }
       ],
       "externalReferences": [
@@ -13358,6 +14554,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_msvc@0.53.1",
+      "name": "windows_i686_msvc",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_i686_msvc@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1e7ac75179f18232fe9c285163565a57ef8d3c89254a30685b57d83a38d326c2"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/windows_x86_64_gnu@0.42.2",
       "name": "windows_x86_64_gnu",
       "version": "0.42.2",
@@ -13399,6 +14621,32 @@
         {
           "alg": "SHA-256",
           "content": "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_gnu@0.53.1",
+      "name": "windows_x86_64_gnu",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_x86_64_gnu@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9c3842cdd74a865a8066ab39c8a7a473c0778a3f29370b5fd6b4b9aa7df4a499"
         }
       ],
       "externalReferences": [
@@ -13462,6 +14710,32 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_gnullvm@0.53.1",
+      "name": "windows_x86_64_gnullvm",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_x86_64_gnullvm@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0ffa179e2d07eee8ad8f57493436566c7cc30ac536a3379fdf008f47f6bb7ae1"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/windows_x86_64_msvc@0.42.2",
       "name": "windows_x86_64_msvc",
       "version": "0.42.2",
@@ -13503,6 +14777,32 @@
         {
           "alg": "SHA-256",
           "content": "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_msvc@0.53.1",
+      "name": "windows_x86_64_msvc",
+      "version": "0.53.1",
+      "purl": "pkg:cargo/windows_x86_64_msvc@0.53.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
         }
       ],
       "externalReferences": [
@@ -14127,6 +15427,32 @@
         {
           "alg": "SHA-256",
           "content": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zeroize_derive@1.5.0",
+      "name": "zeroize_derive",
+      "version": "1.5.0",
+      "purl": "pkg:cargo/zeroize_derive@1.5.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zerolog:ecosystem",
+          "value": "cargo"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
         }
       ],
       "externalReferences": [
@@ -22253,27 +23579,43 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:cargo/native-music-player@0.1.0",
+      "ref": "pkg:cargo/native-music-player@0.2.1",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/clap@4.6.10",
         "pkg:cargo/eframe@0.31.1",
         "pkg:cargo/egui-wgpu@0.31.1",
         "pkg:cargo/egui@0.31.1",
-        "pkg:cargo/nmp-audio@0.1.0",
-        "pkg:cargo/nmp-auth@0.1.0",
-        "pkg:cargo/nmp-core@0.1.0",
-        "pkg:cargo/nmp-gpu@0.1.0",
-        "pkg:cargo/nmp-platform@0.1.0",
-        "pkg:cargo/nmp-providers@0.1.0",
-        "pkg:cargo/nmp-storage@0.1.0",
-        "pkg:cargo/nmp-test-support@0.1.0",
-        "pkg:cargo/nmp-ui@0.1.0",
+        "pkg:cargo/futures@0.3.34",
+        "pkg:cargo/image@0.25.10",
+        "pkg:cargo/music-power@0.2.1",
+        "pkg:cargo/music-sdk@0.2.1",
+        "pkg:cargo/native-music-player-android@0.2.1",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-platform@0.2.1",
+        "pkg:cargo/nmp-providers@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
+        "pkg:cargo/nmp-test-support@0.2.1",
+        "pkg:cargo/nmp-ui@0.2.1",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/reqwest@0.12.28",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/symphonia@0.5.5",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tracing-subscriber@0.3.23",
         "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-formats@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
+        "pkg:cargo/transfer-spotify@0.2.1",
+        "pkg:cargo/transfer-youtube@0.2.1",
+        "pkg:cargo/url@2.5.9",
+        "pkg:cargo/walkdir@2.5.1",
+        "pkg:cargo/webbrowser@1.2.8",
         "pkg:cargo/wgpu@24.0.5",
         "pkg:npm/zerolog-music-player-web@0.1.0"
       ]
@@ -22354,6 +23696,14 @@
       ]
     },
     {
+      "ref": "pkg:cargo/aes@0.8.4",
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cipher@0.4.4",
+        "pkg:cargo/cpufeatures@0.2.17"
+      ]
+    },
+    {
       "ref": "pkg:cargo/ahash@0.8.16",
       "dependsOn": [
         "pkg:cargo/cfg-if@1.0.5",
@@ -22400,6 +23750,14 @@
         "pkg:cargo/ndk@0.9.0",
         "pkg:cargo/num_enum@0.7.6",
         "pkg:cargo/thiserror@2.0.21"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/android_logger@0.14.1",
+      "dependsOn": [
+        "pkg:cargo/android_log-sys@0.3.2",
+        "pkg:cargo/env_filter@0.1.4",
+        "pkg:cargo/log@0.4.35"
       ]
     },
     {
@@ -22642,6 +24000,12 @@
       ]
     },
     {
+      "ref": "pkg:cargo/block-padding@0.3.3",
+      "dependsOn": [
+        "pkg:cargo/generic-array@0.14.7"
+      ]
+    },
+    {
       "ref": "pkg:cargo/block2@0.5.1",
       "dependsOn": [
         "pkg:cargo/objc2@0.5.3"
@@ -22710,6 +24074,12 @@
       ]
     },
     {
+      "ref": "pkg:cargo/cbc@0.1.2",
+      "dependsOn": [
+        "pkg:cargo/cipher@0.4.4"
+      ]
+    },
+    {
       "ref": "pkg:cargo/cc@1.13.0",
       "dependsOn": [
         "pkg:cargo/find-msvc-tools@0.1.17",
@@ -22747,6 +24117,13 @@
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/wasm-bindgen@0.2.130",
         "pkg:cargo/windows-link@0.2.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/cipher@0.4.4",
+      "dependsOn": [
+        "pkg:cargo/crypto-common@0.1.7",
+        "pkg:cargo/inout@0.1.4"
       ]
     },
     {
@@ -22806,6 +24183,13 @@
       "ref": "pkg:cargo/concurrent-queue@2.5.0",
       "dependsOn": [
         "pkg:cargo/crossbeam-utils@0.8.23"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/core-foundation@0.10.1",
+      "dependsOn": [
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/libc@0.2.191"
       ]
     },
     {
@@ -22893,10 +24277,36 @@
       ]
     },
     {
+      "ref": "pkg:cargo/dbus-secret-service@4.2.0",
+      "dependsOn": [
+        "pkg:cargo/aes@0.8.4",
+        "pkg:cargo/block-padding@0.3.3",
+        "pkg:cargo/cbc@0.1.2",
+        "pkg:cargo/dbus@0.9.12",
+        "pkg:cargo/fastrand@2.5.0",
+        "pkg:cargo/hkdf@0.12.4",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/num@0.4.3",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/openssl@0.10.82",
+        "pkg:cargo/sha2@0.10.9",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/dbus@0.9.12",
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/libdbus-sys@0.2.7",
+        "pkg:cargo/windows-sys@0.61.2"
+      ]
+    },
+    {
       "ref": "pkg:cargo/digest@0.10.7",
       "dependsOn": [
         "pkg:cargo/block-buffer@0.10.4",
-        "pkg:cargo/crypto-common@0.1.7"
+        "pkg:cargo/crypto-common@0.1.7",
+        "pkg:cargo/subtle@2.6.1"
       ]
     },
     {
@@ -23062,6 +24472,13 @@
       ]
     },
     {
+      "ref": "pkg:cargo/env_filter@0.1.4",
+      "dependsOn": [
+        "pkg:cargo/log@0.4.35",
+        "pkg:cargo/regex@1.13.2"
+      ]
+    },
+    {
       "ref": "pkg:cargo/epaint@0.31.1",
       "dependsOn": [
         "pkg:cargo/ab_glyph@0.2.32",
@@ -23120,6 +24537,12 @@
       ]
     },
     {
+      "ref": "pkg:cargo/foreign-types@0.3.2",
+      "dependsOn": [
+        "pkg:cargo/foreign-types-shared@0.1.1"
+      ]
+    },
+    {
       "ref": "pkg:cargo/foreign-types@0.5.0",
       "dependsOn": [
         "pkg:cargo/foreign-types-macros@0.2.4",
@@ -23135,7 +24558,16 @@
     {
       "ref": "pkg:cargo/futures-channel@0.3.34",
       "dependsOn": [
-        "pkg:cargo/futures-core@0.3.34"
+        "pkg:cargo/futures-core@0.3.34",
+        "pkg:cargo/futures-sink@0.3.34"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/futures-executor@0.3.34",
+      "dependsOn": [
+        "pkg:cargo/futures-core@0.3.34",
+        "pkg:cargo/futures-task@0.3.34",
+        "pkg:cargo/futures-util@0.3.34"
       ]
     },
     {
@@ -23159,6 +24591,7 @@
     {
       "ref": "pkg:cargo/futures-util@0.3.34",
       "dependsOn": [
+        "pkg:cargo/futures-channel@0.3.34",
         "pkg:cargo/futures-core@0.3.34",
         "pkg:cargo/futures-io@0.3.34",
         "pkg:cargo/futures-macro@0.3.34",
@@ -23167,6 +24600,18 @@
         "pkg:cargo/memchr@2.8.4",
         "pkg:cargo/pin-project-lite@0.2.19",
         "pkg:cargo/slab@0.4.12"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/futures@0.3.34",
+      "dependsOn": [
+        "pkg:cargo/futures-channel@0.3.34",
+        "pkg:cargo/futures-core@0.3.34",
+        "pkg:cargo/futures-executor@0.3.34",
+        "pkg:cargo/futures-io@0.3.34",
+        "pkg:cargo/futures-sink@0.3.34",
+        "pkg:cargo/futures-task@0.3.34",
+        "pkg:cargo/futures-util@0.3.34"
       ]
     },
     {
@@ -23335,6 +24780,18 @@
       ]
     },
     {
+      "ref": "pkg:cargo/hkdf@0.12.4",
+      "dependsOn": [
+        "pkg:cargo/hmac@0.12.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/hmac@0.12.1",
+      "dependsOn": [
+        "pkg:cargo/digest@0.10.7"
+      ]
+    },
+    {
       "ref": "pkg:cargo/http-body-util@0.1.5",
       "dependsOn": [
         "pkg:cargo/bytes@1.12.2",
@@ -23498,14 +24955,24 @@
       ]
     },
     {
+      "ref": "pkg:cargo/image-webp@0.2.4",
+      "dependsOn": [
+        "pkg:cargo/byteorder-lite@0.1.0",
+        "pkg:cargo/quick-error@2.0.1"
+      ]
+    },
+    {
       "ref": "pkg:cargo/image@0.25.10",
       "dependsOn": [
         "pkg:cargo/bytemuck@1.25.2",
         "pkg:cargo/byteorder-lite@0.1.0",
+        "pkg:cargo/image-webp@0.2.4",
         "pkg:cargo/moxcms@0.8.1",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/png@0.18.1",
-        "pkg:cargo/tiff@0.11.3"
+        "pkg:cargo/tiff@0.11.3",
+        "pkg:cargo/zune-core@0.5.4",
+        "pkg:cargo/zune-jpeg@0.5.15"
       ]
     },
     {
@@ -23519,6 +24986,13 @@
       "dependsOn": [
         "pkg:cargo/equivalent@1.0.3",
         "pkg:cargo/hashbrown@0.17.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/inout@0.1.4",
+      "dependsOn": [
+        "pkg:cargo/block-padding@0.3.3",
+        "pkg:cargo/generic-array@0.14.7"
       ]
     },
     {
@@ -23601,7 +25075,14 @@
     {
       "ref": "pkg:cargo/keyring@3.6.3",
       "dependsOn": [
+        "pkg:cargo/byteorder@1.5.1",
+        "pkg:cargo/dbus-secret-service@4.2.0",
         "pkg:cargo/log@0.4.35",
+        "pkg:cargo/openssl@0.10.82",
+        "pkg:cargo/secret-service@4.0.0",
+        "pkg:cargo/security-framework@2.11.1",
+        "pkg:cargo/security-framework@3.7.0",
+        "pkg:cargo/windows-sys@0.60.2",
         "pkg:cargo/zeroize@1.9.2"
       ]
     },
@@ -23610,6 +25091,13 @@
       "dependsOn": [
         "pkg:cargo/libc@0.2.191",
         "pkg:cargo/libloading@0.8.9",
+        "pkg:cargo/pkg-config@0.3.34"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/libdbus-sys@0.2.7",
+      "dependsOn": [
+        "pkg:cargo/cc@1.13.0",
         "pkg:cargo/pkg-config@0.3.34"
       ]
     },
@@ -23722,6 +25210,27 @@
       ]
     },
     {
+      "ref": "pkg:cargo/music-power@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/thiserror@2.0.21"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/music-sdk@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/music-power@0.2.1",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/thiserror@2.0.21"
+      ]
+    },
+    {
       "ref": "pkg:cargo/naga@24.0.0",
       "dependsOn": [
         "pkg:cargo/arrayvec@0.7.9",
@@ -23738,6 +25247,36 @@
         "pkg:cargo/termcolor@1.4.1",
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/unicode-xid@0.2.6"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/native-music-player-android@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/android-activity@0.6.1",
+        "pkg:cargo/android_logger@0.14.1",
+        "pkg:cargo/anyhow@1.0.105",
+        "pkg:cargo/eframe@0.31.1",
+        "pkg:cargo/egui@0.31.1",
+        "pkg:cargo/futures@0.3.34",
+        "pkg:cargo/image@0.25.10",
+        "pkg:cargo/jni@0.21.1",
+        "pkg:cargo/log@0.4.35",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
+        "pkg:cargo/nmp-providers@0.2.1",
+        "pkg:cargo/nmp-storage@0.2.1",
+        "pkg:cargo/nmp-ui@0.2.1",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/reqwest@0.12.28",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/symphonia@0.5.5",
+        "pkg:cargo/tokio@1.54.1",
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/url@2.5.9",
+        "pkg:cargo/wgpu@24.0.5"
       ]
     },
     {
@@ -23786,11 +25325,11 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-audio@0.1.0",
+      "ref": "pkg:cargo/nmp-audio@0.2.1",
       "dependsOn": [
         "pkg:cargo/bytes@1.12.2",
         "pkg:cargo/cpal@0.15.3",
-        "pkg:cargo/nmp-core@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/reqwest@0.12.28",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/symphonia@0.5.5",
@@ -23802,12 +25341,12 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-auth@0.1.0",
+      "ref": "pkg:cargo/nmp-auth@0.2.1",
       "dependsOn": [
         "pkg:cargo/base64@0.22.1",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/keyring@3.6.3",
-        "pkg:cargo/nmp-core@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/serde@1.0.229",
@@ -23819,7 +25358,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-core@0.1.0",
+      "ref": "pkg:cargo/nmp-core@0.2.1",
       "dependsOn": [
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/rand@0.8.8",
@@ -23831,7 +25370,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-gpu@0.1.0",
+      "ref": "pkg:cargo/nmp-gpu@0.2.1",
       "dependsOn": [
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
@@ -23841,9 +25380,9 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-platform@0.1.0",
+      "ref": "pkg:cargo/nmp-platform@0.2.1",
       "dependsOn": [
-        "pkg:cargo/nmp-core@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/tempfile@3.27.0",
@@ -23853,15 +25392,15 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-providers@0.1.0",
+      "ref": "pkg:cargo/nmp-providers@0.2.1",
       "dependsOn": [
         "pkg:cargo/async-trait@0.1.92",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/md-5@0.10.6",
-        "pkg:cargo/nmp-audio@0.1.0",
-        "pkg:cargo/nmp-auth@0.1.0",
-        "pkg:cargo/nmp-core@0.1.0",
-        "pkg:cargo/nmp-test-support@0.1.0",
+        "pkg:cargo/nmp-audio@0.2.1",
+        "pkg:cargo/nmp-auth@0.2.1",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-test-support@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/reqwest@0.12.28",
@@ -23876,10 +25415,10 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-storage@0.1.0",
+      "ref": "pkg:cargo/nmp-storage@0.2.1",
       "dependsOn": [
         "pkg:cargo/chrono@0.4.45",
-        "pkg:cargo/nmp-core@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/parking_lot@0.12.5",
         "pkg:cargo/rusqlite@0.32.1",
         "pkg:cargo/serde@1.0.229",
@@ -23890,9 +25429,9 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-test-support@0.1.0",
+      "ref": "pkg:cargo/nmp-test-support@0.2.1",
       "dependsOn": [
-        "pkg:cargo/nmp-core@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
         "pkg:cargo/rand@0.8.8",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157",
@@ -23901,11 +25440,11 @@
       ]
     },
     {
-      "ref": "pkg:cargo/nmp-ui@0.1.0",
+      "ref": "pkg:cargo/nmp-ui@0.2.1",
       "dependsOn": [
         "pkg:cargo/egui@0.31.1",
-        "pkg:cargo/nmp-core@0.1.0",
-        "pkg:cargo/nmp-gpu@0.1.0",
+        "pkg:cargo/nmp-core@0.2.1",
+        "pkg:cargo/nmp-gpu@0.2.1",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.157"
       ]
@@ -23921,6 +25460,13 @@
       "ref": "pkg:cargo/nu-ansi-term@0.50.3",
       "dependsOn": [
         "pkg:cargo/windows-sys@0.61.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/num-bigint@0.4.8",
+      "dependsOn": [
+        "pkg:cargo/num-integer@0.1.47",
+        "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
@@ -23944,9 +25490,35 @@
       ]
     },
     {
+      "ref": "pkg:cargo/num-iter@0.1.46",
+      "dependsOn": [
+        "pkg:cargo/num-integer@0.1.47",
+        "pkg:cargo/num-traits@0.2.19"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/num-rational@0.4.2",
+      "dependsOn": [
+        "pkg:cargo/num-bigint@0.4.8",
+        "pkg:cargo/num-integer@0.1.47",
+        "pkg:cargo/num-traits@0.2.19"
+      ]
+    },
+    {
       "ref": "pkg:cargo/num-traits@0.2.19",
       "dependsOn": [
         "pkg:cargo/autocfg@1.5.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/num@0.4.3",
+      "dependsOn": [
+        "pkg:cargo/num-bigint@0.4.8",
+        "pkg:cargo/num-complex@0.4.6",
+        "pkg:cargo/num-integer@0.1.47",
+        "pkg:cargo/num-iter@0.1.46",
+        "pkg:cargo/num-rational@0.4.2",
+        "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
@@ -24182,6 +25754,41 @@
         "pkg:cargo/num-derive@0.4.2",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/oboe-sys@0.6.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl-macros@0.1.1",
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.107",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@2.0.119"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl-src@300.6.1%2B3.6.3",
+      "dependsOn": [
+        "pkg:cargo/cc@1.13.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl-sys@0.9.118",
+      "dependsOn": [
+        "pkg:cargo/cc@1.13.0",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/openssl-src@300.6.1%2B3.6.3",
+        "pkg:cargo/pkg-config@0.3.34",
+        "pkg:cargo/vcpkg@0.2.15"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/openssl@0.10.82",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.2",
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/foreign-types@0.3.2",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/openssl-macros@0.1.1",
+        "pkg:cargo/openssl-sys@0.9.118"
       ]
     },
     {
@@ -24563,6 +26170,49 @@
       "ref": "pkg:cargo/same-file@1.0.6",
       "dependsOn": [
         "pkg:cargo/winapi-util@0.1.11"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/secret-service@4.0.0",
+      "dependsOn": [
+        "pkg:cargo/aes@0.8.4",
+        "pkg:cargo/cbc@0.1.2",
+        "pkg:cargo/futures-util@0.3.34",
+        "pkg:cargo/generic-array@0.14.7",
+        "pkg:cargo/hkdf@0.12.4",
+        "pkg:cargo/num@0.4.3",
+        "pkg:cargo/once_cell@1.21.4",
+        "pkg:cargo/rand@0.8.8",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/sha2@0.10.9",
+        "pkg:cargo/zbus@4.4.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/security-framework-sys@2.17.0",
+      "dependsOn": [
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/libc@0.2.191"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/security-framework@2.11.1",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.2",
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/core-foundation@0.9.4",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/security-framework-sys@2.17.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/security-framework@3.7.0",
+      "dependsOn": [
+        "pkg:cargo/bitflags@2.13.2",
+        "pkg:cargo/core-foundation-sys@0.8.7",
+        "pkg:cargo/core-foundation@0.10.1",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/security-framework-sys@2.17.0"
       ]
     },
     {
@@ -25086,6 +26736,89 @@
       ]
     },
     {
+      "ref": "pkg:cargo/transfer-core@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/sha2@0.10.9",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/uuid@1.29.3"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/transfer-formats@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/base64@0.22.1",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/flate2@1.1.11",
+        "pkg:cargo/ring@0.17.14",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/url@2.5.9",
+        "pkg:cargo/uuid@1.29.3",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/transfer-provider-api@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/async-trait@0.1.92",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/tokio@1.54.1",
+        "pkg:cargo/transfer-core@0.2.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/transfer-spotify@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/async-trait@0.1.92",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/reqwest@0.12.28",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/tokio@1.54.1",
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
+        "pkg:cargo/url@2.5.9",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/transfer-youtube@0.2.1",
+      "dependsOn": [
+        "pkg:cargo/async-trait@0.1.92",
+        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/parking_lot@0.12.5",
+        "pkg:cargo/reqwest@0.12.28",
+        "pkg:cargo/serde@1.0.229",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/tempfile@3.27.0",
+        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/tokio@1.54.1",
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
+        "pkg:cargo/url@2.5.9",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
       "ref": "pkg:cargo/transpose@0.2.3",
       "dependsOn": [
         "pkg:cargo/num-integer@0.1.47",
@@ -25554,6 +27287,12 @@
       ]
     },
     {
+      "ref": "pkg:cargo/windows-sys@0.60.2",
+      "dependsOn": [
+        "pkg:cargo/windows-targets@0.53.5"
+      ]
+    },
+    {
       "ref": "pkg:cargo/windows-sys@0.61.2",
       "dependsOn": [
         "pkg:cargo/windows-link@0.2.1"
@@ -25582,6 +27321,20 @@
         "pkg:cargo/windows_x86_64_gnu@0.52.6",
         "pkg:cargo/windows_x86_64_gnullvm@0.52.6",
         "pkg:cargo/windows_x86_64_msvc@0.52.6"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/windows-targets@0.53.5",
+      "dependsOn": [
+        "pkg:cargo/windows-link@0.2.1",
+        "pkg:cargo/windows_aarch64_gnullvm@0.53.1",
+        "pkg:cargo/windows_aarch64_msvc@0.53.1",
+        "pkg:cargo/windows_i686_gnu@0.53.1",
+        "pkg:cargo/windows_i686_gnullvm@0.53.1",
+        "pkg:cargo/windows_i686_msvc@0.53.1",
+        "pkg:cargo/windows_x86_64_gnu@0.53.1",
+        "pkg:cargo/windows_x86_64_gnullvm@0.53.1",
+        "pkg:cargo/windows_x86_64_msvc@0.53.1"
       ]
     },
     {
@@ -25814,6 +27567,20 @@
       "ref": "pkg:cargo/zerofrom@0.1.8",
       "dependsOn": [
         "pkg:cargo/zerofrom-derive@0.1.8"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/zeroize@1.9.2",
+      "dependsOn": [
+        "pkg:cargo/zeroize_derive@1.5.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/zeroize_derive@1.5.0",
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.107",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@2.0.119"
       ]
     },
     {

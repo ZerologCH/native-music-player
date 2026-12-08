@@ -1,7 +1,8 @@
 //! Native local filesystem music library provider (`ProviderId::Local`).
 //!
 //! Recursively scans user-owned audio directories (`.flac`, `.mp3`, `.aac`, `.m4a`,
-//! `.ogg`, `.opus`, `.wav`), extracts real metadata via [`nmp_audio::decode_file`] with
+//! `.ogg`, `.opus`, `.wav`), extracts real metadata via header/tag-only
+//! [`nmp_audio::probe_file_metadata`] (never decoding PCM audio packets into RAM) with
 //! lightweight header/filename fallbacks, imports local `.m3u`/`.m3u8` playlists using
 //! traversal-safe path validation, and maintains a pre-lowercased in-memory index for
 //! sub-10ms case-insensitive search across 10,000+ tracks.
@@ -165,7 +166,8 @@ impl LocalProvider {
     /// Recursively scans `root` for supported local audio files (`.flac`, `.mp3`, `.aac`,
     /// `.m4a`, `.ogg`, `.opus`, `.wav`) and `.m3u`/`.m3u8` playlists.
     ///
-    /// Extracts real audio metadata via [`nmp_audio::decode_file`], falling back cleanly to
+    /// Extracts real audio metadata via header/tag-only [`nmp_audio::probe_file_metadata`]
+    /// without decoding PCM packets into RAM, falling back cleanly to
     /// lightweight header/filename probing when metadata tags or codec support are absent.
     /// Playlist entries are strictly validated via [`nmp_core::validate_local_playlist_path`]
     /// to prevent directory traversal or symlink escapes outside `root`.
@@ -603,8 +605,8 @@ fn probe_local_audio_file(root: &Path, path: &Path) -> Track {
     let artwork = find_folder_artwork(path);
     let path_str = path.to_string_lossy().into_owned();
 
-    match nmp_audio::decode_file(path) {
-        Ok((meta, _samples)) => {
+    match nmp_audio::probe_file_metadata(path) {
+        Ok(meta) => {
             let title = meta
                 .title
                 .filter(|s| !s.trim().is_empty())

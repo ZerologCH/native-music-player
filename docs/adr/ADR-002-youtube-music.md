@@ -215,12 +215,10 @@ Before implementing any live YouTube adapter, the client must explicitly select 
    - Run live end-to-end verification in Switzerland (`CH`) with an expressly authorized test account (never production credentials in CI): PKCE login, token refresh, logout and full `Disconnect` data/credential purge, pagination, `401`/`403`/`429`/`5xx`, quota exhaustion, network drop/recovery, RMF visibility compliance (Option C), minimum 30 minutes continuous live playback (Option C), and 100 provider-switch stress tests with zero audio overlap, orphaned processes, or token leaks.
    - Maintain CI policy-gate regression tests confirming `allows_audio_cache == false`, `allows_dsp_pipeline == false`, `background_playback == false`, and `TTL <= 30 days`.
 
-### Addendum: Optional User Opt-In — Connect at Your Own Risk (BYO Local `yt-dlp`)
+### Remediation Update (`2026-12-08`, `feat/compliance-security-v021`): Complete Stream-Extractor Purge
 
-- **Default remains fail-closed (`Blocked`):** On startup and clean installs, `YouTubeMusicProvider` remains strictly `Blocked` with zero network calls and only external browser handoff (`https://music.youtube.com/`) enabled.
-- **Explicit user opt-in:** Users who explicitly check the YouTube Terms of Service risk acknowledgement and configure their own locally installed `yt-dlp` executable (`YouTubeOptInConfig { enabled: true, risk_acknowledged: true, resolver_binary }`) may delegate search and non-DRM stream URL resolution to that external local process in the desktop app.
-- **Strict safety boundaries:**
-  - ZeroLog ships **zero** bundled stream-extraction, cipher-decryption, ad-blocking, or DRM-bypass code (never passes `--allow-unplayable-formats` or shell strings; invokes `Command::new(&binary)` with fixed argument arrays inside `spawn_blocking`).
-  - Resolved stream URLs are validated strictly as public `https://` URLs with SSRF protection (loopback, RFC1918, link-local, and embedded credentials are rejected).
-  - DSP (`eq_allowed = false`), offline audio caching (`allows_audio_cache = false`), and multi-service queue mixing remain disabled even in opt-in mode.
-  - Disconnecting immediately restores the default `ADR-002` `Blocked` posture.
+- **Zero Third-Party Stream Extractors:** All prior experimental/opt-in `BYO local yt-dlp` and `Piped` resolver paths, risk-opt-in widgets, and undocumented InnerTube (`WEB_REMIX`) runtime calls have been **permanently removed** from ZeroLog Music (desktop, Android 16, ADRs, and companion web UI).
+- **Documented Official Surfaces Only:** Native YouTube Music audio streaming remains **`BLOCKED`**. Only documented official paths are permitted:
+  1. **Official Handoff:** Direct validated `https://music.youtube.com/` and `https://www.youtube.com/watch?v=<id>` system-browser / official-app handoff.
+  2. **Official Data API v3 + Visible Official IFrame Player (Verification/Quota-Gated):** Read-only Google OAuth 2.0 PKCE (`youtube.readonly`) in the system browser / Android Chrome Custom Tabs + visible official YouTube IFrame Player (`controls=1`, `>= 220x220 dp` mobile / `>= 480x320` desktop, pausing immediately on hide/background, ads & attribution unmodified).
+- **Strict Non-Bypass Invariants:** `allows_dsp_pipeline = false`, `allows_audio_cache = false`, `background_playback = false`, `TTL <= 30 days`, and strict workspace isolation remain permanently enforced. Any future YouTube Music-specific API or native playback capability requires express written Google/YouTube partner authorization ([`docs/compliance/permissions.md`](../compliance/permissions.md), [`docs/partnership/PILOT_PROPOSAL.md`](../partnership/PILOT_PROPOSAL.md)).

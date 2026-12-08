@@ -119,6 +119,42 @@ CREATE TABLE IF NOT EXISTS playback_session (
     updated_at INTEGER NOT NULL
 );
 "#,
+},
+Migration {
+    version: 2,
+    name: "tracks_fts5_trigram_search",
+    sql: r#"
+-- External-content FTS5 trigram index over columnar track search fields (`title`, `artist`, `album`).
+-- Keeps zero duplicate text copies and stays transactionally synced on insert/update/delete.
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    artist,
+    album,
+    content='tracks',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS tracks_fts_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts(rowid, title, artist, album)
+    VALUES (new.rowid, new.title, new.artist, new.album);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_fts_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.rowid, old.title, old.artist, old.album);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_fts_au AFTER UPDATE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.rowid, old.title, old.artist, old.album);
+    INSERT INTO tracks_fts(rowid, title, artist, album)
+    VALUES (new.rowid, new.title, new.artist, new.album);
+END;
+
+-- Backfill any pre-existing rows from v1 databases into the FTS5 index idempotently.
+INSERT INTO tracks_fts(tracks_fts) VALUES ('rebuild');
+"#,
 }];
 
 /// Configures required SQLite connection pragmas (WAL mode, foreign keys, busy timeout).
@@ -130,6 +166,7 @@ pub fn configure_connection(conn: &Connection) -> StorageResult<()> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 5000;",
     )?;
     Ok(())

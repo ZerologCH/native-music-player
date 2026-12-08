@@ -1,33 +1,87 @@
 //! Entry point and CLI/GUI launcher for ZeroLog Native Music Player
 //! (`native-music-player`, 100% MIT License).
 //!
-//! Supported headless CLI modes (zero display server, zero telemetry, zero startup network):
-//! - `--diagnostics`: Print structured JSON diagnostics (version, iGPU-preferred `wgpu`
-//!   adapter selection via `nmp-gpu`, audio backend, SQLite storage, provider count,
-//!   feature flags, telemetry disabled).
-//! - `--print-capabilities`: Print the complete 14-provider static capability and
-//!   compliance policy matrix as structured JSON.
-//! - `--bench-10k`: Run the deterministic 10,000-track SQLite, local search, audio DSP,
-//!   provider-switch, and layout-switch benchmark suite from [`benchmarks`] and print real
-//!   measured timings (JSON + Markdown summary).
-//! - `--help` / `-h` and `--version` / `-V`: Standard CLI help and version output.
-//!
-//! Default invocation (no headless flags) launches the native `eframe` + `wgpu` desktop
-//! shell ([`app::NativeMusicPlayerApp`]) configured for low-power integrated GPU
-//! preference with safe hardware/software fallback.
+//! Compile-time Edition Isolation:
+//! - `edition-core`: Local files (+ optional `synthetic-mock`) ONLY — ZERO Spotify/YouTube/bridge.
+//! - `edition-youtube-proposal`: Local + YouTube Data API v3 + visible IFrame ONLY — ZERO Spotify.
+//! - `edition-spotify-proposal`: Local + Spotify Web API/Connect ONLY — ZERO YouTube/IFrame/Edge.
+//! - `edition-multi-gated` (default): Local + Radio + gated UI; Spotify live API requires
+//!   explicit `spotify-approved-combined` attestation per Spotify Policy III.5.
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
 
+// ============================================================================
+// Compile-Time Mutual-Exclusion Guards (Auditable Edition Isolation)
+// ============================================================================
+
+#[cfg(all(
+    feature = "edition-core",
+    any(
+        feature = "edition-youtube-proposal",
+        feature = "edition-spotify-proposal",
+        feature = "edition-multi-gated",
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live",
+        feature = "spotify-approved-combined",
+        feature = "transfer-cloud",
+    )
+))]
+compile_error!(
+    "edition-core prohibits all commercial providers and other edition features. Build with `--no-default-features --features edition-core`."
+);
+
+#[cfg(all(
+    feature = "edition-youtube-proposal",
+    any(
+        feature = "edition-spotify-proposal",
+        feature = "edition-multi-gated",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live",
+        feature = "spotify-approved-combined",
+    )
+))]
+compile_error!(
+    "edition-youtube-proposal prohibits any Spotify feature or multi-service edition. Build with `--no-default-features --features edition-youtube-proposal`."
+);
+
+#[cfg(all(
+    feature = "edition-spotify-proposal",
+    any(
+        feature = "edition-youtube-proposal",
+        feature = "edition-multi-gated",
+        feature = "provider-youtube",
+        feature = "multi-service",
+    )
+))]
+compile_error!(
+    "edition-spotify-proposal prohibits YouTube/IFrame and multi-service features (Spotify Policy III.5). Build with `--no-default-features --features edition-spotify-proposal`."
+);
+
+#[cfg(all(
+    feature = "provider-spotify-live",
+    any(
+        feature = "provider-youtube",
+        feature = "multi-service",
+        feature = "edition-multi-gated"
+    ),
+    not(feature = "spotify-approved-combined")
+))]
+compile_error!(
+    "Spotify live Web API/Connect cannot be combined with multi-service or YouTube without explicit written approval (`spotify-approved-combined`)."
+);
+
 mod app;
 mod artwork;
 mod benchmarks;
 mod connectors;
-mod innertube;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 mod local_bridge;
 mod theme;
+mod transfer_ui;
 mod ui_desktop;
 mod widgets;
 
@@ -50,7 +104,9 @@ use nmp_providers::ProviderRegistry;
 use nmp_storage::{AppSettings, Storage};
 use serde::Serialize;
 
-use crate::app::{parse_gpu_preference, DesktopAudioOutput, NativeMusicPlayerApp};
+use crate::app::{
+    current_edition_name, parse_gpu_preference, DesktopAudioOutput, NativeMusicPlayerApp,
+};
 
 const APP_NAME: &str = "ZeroLog Native Music Player";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -63,17 +119,57 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
     about = "Fast, native, MIT-licensed desktop music player (egui/eframe, wgpu iGPU-preferred, Symphonia). Zero telemetry."
 )]
 struct Cli {
-    /// Print structured JSON runtime diagnostics (GPU, audio, storage, providers, features) and exit.
+    /// Print structured JSON runtime diagnostics (GPU, audio, storage, edition, features) and exit.
     #[arg(long)]
     diagnostics: bool,
 
-    /// Print the full 14-provider static capability and compliance policy matrix as JSON and exit.
+    /// Print the static capability and compliance policy matrix for this edition as JSON and exit.
     #[arg(long)]
     print_capabilities: bool,
 
-    /// Execute the real 10,000-track headless benchmark suite and print measured timings.
+    /// Execute the deterministic 10,000-track headless benchmark suite and print measured timings.
     #[arg(long = "bench-10k")]
     bench_10k: bool,
+
+    /// Execute the Section 3.3 reproducible benchmark suite (startup, 100k UI, RAM, all-thread wakeups, bootstrap CI).
+    #[arg(long = "bench-full")]
+    bench_full: bool,
+
+    /// Execute the 100,000-track native transfer format (JSON/CSV/M3U8), local matcher, and 250-item precision benchmark.
+    #[arg(long = "bench-transfer-100k")]
+    bench_transfer_100k: bool,
+
+    /// Execute the sustained 5,000-frame uncapped CPU scene throughput benchmark @ 1920x1080 with 100k tracks loaded.
+    #[arg(long = "bench-1000fps-cpu")]
+    bench_1000fps_cpu: bool,
+
+    /// Execute the laptop/device validation package (redacted device-info.json, benchmark-summary.md, raw-timings.json, validation-status.json).
+    #[arg(long = "validate-device")]
+    validate_device: bool,
+
+    /// Internal/harness fast probe: initialize app + fonts + render Frame 0, print JSON and exit.
+    #[arg(long = "bench-startup-frame")]
+    bench_startup_frame: bool,
+
+    /// Number of warm startup trials for `--bench-full` (default: 30).
+    #[arg(long = "trials", default_value_t = benchmarks::DEFAULT_TRIALS)]
+    trials: usize,
+
+    /// Scale library track count for `--bench-full` (default: 100000, in addition to 10k baseline).
+    #[arg(long = "tracks", default_value_t = benchmarks::DEFAULT_SCALE_TRACKS)]
+    tracks: usize,
+
+    /// Optional directory to write BOTH JSON and Markdown artifacts from a single `--bench-full` run.
+    #[arg(long = "out-dir", value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+
+    /// Profile label recorded in `--bench-full` output (e.g. `standard`, `low-end-2core`).
+    #[arg(long = "profile-label", default_value = "standard")]
+    profile_label: String,
+
+    /// Output format for `--bench-full`: `both`, `json`, or `markdown`.
+    #[arg(long = "format", default_value = "both")]
+    format: String,
 
     /// Optional local music directory to scan on desktop startup.
     #[arg(long, value_name = "DIR")]
@@ -84,12 +180,14 @@ struct Cli {
 struct DiagnosticsReport {
     app: &'static str,
     version: &'static str,
+    edition: &'static str,
     os: &'static str,
     arch: &'static str,
     telemetry: &'static str,
     telemetry_enabled: bool,
     startup_network_calls: u32,
     feature_flags: FeatureFlagsReport,
+    power: PowerDiagnosticsReport,
     gpu: GpuDiagnosticsReport,
     audio: AudioDiagnosticsReport,
     storage: StorageDiagnosticsReport,
@@ -98,11 +196,33 @@ struct DiagnosticsReport {
 
 #[derive(Debug, Serialize)]
 struct FeatureFlagsReport {
+    edition: &'static str,
+    edition_core: bool,
+    edition_youtube_proposal: bool,
+    edition_spotify_proposal: bool,
+    edition_multi_gated: bool,
+    synthetic_mock: bool,
+    bench_fixtures: bool,
+    transfer_cloud: bool,
     multi_service: bool,
     spotify_standalone: bool,
     spotify_approved_combined: bool,
     cpal_output: bool,
     os_keyring: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PowerDiagnosticsReport {
+    default_profile: &'static str,
+    effective_profile: &'static str,
+    memory_tier: &'static str,
+    power_source: &'static str,
+    total_ram_mib: u64,
+    available_ram_mib: u64,
+    logical_cpu_cores: usize,
+    artwork_gpu_cache_mib: u32,
+    static_idle_wait: bool,
+    perf_hud_default_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,6 +267,7 @@ struct ProvidersDiagnosticsReport {
 struct CapabilityMatrixReport {
     app: &'static str,
     version: &'static str,
+    edition: &'static str,
     telemetry_enabled: bool,
     total_providers: usize,
     compiled_providers: usize,
@@ -186,6 +307,40 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.bench_startup_frame {
+        let probe = benchmarks::run_startup_frame_probe()?;
+        println!(
+            "{}",
+            serde_json::to_string(&probe).context("serialize startup probe JSON")?
+        );
+        return Ok(());
+    }
+
+    if cli.bench_full {
+        let report = benchmarks::run_bench_full(&cli.profile_label, cli.trials, cli.tracks)?;
+        if let Some(out_dir) = &cli.out_dir {
+            let (json_path, md_path) = report.write_artifacts(out_dir)?;
+            eprintln!(
+                "Wrote single-run Section 3.3 artifacts:\n  JSON: {}\n  MD:   {}",
+                json_path.display(),
+                md_path.display()
+            );
+        }
+        match cli.format.as_str() {
+            "json" => println!("{}", report.format_json_pretty()?),
+            "markdown" => println!("{}", report.format_markdown()),
+            _ => {
+                println!("{}", report.format_json_pretty()?);
+                println!();
+                println!("{}", report.format_markdown());
+            }
+        }
+        if !report.all_checks_passed {
+            bail!("one or more full benchmark checks failed");
+        }
+        return Ok(());
+    }
+
     if cli.bench_10k {
         let report = benchmarks::run_bench_10k()?;
         let json = report.format_json_pretty()?;
@@ -194,6 +349,93 @@ fn main() -> Result<()> {
         println!("{}", report.format_markdown());
         if !report.all_checks_passed {
             bail!("one or more 10k benchmark invariants failed");
+        }
+        return Ok(());
+    }
+
+    if cli.bench_transfer_100k {
+        let report = benchmarks::run_bench_transfer_100k()?;
+        if let Some(out_dir) = &cli.out_dir {
+            let (json_path, md_path) = report.write_artifacts(out_dir)?;
+            eprintln!(
+                "Wrote 100k transfer benchmark artifacts:\n  JSON: {}\n  MD:   {}",
+                json_path.display(),
+                md_path.display()
+            );
+        }
+        match cli.format.as_str() {
+            "json" => println!("{}", report.format_json_pretty()?),
+            "markdown" => println!("{}", report.format_markdown()),
+            _ => {
+                println!("{}", report.format_json_pretty()?);
+                println!();
+                println!("{}", report.format_markdown());
+            }
+        }
+        if !report.all_checks_passed {
+            bail!("one or more 100k transfer benchmark budgets failed");
+        }
+        return Ok(());
+    }
+
+    if cli.validate_device {
+        let out_dir = cli
+            .out_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("device-validation-output"));
+        let bundle = benchmarks::run_validate_device(&out_dir, cli.trials, cli.tracks)?;
+        eprintln!(
+            "Wrote device validation package to {} ({} files):\n{}",
+            out_dir.display(),
+            bundle.written_files.len(),
+            bundle
+                .written_files
+                .iter()
+                .map(|p| format!("  - {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        match cli.format.as_str() {
+            "json" => println!(
+                "{}",
+                serde_json::to_string_pretty(&bundle.status)
+                    .context("serialize validation-status JSON")?
+            ),
+            "markdown" => println!("{}", bundle.summary_markdown),
+            _ => {
+                println!("{}", bundle.summary_markdown);
+                println!();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&bundle.status)
+                        .context("serialize validation-status JSON")?
+                );
+            }
+        }
+        if !bundle.status.all_checks_passed {
+            bail!("one or more device validation checks failed");
+        }
+        return Ok(());
+    }
+
+    if cli.bench_1000fps_cpu {
+        let report = benchmarks::run_bench_1000fps_cpu()?;
+        if let Some(out_dir) = &cli.out_dir {
+            let (json_path, md_path) = report.write_artifacts(out_dir)?;
+            eprintln!(
+                "Wrote 1000fps CPU throughput benchmark artifacts:\n  JSON: {}\n  MD:   {}",
+                json_path.display(),
+                md_path.display()
+            );
+        }
+        match cli.format.as_str() {
+            "json" => println!("{}", report.format_json_pretty()?),
+            "markdown" => println!("{}", report.format_markdown()),
+            _ => {
+                println!("{}", report.format_json_pretty()?);
+                println!();
+                println!("{}", report.format_markdown());
+            }
         }
         return Ok(());
     }
@@ -208,6 +450,30 @@ fn init_logging() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// Builds the edition-accurate static `ProviderRegistry` so stripped editions
+/// never link or register excluded commercial providers.
+fn build_edition_provider_registry() -> ProviderRegistry {
+    #[cfg(feature = "edition-multi-gated")]
+    {
+        ProviderRegistry::with_default_providers()
+    }
+    #[cfg(not(feature = "edition-multi-gated"))]
+    {
+        let mut reg = ProviderRegistry::new();
+        reg.register(Arc::new(nmp_providers::local::LocalProvider::new_default()));
+        reg.register(Arc::new(nmp_providers::radio::RadioProvider::new_default()));
+        #[cfg(feature = "provider-youtube")]
+        reg.register(Arc::new(
+            nmp_providers::youtube::YouTubeMusicProvider::new_default(),
+        ));
+        #[cfg(feature = "provider-spotify-live")]
+        reg.register(Arc::new(
+            nmp_providers::spotify::SpotifyProvider::new_default(),
+        ));
+        reg
+    }
 }
 
 /// Resolves the OS-appropriate persistent SQLite database path without creating files.
@@ -249,8 +515,6 @@ fn default_database_path() -> PathBuf {
         .join("library.db")
 }
 
-/// Builds the complete headless JSON diagnostics snapshot without requiring a display server
-/// or making any network calls.
 fn build_diagnostics_report() -> DiagnosticsReport {
     let gpu_pref = GpuPreference::Auto;
     let adapters = enumerate_wgpu_adapters();
@@ -282,27 +546,52 @@ fn build_diagnostics_report() -> DiagnosticsReport {
             Err(_) => ("error", None, 0, 0),
         };
 
-    let registry = ProviderRegistry::with_default_providers();
+    let registry = build_edition_provider_registry();
     let registered: Vec<&'static str> = registry
         .provider_ids()
         .into_iter()
         .map(|id| id.as_str())
         .collect();
 
+    let sys_caps = music_power::SystemCapabilities::detect();
+    let power_budget =
+        music_power::ResourceBudget::compute(music_power::PerformanceProfile::Automatic, &sys_caps);
+
     DiagnosticsReport {
         app: APP_NAME,
         version: APP_VERSION,
+        edition: current_edition_name(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         telemetry: "disabled",
         telemetry_enabled: false,
         startup_network_calls: 0,
         feature_flags: FeatureFlagsReport {
+            edition: current_edition_name(),
+            edition_core: cfg!(feature = "edition-core"),
+            edition_youtube_proposal: cfg!(feature = "edition-youtube-proposal"),
+            edition_spotify_proposal: cfg!(feature = "edition-spotify-proposal"),
+            edition_multi_gated: cfg!(feature = "edition-multi-gated"),
+            synthetic_mock: cfg!(feature = "synthetic-mock"),
+            bench_fixtures: cfg!(feature = "bench-fixtures"),
+            transfer_cloud: cfg!(feature = "transfer-cloud"),
             multi_service: cfg!(feature = "multi-service"),
             spotify_standalone: cfg!(feature = "spotify-standalone"),
             spotify_approved_combined: cfg!(feature = "spotify-approved-combined"),
             cpal_output: cfg!(feature = "cpal-output"),
             os_keyring: cfg!(feature = "os-keyring"),
+        },
+        power: PowerDiagnosticsReport {
+            default_profile: music_power::PerformanceProfile::Automatic.as_str(),
+            effective_profile: power_budget.effective_profile.as_str(),
+            memory_tier: sys_caps.memory_tier.as_str(),
+            power_source: sys_caps.power_source.as_str(),
+            total_ram_mib: sys_caps.total_ram_mib,
+            available_ram_mib: sys_caps.available_ram_mib,
+            logical_cpu_cores: sys_caps.logical_cpu_cores,
+            artwork_gpu_cache_mib: power_budget.artwork_gpu_cache_mib,
+            static_idle_wait: power_budget.static_idle_wait,
+            perf_hud_default_enabled: false,
         },
         gpu: GpuDiagnosticsReport {
             preference: gpu_pref.as_str(),
@@ -340,17 +629,21 @@ fn build_diagnostics_report() -> DiagnosticsReport {
     }
 }
 
-/// Builds the full 14-provider static capability and compliance policy matrix.
-///
-/// Honestly reports blocked providers (e.g., `YouTubeMusic` as `PolicyStatus::Blocked` /
-/// `PlaybackBackend::Unavailable`) and approval-gated / isolated providers (e.g., `Spotify`
-/// as `PolicyStatus::RequiresApproval` with multi-service mixing and DSP disabled under
-/// the default `multi-service` build).
 fn build_capabilities_matrix() -> CapabilityMatrixReport {
-    let registry = ProviderRegistry::with_default_providers();
-    let mut providers = Vec::with_capacity(ProviderId::all().len());
+    let registry = build_edition_provider_registry();
+    let ids: Vec<ProviderId> = {
+        #[cfg(feature = "edition-multi-gated")]
+        {
+            ProviderId::all().to_vec()
+        }
+        #[cfg(not(feature = "edition-multi-gated"))]
+        {
+            registry.provider_ids()
+        }
+    };
+    let mut providers = Vec::with_capacity(ids.len());
 
-    for &id in ProviderId::all() {
+    for id in ids {
         if let Some(provider) = registry.get(id) {
             let capabilities = provider.capabilities();
             let policy_gate = provider.policy_gate();
@@ -393,8 +686,9 @@ fn build_capabilities_matrix() -> CapabilityMatrixReport {
     CapabilityMatrixReport {
         app: APP_NAME,
         version: APP_VERSION,
+        edition: current_edition_name(),
         telemetry_enabled: false,
-        total_providers: ProviderId::all().len(),
+        total_providers: providers.len(),
         compiled_providers: registry.len(),
         spotify_standalone_build: ProviderRegistry::is_spotify_standalone_build(),
         spotify_approved_combined_build: ProviderRegistry::is_spotify_approved_combined_build(),
@@ -402,9 +696,6 @@ fn build_capabilities_matrix() -> CapabilityMatrixReport {
     }
 }
 
-/// Builds an [`egui_wgpu::NativeAdapterSelectorMethod`] that uses [`nmp_gpu::select_best_adapter`]
-/// to prefer low-power integrated GPUs on native backends (DX12 / Vulkan / Metal) while
-/// gracefully falling back to discrete, virtual, or software adapters when no iGPU is present.
 fn build_igpu_adapter_selector(pref: GpuPreference) -> egui_wgpu::NativeAdapterSelectorMethod {
     Arc::new(
         move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
@@ -440,7 +731,6 @@ fn build_igpu_adapter_selector(pref: GpuPreference) -> egui_wgpu::NativeAdapterS
     )
 }
 
-/// Builds the `eframe` `wgpu` configuration using `nmp-gpu`'s low-power iGPU-first policy.
 fn build_wgpu_configuration(pref: GpuPreference) -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
@@ -494,7 +784,7 @@ fn launch_desktop_gui(initial_music_dir: Option<PathBuf>) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
             .with_inner_size([settings.window_width, settings.window_height])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_min_inner_size([512.0, 300.0]),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: build_wgpu_configuration(gpu_pref),
         ..Default::default()
@@ -502,6 +792,7 @@ fn launch_desktop_gui(initial_music_dir: Option<PathBuf>) -> Result<()> {
 
     tracing::info!(
         version = APP_VERSION,
+        edition = current_edition_name(),
         gpu_preference = gpu_pref.as_str(),
         power_preference = ?gpu_pref.wgpu_power_preference(),
         db_path = %db_path.display(),
@@ -512,7 +803,7 @@ fn launch_desktop_gui(initial_music_dir: Option<PathBuf>) -> Result<()> {
         APP_NAME,
         native_options,
         Box::new(move |cc| {
-            theme::install_mobile_fonts(&cc.egui_ctx);
+            // Fonts are installed once inside `NativeMusicPlayerApp::new` (no duplicate install!)
             let app = NativeMusicPlayerApp::new(cc, storage, single_instance, initial_music_dir)
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
             Ok(Box::new(app))
@@ -526,7 +817,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_headless_flags_and_music_dir() {
+    fn cli_parses_headless_and_section33_benchmark_flags() {
         let diag = Cli::try_parse_from(["native-music-player", "--diagnostics"])
             .expect("parse --diagnostics");
         assert!(diag.diagnostics);
@@ -537,13 +828,43 @@ mod tests {
             .expect("parse --print-capabilities");
         assert!(caps.print_capabilities);
 
-        let bench =
-            Cli::try_parse_from(["native-music-player", "--bench-10k"]).expect("parse --bench-10k");
-        assert!(bench.bench_10k);
+        let bench = Cli::try_parse_from([
+            "native-music-player",
+            "--bench-full",
+            "--trials",
+            "30",
+            "--tracks",
+            "100000",
+            "--out-dir",
+            "/tmp/bench-out",
+        ])
+        .expect("parse --bench-full flags");
+        assert!(bench.bench_full);
+        assert_eq!(bench.trials, 30);
+        assert_eq!(bench.tracks, 100_000);
+        assert_eq!(bench.out_dir, Some(PathBuf::from("/tmp/bench-out")));
 
         let gui = Cli::try_parse_from(["native-music-player", "--music-dir", "/tmp/music"])
             .expect("parse --music-dir");
         assert_eq!(gui.music_dir, Some(PathBuf::from("/tmp/music")));
+
+        let transfer_bench = Cli::try_parse_from(["native-music-player", "--bench-transfer-100k"])
+            .expect("parse --bench-transfer-100k");
+        assert!(transfer_bench.bench_transfer_100k);
+
+        let fps_bench = Cli::try_parse_from(["native-music-player", "--bench-1000fps-cpu"])
+            .expect("parse --bench-1000fps-cpu");
+        assert!(fps_bench.bench_1000fps_cpu);
+
+        let val_dev = Cli::try_parse_from([
+            "native-music-player",
+            "--validate-device",
+            "--out-dir",
+            "/tmp/device-val",
+        ])
+        .expect("parse --validate-device --out-dir");
+        assert!(val_dev.validate_device);
+        assert_eq!(val_dev.out_dir, Some(PathBuf::from("/tmp/device-val")));
     }
 
     #[test]
@@ -556,7 +877,6 @@ mod tests {
         assert_eq!(report.gpu.wgpu_power_preference, "LowPower");
         assert_eq!(report.storage.engine, "sqlite");
         assert_eq!(report.storage.status, "ok");
-        assert_eq!(report.providers.canonical_total, 14);
 
         let json = serde_json::to_string_pretty(&report).expect("serialize diagnostics");
         assert!(json.contains("\"telemetry\": \"disabled\""));
@@ -564,39 +884,39 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_matrix_covers_all_14_providers_honestly() {
+    fn capabilities_matrix_honestly_reflects_compiled_edition() {
         let matrix = build_capabilities_matrix();
-        assert_eq!(matrix.total_providers, 14);
-        assert_eq!(matrix.providers.len(), 14);
         assert!(!matrix.telemetry_enabled);
+        assert!(matrix.providers.iter().any(|p| p.id == "local"));
 
-        let ytm = matrix
-            .providers
-            .iter()
-            .find(|p| p.id == "youtube_music")
-            .expect("youtube_music entry");
-        assert_eq!(ytm.policy_gate.status, PolicyStatus::Blocked);
-        assert_eq!(
-            ytm.capabilities.playback_backend,
-            PlaybackBackend::Unavailable
-        );
-        assert!(!ytm.in_app_playback_allowed);
-        assert!(!ytm.dsp_allowed);
+        #[cfg(feature = "edition-multi-gated")]
+        {
+            assert_eq!(matrix.total_providers, 14);
+            let ytm = matrix
+                .providers
+                .iter()
+                .find(|p| p.id == "youtube_music")
+                .expect("youtube_music entry");
+            assert_eq!(ytm.policy_gate.status, PolicyStatus::Blocked);
+            assert!(!ytm.in_app_playback_allowed);
+            assert!(!ytm.dsp_allowed);
 
-        let spotify = matrix
-            .providers
-            .iter()
-            .find(|p| p.id == "spotify")
-            .expect("spotify entry");
-        assert_eq!(spotify.policy_gate.status, PolicyStatus::RequiresApproval);
-        assert!(!spotify.dsp_allowed);
-        if !ProviderRegistry::is_spotify_approved_combined_build() {
-            assert!(!spotify.policy_gate.allows_multi_service_queue);
-            assert!(!spotify.policy_gate.allows_multi_service_search);
+            let spotify = matrix
+                .providers
+                .iter()
+                .find(|p| p.id == "spotify")
+                .expect("spotify entry");
+            assert_eq!(spotify.policy_gate.status, PolicyStatus::RequiresApproval);
+            assert!(!spotify.dsp_allowed);
         }
 
-        let json = serde_json::to_string_pretty(&matrix).expect("serialize capabilities");
-        assert!(json.contains("\"youtube_music\""));
-        assert!(json.contains("\"spotify\""));
+        #[cfg(feature = "edition-core")]
+        {
+            assert_eq!(matrix.compiled_providers, 2);
+            assert!(matrix
+                .providers
+                .iter()
+                .all(|p| p.id == "local" || p.id == "radio"));
+        }
     }
 }

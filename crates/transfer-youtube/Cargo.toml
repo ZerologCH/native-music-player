@@ -1,0 +1,27 @@
+[package]
+name = "transfer-youtube"
+version = "0.2.1"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["ZeroLog Public Good <info@zerolog.ch>"]
+repository = "https://github.com/ZerologCH/native-music-player"
+description = "Transfer-only YouTube Data API v3 adapter with explicit quota cost estimator, Google Data Portability API / Takeout separation, and honest Liked Songs write blocking."
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+transfer-core = { path = "../transfer-core" }
+transfer-provider-api = { path = "../transfer-provider-api" }
+url = { version = "2.5", features = ["serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.15"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

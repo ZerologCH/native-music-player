@@ -1,393 +1,521 @@
-//! Pure-Rust HTTPS connectors for mobile YouTube Music (public playlist XML feeds,
-//! official YouTube Data API v3, and user-configured BYO Piped API servers) and
-//! official Spotify Web API v1 (playlists, liked songs, search, Spotify Connect remote control).
+//! Compliance-Hardened Official Provider Connectors (Spotify Web API v1 + YouTube Data API v3).
 //!
-//! Zero DRM bypass, zero shell execution, zero hidden scraping.
+//! - Uses ONLY documented official APIs:
+//!   - Spotify Web API v1 (`https://api.spotify.com/v1/...`) + OAuth 2.0 PKCE (S256) + Spotify Connect
+//!     (strictly compile-time gated behind `spotify-standalone` or `spotify-approved-combined` per Policy III.5)
+//!   - YouTube Data API v3 (`https://www.googleapis.com/youtube/v3/...`) + Google OAuth 2.0 PKCE (S256)
+//! - Zero third-party stream extractors (Piped / yt-dlp removed from executable connector paths).
+//! - Enforces backend playback domain capability isolation (`PlaybackDomain`).
+//! - Validates OAuth `state` BEFORE `?error=` and BEFORE consuming pending login state; enforces 5-minute TTL.
+//! - Validates Spotify base62 IDs and surfaces HTTP 401 distinctly so callers wipe tokens & mark sessions `Expired`.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::time::Duration;
 
 use nmp_core::{AccountId, ArtworkRef, Playlist, ProviderId, Track, TrackRef};
+use reqwest::header::RETRY_AFTER;
 use serde_json::Value;
 use url::Url;
 
-const USER_AGENT: &str = "ZeroLogNativeMusicPlayer/0.1.4";
+pub const MOBILE_OAUTH_REDIRECT_URI: &str = "zerologmusic://callback";
+pub const YOUTUBE_METADATA_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+pub const SPOTIFY_METADATA_MAX_TTL_SECS: u64 = 24 * 60 * 60;
+pub const OAUTH_PENDING_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_CONSUMED_STATES: usize = 256;
 
-fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(18))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+/// Compile-time Spotify Policy III.5 / III.11 gate matching `nmp-providers`.
+/// False in default `multi-service` builds; true only in `spotify-standalone` or `spotify-approved-combined`.
+pub const SPOTIFY_LIVE_API_ENABLED: bool = cfg!(any(
+    feature = "spotify-standalone",
+    feature = "spotify-approved-combined"
+));
+
+const CONNECTOR_USER_AGENT: &str = concat!(
+    "ZeroLogMusic/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/ZerologCH/native-music-player)"
+);
+
+/// Structured provider connector error distinguishing HTTP 401 session expiry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectorError {
+    Unauthorized(String),
+    Unavailable(String),
+    Message(String),
 }
 
-/// Extracts a YouTube/YouTube Music playlist ID (`PL...`, `OLAK5uy_...`, `RD...`, `UU...`, `LL...`)
-/// from either a full URL or a bare playlist ID.
-pub fn extract_youtube_playlist_id(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
+impl ConnectorError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Unauthorized(_))
     }
-    if let Ok(parsed) = Url::parse(trimmed) {
-        for (k, v) in parsed.query_pairs() {
-            if k == "list" && is_safe_yt_id(&v) {
-                return Some(v.into_owned());
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unauthorized(m) | Self::Unavailable(m) | Self::Message(m) => m.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for ConnectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Validates a Spotify base62 resource ID (`playlist_id`, `track_id`) before URL interpolation.
+pub fn is_valid_spotify_base62_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Explicit backend-enforced playback capability domains (Compliance Plan §4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PlaybackDomain {
+    /// User-owned local files and public non-DRM radio streams -> native Rust Symphonia + EQ.
+    Local,
+    /// Official Spotify Connect / external official Spotify app -> zero local audio extraction or DSP.
+    Spotify,
+    /// Official visible YouTube IFrame Player (`>=220x220`) or official service handoff -> zero DSP/background hide.
+    YouTube,
+}
+
+impl PlaybackDomain {
+    pub fn from_provider(provider: ProviderId) -> Self {
+        match provider {
+            ProviderId::Spotify => Self::Spotify,
+            ProviderId::YouTubeMusic => Self::YouTube,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn allows_local_dsp(self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub fn allows_offline_audio_cache(self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub fn allows_background_audio(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+/// Active isolated workspace namespace (prevents mixing Spotify and YouTube catalogues/queues).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum ActiveWorkspace {
+    #[default]
+    LocalAndRadio,
+    Spotify,
+    YouTube,
+}
+
+impl ActiveWorkspace {
+    pub fn provider_id(self) -> ProviderId {
+        match self {
+            Self::LocalAndRadio => ProviderId::Local,
+            Self::Spotify => ProviderId::Spotify,
+            Self::YouTube => ProviderId::YouTubeMusic,
+        }
+    }
+}
+
+/// Explicit OAuth connection lifecycle state shown honestly in UI.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connected,
+    Cancelled,
+    Denied(String),
+    Expired,
+    Unavailable(String),
+}
+
+/// Outcome of validating an OAuth 2.0 PKCE callback URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OAuthCallbackResult {
+    Authorized { code: String },
+    Cancelled,
+    Denied(String),
+    Rejected(String),
+}
+
+/// Validates exact redirect URI base, verifies `state` FIRST (before `?error=` and before replay
+/// recording), and blocks single-use callback replay.
+pub fn validate_oauth_callback_strict(
+    callback_url: &str,
+    expected_redirect_uri: &str,
+    expected_state: &str,
+    consumed_states: &mut HashSet<String>,
+) -> OAuthCallbackResult {
+    let Ok(parsed) = Url::parse(callback_url.trim()) else {
+        return OAuthCallbackResult::Rejected("Ungültige OAuth-Callback-URL.".to_string());
+    };
+    let Ok(expected) = Url::parse(expected_redirect_uri.trim()) else {
+        return OAuthCallbackResult::Rejected("Ungültige Redirect-URI-Konfiguration.".to_string());
+    };
+
+    if parsed.scheme() != expected.scheme()
+        || parsed.host_str() != expected.host_str()
+        || parsed.port() != expected.port()
+        || parsed.path() != expected.path()
+    {
+        return OAuthCallbackResult::Rejected(
+            "Redirect-URI stimmt nicht exakt überein (Callback abgewiesen).".to_string(),
+        );
+    }
+
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    // Security: MUST validate `state` BEFORE inspecting `?error=` so forged callbacks cannot
+    // spoof cancellation or denial against an in-flight OAuth flow.
+    let Some(st) = state else {
+        return OAuthCallbackResult::Rejected("Fehlender OAuth-State-Parameter.".to_string());
+    };
+    if expected_state.is_empty() || st != expected_state {
+        return OAuthCallbackResult::Rejected(
+            "OAuth-State stimmt nicht überein (CSRF-Schutz).".to_string(),
+        );
+    }
+    if consumed_states.contains(&st) {
+        return OAuthCallbackResult::Rejected(
+            "OAuth-Callback wurde bereits verwendet (Replay-Schutz).".to_string(),
+        );
+    }
+    if consumed_states.len() >= MAX_CONSUMED_STATES {
+        consumed_states.clear();
+    }
+    consumed_states.insert(st);
+
+    if let Some(err) = error {
+        if err == "access_denied" {
+            return OAuthCallbackResult::Cancelled;
+        }
+        return OAuthCallbackResult::Denied(err);
+    }
+
+    match code.filter(|c| !c.trim().is_empty()) {
+        Some(c) => OAuthCallbackResult::Authorized { code: c },
+        None => OAuthCallbackResult::Rejected(
+            "Kein Autorisierungscode im Callback enthalten.".to_string(),
+        ),
+    }
+}
+
+/// Computes bounded backoff duration honoring `Retry-After` (seconds) plus deterministic jitter.
+pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
+    if let Some(ra) = retry_after_secs {
+        return (ra.min(30) * 1000).max(500);
+    }
+    let base = 500u64.saturating_mul(1u64 << attempt.min(4));
+    let jitter = ((attempt as u64).wrapping_mul(173) % 250) + 50;
+    (base + jitter).min(10_000)
+}
+
+fn build_client() -> Result<reqwest::Client, ConnectorError> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(CONNECTOR_USER_AGENT)
+        .build()
+        .map_err(|e| ConnectorError::Message(format!("HTTP Client Fehler: {e}")))
+}
+
+async fn send_with_backoff<F>(make_req: F) -> Result<reqwest::Response, ConnectorError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        match make_req().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.as_u16() == 429 || status.is_server_error() {
+                    let retry_after = resp
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    if attempt < 2 {
+                        let wait = compute_backoff_ms(attempt, retry_after);
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        continue;
+                    }
+                    return Err(ConnectorError::Message(format!(
+                        "Dienst-Limit erreicht (HTTP {}) — bitte kurz warten.",
+                        status.as_u16()
+                    )));
+                }
+                return Ok(resp);
+            }
+            Err(e) => {
+                last_err = format!("Netzwerkfehler: {e}");
+                if attempt < 2 {
+                    let wait = compute_backoff_ms(attempt, None);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
             }
         }
     }
-    if is_safe_yt_id(trimmed) && trimmed.len() >= 10 {
-        return Some(trimmed.to_string());
-    }
-    None
+    Err(ConnectorError::Message(last_err))
 }
 
-fn is_safe_yt_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+// ============================================================================
+// Official YouTube Data API v3 Connector (Google OAuth 2.0 PKCE, youtube.readonly)
+// ============================================================================
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-}
-
-fn extract_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
-}
-
-/// Parses an official public YouTube Atom XML playlist feed
-/// (`https://www.youtube.com/feeds/videos.xml?playlist_id=...`) into a [`Playlist`].
-pub fn parse_youtube_atom_playlist(playlist_id: &str, xml: &str) -> Playlist {
-    let header = xml.split("<entry>").next().unwrap_or(xml);
-    let playlist_name = extract_tag(header, "title")
-        .map(|s| unescape_xml(s.trim()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("YouTube Playlist ({playlist_id})"));
-    let owner = extract_tag(header, "name").map(|s| unescape_xml(s.trim()));
-
-    let mut tracks = Vec::new();
-    for entry in xml.split("<entry>").skip(1) {
-        let Some(video_id) = extract_tag(entry, "yt:videoId")
-            .map(str::trim)
-            .filter(|id| is_safe_yt_id(id))
-        else {
-            continue;
-        };
-        let title = extract_tag(entry, "title")
-            .map(|s| unescape_xml(s.trim()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("YouTube Track {video_id}"));
-        let artist = extract_tag(entry, "name")
-            .map(|s| unescape_xml(s.trim()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "YouTube Music".to_string());
-
-        tracks.push(Track {
-            id: TrackRef::new(
-                ProviderId::YouTubeMusic,
-                AccountId::new("yt-public"),
-                video_id.to_string(),
-            ),
-            title,
-            artist,
-            album: playlist_name.clone(),
-            album_artist: None,
-            track_number: Some((tracks.len() + 1) as u32),
-            disc_number: None,
-            duration_ms: 0,
-            year: None,
-            genre: None,
-            artwork: ArtworkRef::RemoteHttps(format!(
-                "https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-            )),
-            codec: Some("YouTube Music".to_string()),
-            sample_rate_hz: None,
-            bitrate_kbps: None,
-            external_url: Some(format!("https://music.youtube.com/watch?v={video_id}")),
-            attribution: Some("YouTube Music".to_string()),
-            replay_gain_db: None,
-        });
-    }
-
-    Playlist {
-        id: TrackRef::new(
-            ProviderId::YouTubeMusic,
-            AccountId::new("yt-public"),
-            playlist_id.to_string(),
-        ),
-        name: playlist_name,
-        description: Some("Public YouTube / YouTube Music playlist feed".to_string()),
-        owner,
-        track_count: tracks.len() as u32,
-        tracks,
-        editable: false,
-    }
-}
-
-/// Fetches a public/unlisted YouTube or YouTube Music playlist over HTTPS (zero API key needed).
-pub async fn fetch_youtube_public_playlist(playlist_id: &str) -> Result<Playlist, String> {
-    if !is_safe_yt_id(playlist_id) {
-        return Err("Invalid YouTube playlist ID.".to_string());
-    }
-    let client = build_client()?;
-    let url = format!("https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}");
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("YouTube feed request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "YouTube feed HTTP {} (playlist may be private — use OAuth token or make playlist Unlisted/Public)",
-            resp.status()
+/// Fetches authenticated user's playlists via official YouTube Data API v3 (`mine=true`).
+pub async fn fetch_youtube_my_playlists(
+    oauth_token: &str,
+) -> Result<(Vec<Playlist>, Vec<(String, String)>), ConnectorError> {
+    let token = oauth_token.trim().trim_start_matches("Bearer ").trim();
+    if token.is_empty() {
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit YouTube anmelden.".to_string(),
         ));
     }
-    let xml = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading YouTube feed: {e}"))?;
-    let pl = parse_youtube_atom_playlist(playlist_id, &xml);
-    if pl.tracks.is_empty() {
-        return Err("Playlist feed returned 0 entries (playlist may be empty or private).".to_string());
-    }
-    Ok(pl)
-}
-
-/// Searches YouTube Music via official YouTube Data API v3 (`key` or OAuth `Bearer` token).
-pub async fn fetch_youtube_api_search(query: &str, key_or_token: &str) -> Result<Vec<Track>, String> {
-    let q = query.trim();
-    let cred = key_or_token.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    if cred.is_empty() {
-        return Err("Enter a YouTube Data API v3 Key, OAuth Token, or BYO Piped Server URL first.".to_string());
-    }
     let client = build_client()?;
-    let is_oauth = cred.starts_with("ya29.") || cred.len() > 60;
-    let mut url = Url::parse("https://www.googleapis.com/youtube/v3/search")
-        .map_err(|e| format!("URL error: {e}"))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("part", "snippet");
-        pairs.append_pair("type", "video");
-        pairs.append_pair("videoCategoryId", "10");
-        pairs.append_pair("maxResults", "25");
-        pairs.append_pair("q", q);
-        if !is_oauth {
-            pairs.append_pair("key", cred);
-        }
+    let url = "https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=25";
+    let resp = send_with_backoff(|| client.get(url).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
     }
-    let mut req = client.get(url);
-    if is_oauth {
-        req = req.bearer_auth(cred);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("YouTube API search failed: {e}"))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("YouTube Data API HTTP {status}: {}", body.chars().take(160).collect::<String>()));
+        return Err(ConnectorError::Message(format!(
+            "YouTube Data API HTTP {}",
+            resp.status()
+        )));
     }
     let json: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid YouTube JSON: {e}"))?;
-    Ok(parse_youtube_search_json(&json))
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
+    Ok(parse_youtube_playlists_json(&json))
 }
 
-pub fn parse_youtube_search_json(json: &Value) -> Vec<Track> {
-    let mut tracks = Vec::new();
+pub fn parse_youtube_playlists_json(json: &Value) -> (Vec<Playlist>, Vec<(String, String)>) {
+    let mut playlists = Vec::new();
+    let mut covers = Vec::new();
     let Some(items) = json.get("items").and_then(Value::as_array) else {
-        return tracks;
+        return (playlists, covers);
     };
     for item in items {
-        let Some(video_id) = item
-            .pointer("/id/videoId")
-            .and_then(Value::as_str)
-            .filter(|id| is_safe_yt_id(id))
-        else {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
         let title = item
             .pointer("/snippet/title")
             .and_then(Value::as_str)
-            .map(unescape_xml)
-            .unwrap_or_else(|| video_id.to_string());
-        let artist = item
+            .unwrap_or("YouTube Playlist")
+            .to_string();
+        let owner = item
             .pointer("/snippet/channelTitle")
             .and_then(Value::as_str)
-            .map(unescape_xml)
-            .unwrap_or_else(|| "YouTube Music".to_string());
-        let thumb = item
+            .map(ToString::to_string);
+        let count = item
+            .pointer("/contentDetails/itemCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        if let Some(thumb) = item
             .pointer("/snippet/thumbnails/high/url")
+            .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
             .or_else(|| item.pointer("/snippet/thumbnails/default/url"))
             .and_then(Value::as_str)
             .filter(|u| u.starts_with("https://"))
-            .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
-            .unwrap_or(ArtworkRef::None);
-
-        tracks.push(Track {
+        {
+            covers.push((id.to_string(), thumb.to_string()));
+        }
+        playlists.push(Playlist {
             id: TrackRef::new(
                 ProviderId::YouTubeMusic,
-                AccountId::new("yt-api"),
-                video_id.to_string(),
+                AccountId::new("youtube-oauth"),
+                id.to_string(),
             ),
-            title,
-            artist,
-            album: "YouTube Music Search".to_string(),
-            album_artist: None,
-            track_number: Some((tracks.len() + 1) as u32),
-            disc_number: None,
-            duration_ms: 0,
-            year: None,
-            genre: None,
-            artwork: thumb,
-            codec: Some("YouTube Music".to_string()),
-            sample_rate_hz: None,
-            bitrate_kbps: None,
-            external_url: Some(format!("https://music.youtube.com/watch?v={video_id}")),
-            attribution: Some("YouTube Data API v3".to_string()),
-            replay_gain_db: None,
+            name: title,
+            description: Some("YouTube Data API v3".to_string()),
+            owner,
+            track_count: count,
+            tracks: Vec::new(),
+            editable: false,
         });
     }
-    tracks
+    (playlists, covers)
 }
 
-/// Fetches the signed-in user's YouTube Music playlists via official YouTube Data API v3 OAuth token.
-pub async fn fetch_youtube_my_playlists(oauth_token: &str) -> Result<Vec<Playlist>, String> {
-    let token = oauth_token.trim();
+/// Fetches the authenticated user's liked videos via official YouTube Data API v3 (`myRating=like`).
+pub async fn fetch_youtube_my_liked_videos(
+    oauth_token: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    let token = oauth_token.trim().trim_start_matches("Bearer ").trim();
     if token.is_empty() {
-        return Err("Paste a Google OAuth Access Token (youtube.readonly scope) to load private playlists.".to_string());
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit YouTube anmelden.".to_string(),
+        ));
     }
     let client = build_client()?;
-    let resp = client
-        .get("https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=25")
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("YouTube playlists request failed: {e}"))?;
+    let url =
+        "https://www.googleapis.com/youtube/v3/videos?part=snippet&myRating=like&maxResults=50";
+    let resp = send_with_backoff(|| client.get(url).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
+    }
     if !resp.status().is_success() {
-        return Err(format!("YouTube playlists HTTP {} (requires Google OAuth token with youtube.readonly)", resp.status()));
+        return Err(ConnectorError::Message(format!(
+            "YouTube Liked Videos HTTP {}",
+            resp.status()
+        )));
     }
     let json: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid YouTube playlists JSON: {e}"))?;
-    let mut playlists = Vec::new();
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
+    let mut out = Vec::new();
     if let Some(items) = json.get("items").and_then(Value::as_array) {
-        for item in items {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
+        for (i, item) in items.iter().enumerate() {
+            let Some(vid) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let name = item
+            let title = item
                 .pointer("/snippet/title")
                 .and_then(Value::as_str)
-                .unwrap_or("Untitled Playlist")
+                .unwrap_or("YouTube Video")
                 .to_string();
-            let desc = item
-                .pointer("/snippet/description")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let owner = item
+            let channel = item
                 .pointer("/snippet/channelTitle")
                 .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let count = item
-                .pointer("/contentDetails/itemCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            playlists.push(Playlist {
-                id: TrackRef::new(ProviderId::YouTubeMusic, AccountId::new("yt-oauth"), id.to_string()),
-                name,
-                description: desc,
-                owner,
-                track_count: count,
-                tracks: Vec::new(),
-                editable: false,
+                .unwrap_or("YouTube")
+                .to_string();
+            let artwork = item
+                .pointer("/snippet/thumbnails/high/url")
+                .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
+                .and_then(Value::as_str)
+                .filter(|u| u.starts_with("https://"))
+                .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
+                .unwrap_or(ArtworkRef::None);
+            out.push(Track {
+                id: TrackRef::new(
+                    ProviderId::YouTubeMusic,
+                    AccountId::new("youtube-oauth"),
+                    vid.to_string(),
+                ),
+                title,
+                artist: channel,
+                album: "YouTube".to_string(),
+                album_artist: None,
+                track_number: Some((i + 1) as u32),
+                disc_number: None,
+                duration_ms: 0,
+                year: None,
+                genre: None,
+                artwork,
+                codec: Some("YouTube".to_string()),
+                sample_rate_hz: None,
+                bitrate_kbps: None,
+                external_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+                attribution: Some("YouTube".to_string()),
+                replay_gain_db: None,
             });
         }
     }
-    Ok(playlists)
+    Ok(out)
 }
 
-/// Fetches tracks in a YouTube playlist using official YouTube Data API v3 (`playlistItems`).
-pub async fn fetch_youtube_api_playlist_tracks(playlist_id: &str, key_or_token: &str) -> Result<Vec<Track>, String> {
-    let cred = key_or_token.trim();
-    if cred.is_empty() {
-        return fetch_youtube_public_playlist(playlist_id).await.map(|p| p.tracks);
+/// Fetches tracks inside a playlist via official YouTube Data API v3 (`playlistItems`).
+pub async fn fetch_youtube_api_playlist_tracks(
+    playlist_id: &str,
+    oauth_token: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    let token = oauth_token.trim().trim_start_matches("Bearer ").trim();
+    if token.is_empty() {
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit YouTube anmelden.".to_string(),
+        ));
     }
     let client = build_client()?;
-    let is_oauth = cred.starts_with("ya29.") || cred.len() > 60;
     let mut url = Url::parse("https://www.googleapis.com/youtube/v3/playlistItems")
-        .map_err(|e| format!("URL error: {e}"))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("part", "snippet,contentDetails");
-        pairs.append_pair("maxResults", "50");
-        pairs.append_pair("playlistId", playlist_id);
-        if !is_oauth {
-            pairs.append_pair("key", cred);
-        }
+        .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("part", "snippet")
+        .append_pair("maxResults", "50")
+        .append_pair("playlistId", playlist_id);
+    let resp = send_with_backoff(|| client.get(url.clone()).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
     }
-    let mut req = client.get(url);
-    if is_oauth {
-        req = req.bearer_auth(cred);
-    }
-    let resp = req.send().await.map_err(|e| format!("playlistItems failed: {e}"))?;
     if !resp.status().is_success() {
-        return fetch_youtube_public_playlist(playlist_id).await.map(|p| p.tracks);
+        return Err(ConnectorError::Message(format!(
+            "YouTube Playlist HTTP {}",
+            resp.status()
+        )));
     }
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid JSON: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
     let mut tracks = Vec::new();
     if let Some(items) = json.get("items").and_then(Value::as_array) {
-        for item in items {
-            let Some(video_id) = item
-                .pointer("/contentDetails/videoId")
-                .or_else(|| item.pointer("/snippet/resourceId/videoId"))
+        for (idx, item) in items.iter().enumerate() {
+            let Some(vid) = item
+                .pointer("/snippet/resourceId/videoId")
                 .and_then(Value::as_str)
-                .filter(|id| is_safe_yt_id(id))
             else {
                 continue;
             };
             let title = item
                 .pointer("/snippet/title")
                 .and_then(Value::as_str)
-                .unwrap_or(video_id)
+                .unwrap_or("YouTube Video")
                 .to_string();
             let artist = item
                 .pointer("/snippet/videoOwnerChannelTitle")
                 .or_else(|| item.pointer("/snippet/channelTitle"))
                 .and_then(Value::as_str)
-                .unwrap_or("YouTube Music")
+                .unwrap_or("YouTube")
                 .to_string();
+            let artwork = item
+                .pointer("/snippet/thumbnails/high/url")
+                .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
+                .and_then(Value::as_str)
+                .filter(|u| u.starts_with("https://"))
+                .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
+                .unwrap_or(ArtworkRef::None);
             tracks.push(Track {
-                id: TrackRef::new(ProviderId::YouTubeMusic, AccountId::new("yt-api"), video_id.to_string()),
+                id: TrackRef::new(
+                    ProviderId::YouTubeMusic,
+                    AccountId::new("youtube-oauth"),
+                    vid.to_string(),
+                ),
                 title,
                 artist,
-                album: "YouTube Music Playlist".to_string(),
+                album: "YouTube".to_string(),
                 album_artist: None,
-                track_number: Some((tracks.len() + 1) as u32),
+                track_number: Some((idx + 1) as u32),
                 disc_number: None,
                 duration_ms: 0,
                 year: None,
                 genre: None,
-                artwork: ArtworkRef::RemoteHttps(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
-                codec: Some("YouTube Music".to_string()),
+                artwork,
+                codec: Some("YouTube".to_string()),
                 sample_rate_hz: None,
                 bitrate_kbps: None,
-                external_url: Some(format!("https://music.youtube.com/watch?v={video_id}")),
-                attribution: Some("YouTube Data API v3".to_string()),
+                external_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+                attribution: Some("YouTube".to_string()),
                 replay_gain_db: None,
             });
         }
@@ -395,116 +523,115 @@ pub async fn fetch_youtube_api_playlist_tracks(playlist_id: &str, key_or_token: 
     Ok(tracks)
 }
 
-/// Searches a user-configured BYO Piped API server (`https://.../search?q=...&filter=music_songs`).
-pub async fn fetch_piped_search(server_url: &str, query: &str) -> Result<Vec<Track>, String> {
-    let base = server_url.trim().trim_end_matches('/');
-    if !base.starts_with("https://") {
-        return Err("BYO Piped API server URL must start with https://".to_string());
+/// Official YouTube Data API v3 search (`type=video&videoCategoryId=10` for Music).
+pub async fn fetch_youtube_api_search(
+    query: &str,
+    oauth_token: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    let token = oauth_token.trim().trim_start_matches("Bearer ").trim();
+    if token.is_empty() {
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit YouTube anmelden.".to_string(),
+        ));
     }
     let client = build_client()?;
-    let mut url = Url::parse(&format!("{base}/search")).map_err(|e| format!("Invalid Piped URL: {e}"))?;
+    let mut url = Url::parse("https://www.googleapis.com/youtube/v3/search")
+        .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
-        .append_pair("q", query.trim())
-        .append_pair("filter", "music_songs");
-    let resp = client.get(url).send().await.map_err(|e| format!("Piped search failed: {e}"))?;
+        .append_pair("part", "snippet")
+        .append_pair("type", "video")
+        .append_pair("videoCategoryId", "10")
+        .append_pair("maxResults", "25")
+        .append_pair("q", query.trim());
+    let resp = send_with_backoff(|| client.get(url.clone()).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "YouTube-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
+    }
     if !resp.status().is_success() {
-        return Err(format!("Piped search HTTP {}", resp.status()));
+        return Err(ConnectorError::Message(format!(
+            "YouTube Suche HTTP {}",
+            resp.status()
+        )));
     }
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid Piped JSON: {e}"))?;
-    let mut tracks = Vec::new();
-    if let Some(items) = json.get("items").and_then(Value::as_array) {
-        for item in items {
-            let raw_url = item.get("url").and_then(Value::as_str).unwrap_or_default();
-            let video_id = raw_url
-                .split("v=")
-                .nth(1)
-                .map(|s| s.split('&').next().unwrap_or(s))
-                .unwrap_or_default();
-            if !is_safe_yt_id(video_id) {
-                continue;
-            }
-            let title = item.get("title").and_then(Value::as_str).unwrap_or(video_id).to_string();
-            let artist = item.get("uploaderName").and_then(Value::as_str).unwrap_or("YouTube Music").to_string();
-            let duration_ms = item.get("duration").and_then(Value::as_i64).filter(|&d| d > 0).map(|d| d as u64 * 1000).unwrap_or(0);
-            tracks.push(Track {
-                id: TrackRef::new(ProviderId::YouTubeMusic, AccountId::new("yt-piped"), video_id.to_string()),
-                title,
-                artist,
-                album: "YouTube Music (BYO Piped)".to_string(),
-                album_artist: None,
-                track_number: Some((tracks.len() + 1) as u32),
-                disc_number: None,
-                duration_ms,
-                year: None,
-                genre: None,
-                artwork: ArtworkRef::RemoteHttps(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
-                codec: Some("Opus / M4A (BYO Piped)".to_string()),
-                sample_rate_hz: None,
-                bitrate_kbps: None,
-                external_url: Some(format!("https://music.youtube.com/watch?v={video_id}")),
-                attribution: Some("YouTube Music (BYO Piped)".to_string()),
-                replay_gain_db: None,
-            });
-        }
-    }
-    Ok(tracks)
-}
-
-/// Resolves a direct audio stream URL from the user's BYO Piped API server (`GET /streams/{id}`).
-pub async fn resolve_piped_audio_stream(server_url: &str, video_id: &str) -> Result<String, String> {
-    let base = server_url.trim().trim_end_matches('/');
-    if !base.starts_with("https://") || !is_safe_yt_id(video_id) {
-        return Err("Invalid BYO Piped server URL or video ID.".to_string());
-    }
-    let client = build_client()?;
-    let resp = client
-        .get(format!("{base}/streams/{video_id}"))
-        .send()
+    let json: Value = resp
+        .json()
         .await
-        .map_err(|e| format!("Piped stream lookup failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Piped stream HTTP {}", resp.status()));
-    }
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid Piped stream JSON: {e}"))?;
-    let streams = json
-        .get("audioStreams")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "No audioStreams returned by BYO Piped server.".to_string())?;
-    // Prefer M4A/MP4/MP3 (Symphonia native AAC/MP3) with highest bitrate
-    let best = streams
-        .iter()
-        .filter_map(|s| {
-            let url = s.get("url").and_then(Value::as_str)?;
-            if !url.starts_with("https://") {
-                return None;
-            }
-            let mime = s.get("mimeType").and_then(Value::as_str).unwrap_or("");
-            let bitrate = s.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-            let bonus = if mime.contains("mp4") || mime.contains("m4a") || mime.contains("mpeg") {
-                1_000_000
-            } else {
-                0
-            };
-            Some((bonus + bitrate, url.to_string()))
-        })
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, u)| u)
-        .ok_or_else(|| "No HTTPS audio stream URL found.".to_string())?;
-    Ok(best)
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges YouTube JSON: {e}")))?;
+    Ok(parse_youtube_search_json(&json))
 }
 
-// ============================================================================
-// Official Spotify Web API v1 + Spotify Connect Connector
-// ============================================================================
-
-/// Parses Spotify Web API `/me/playlists` JSON into [`Playlist`] items.
-pub fn parse_spotify_playlists_json(json: &Value) -> Vec<Playlist> {
+pub fn parse_youtube_search_json(json: &Value) -> Vec<Track> {
     let mut out = Vec::new();
     let Some(items) = json.get("items").and_then(Value::as_array) else {
         return out;
     };
+    for (i, item) in items.iter().enumerate() {
+        let Some(vid) = item.pointer("/id/videoId").and_then(Value::as_str) else {
+            continue;
+        };
+        let title = item
+            .pointer("/snippet/title")
+            .and_then(Value::as_str)
+            .unwrap_or("YouTube Video")
+            .to_string();
+        let channel = item
+            .pointer("/snippet/channelTitle")
+            .and_then(Value::as_str)
+            .unwrap_or("YouTube")
+            .to_string();
+        let artwork = item
+            .pointer("/snippet/thumbnails/high/url")
+            .or_else(|| item.pointer("/snippet/thumbnails/medium/url"))
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+            .map(|u| ArtworkRef::RemoteHttps(u.to_string()))
+            .unwrap_or(ArtworkRef::None);
+        out.push(Track {
+            id: TrackRef::new(
+                ProviderId::YouTubeMusic,
+                AccountId::new("youtube-oauth"),
+                vid.to_string(),
+            ),
+            title,
+            artist: channel,
+            album: "YouTube".to_string(),
+            album_artist: None,
+            track_number: Some((i + 1) as u32),
+            disc_number: None,
+            duration_ms: 0,
+            year: None,
+            genre: None,
+            artwork,
+            codec: Some("YouTube".to_string()),
+            sample_rate_hz: None,
+            bitrate_kbps: None,
+            external_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+            attribution: Some("YouTube".to_string()),
+            replay_gain_db: None,
+        });
+    }
+    out
+}
+
+// ============================================================================
+// Official Spotify Web API v1 + Spotify Connect Connector
+// (Strictly compile-time gated by `spotify-standalone` or `spotify-approved-combined`)
+// ============================================================================
+
+pub fn parse_spotify_playlists_with_covers(json: &Value) -> (Vec<Playlist>, Vec<(String, String)>) {
+    let mut out = Vec::new();
+    let mut covers = Vec::new();
+    let Some(items) = json.get("items").and_then(Value::as_array) else {
+        return (out, covers);
+    };
     for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_spotify_base62_id(id))
+        else {
             continue;
         };
         let name = item
@@ -525,8 +652,19 @@ pub fn parse_spotify_playlists_json(json: &Value) -> Vec<Playlist> {
             .pointer("/tracks/total")
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
+        if let Some(img) = item
+            .pointer("/images/0/url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+        {
+            covers.push((id.to_string(), img.to_string()));
+        }
         out.push(Playlist {
-            id: TrackRef::new(ProviderId::Spotify, AccountId::new("spotify-api"), id.to_string()),
+            id: TrackRef::new(
+                ProviderId::Spotify,
+                AccountId::new("spotify-api"),
+                id.to_string(),
+            ),
             name,
             description,
             owner,
@@ -535,11 +673,18 @@ pub fn parse_spotify_playlists_json(json: &Value) -> Vec<Playlist> {
             editable: false,
         });
     }
-    out
+    (out, covers)
+}
+
+pub fn parse_spotify_playlists_json(json: &Value) -> Vec<Playlist> {
+    parse_spotify_playlists_with_covers(json).0
 }
 
 fn parse_spotify_track_obj(t: &Value, index: usize) -> Option<Track> {
-    let id = t.get("id").and_then(Value::as_str)?;
+    let id = t
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| is_valid_spotify_base62_id(id))?;
     let title = t.get("name").and_then(Value::as_str)?.to_string();
     let artist = t
         .get("artists")
@@ -566,7 +711,11 @@ fn parse_spotify_track_obj(t: &Value, index: usize) -> Option<Track> {
         .unwrap_or(ArtworkRef::None);
 
     Some(Track {
-        id: TrackRef::new(ProviderId::Spotify, AccountId::new("spotify-api"), id.to_string()),
+        id: TrackRef::new(
+            ProviderId::Spotify,
+            AccountId::new("spotify-api"),
+            id.to_string(),
+        ),
         title,
         artist,
         album,
@@ -581,12 +730,11 @@ fn parse_spotify_track_obj(t: &Value, index: usize) -> Option<Track> {
         sample_rate_hz: None,
         bitrate_kbps: None,
         external_url: Some(format!("https://open.spotify.com/track/{id}")),
-        attribution: Some("Spotify Web API".to_string()),
+        attribution: Some("Spotify".to_string()),
         replay_gain_db: None,
     })
 }
 
-/// Parses Spotify Web API `/me/tracks` or `/playlists/{id}/tracks` JSON.
 pub fn parse_spotify_wrapped_tracks_json(json: &Value) -> Vec<Track> {
     let Some(items) = json.get("items").and_then(Value::as_array) else {
         return Vec::new();
@@ -601,76 +749,165 @@ pub fn parse_spotify_wrapped_tracks_json(json: &Value) -> Vec<Track> {
         .collect()
 }
 
-/// Fetches the user's Spotify playlists and Liked Songs using their official Spotify Web API token.
-pub async fn fetch_spotify_library(access_token: &str) -> Result<(Vec<Playlist>, Vec<Track>), String> {
+/// Fetches the user's Spotify playlists (with cover URLs) and Liked Songs via official Web API v1.
+#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+pub async fn fetch_spotify_library(
+    access_token: &str,
+) -> Result<(Vec<Playlist>, Vec<(String, String)>, Vec<Track>), ConnectorError> {
     let token = access_token.trim().trim_start_matches("Bearer ").trim();
     if token.is_empty() {
-        return Err("Paste a Spotify Web API Bearer token first.".to_string());
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit Spotify anmelden.".to_string(),
+        ));
     }
     let client = build_client()?;
-
-    let pl_resp = client
-        .get("https://api.spotify.com/v1/me/playlists?limit=25")
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("Spotify playlists request failed: {e}"))?;
-    if !pl_resp.status().is_success() {
-        return Err(format!("Spotify Web API HTTP {} (check token / scopes: playlist-read-private, user-library-read)", pl_resp.status()));
+    let pl_resp = send_with_backoff(|| {
+        client
+            .get("https://api.spotify.com/v1/me/playlists?limit=25")
+            .bearer_auth(token)
+    })
+    .await?;
+    if pl_resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
     }
-    let pl_json: Value = pl_resp.json().await.map_err(|e| format!("Invalid Spotify JSON: {e}"))?;
-    let playlists = parse_spotify_playlists_json(&pl_json);
+    if pl_resp.status().as_u16() == 403 {
+        return Err(ConnectorError::Message(
+            "Spotify Dev-Mode-Beschränkung (403): Konto muss in der Spotify-App freigeschaltet sein."
+                .to_string(),
+        ));
+    }
+    if !pl_resp.status().is_success() {
+        return Err(ConnectorError::Message(format!(
+            "Spotify Web API HTTP {}",
+            pl_resp.status()
+        )));
+    }
+    let pl_json: Value = pl_resp
+        .json()
+        .await
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges Spotify JSON: {e}")))?;
+    let (playlists, covers) = parse_spotify_playlists_with_covers(&pl_json);
 
     let mut tracks = Vec::new();
-    if let Ok(tr_resp) = client
-        .get("https://api.spotify.com/v1/me/tracks?limit=50")
-        .bearer_auth(token)
-        .send()
-        .await
-    {
+    let tr_resp = send_with_backoff(|| {
+        client
+            .get("https://api.spotify.com/v1/me/tracks?limit=50")
+            .bearer_auth(token)
+    })
+    .await;
+    if let Ok(tr_resp) = tr_resp {
+        if tr_resp.status().as_u16() == 401 {
+            return Err(ConnectorError::Unauthorized(
+                "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+            ));
+        }
         if tr_resp.status().is_success() {
             if let Ok(tr_json) = tr_resp.json::<Value>().await {
                 tracks = parse_spotify_wrapped_tracks_json(&tr_json);
             }
         }
     }
-    Ok((playlists, tracks))
+    Ok((playlists, covers, tracks))
 }
 
-/// Fetches tracks for a specific Spotify playlist ID via official Spotify Web API v1.
-pub async fn fetch_spotify_playlist_tracks(access_token: &str, playlist_id: &str) -> Result<Vec<Track>, String> {
-    let token = access_token.trim().trim_start_matches("Bearer ").trim();
-    let client = build_client()?;
-    let resp = client
-        .get(format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=50"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("Spotify playlist tracks failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Spotify playlist HTTP {}", resp.status()));
+#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+pub async fn fetch_spotify_library(
+    _access_token: &str,
+) -> Result<(Vec<Playlist>, Vec<(String, String)>, Vec<Track>), ConnectorError> {
+    Err(ConnectorError::Unavailable(
+        "Spotify-API in Multi-Service-Builds deaktiviert (Policy III.5) — bitte im offiziellen Spotify öffnen."
+            .to_string(),
+    ))
+}
+
+#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+pub async fn fetch_spotify_playlist_tracks(
+    access_token: &str,
+    playlist_id: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    if !is_valid_spotify_base62_id(playlist_id) {
+        return Err(ConnectorError::Message(
+            "Ungültige Spotify Playlist-ID (Base62 erforderlich).".to_string(),
+        ));
     }
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid JSON: {e}"))?;
+    let token = access_token.trim().trim_start_matches("Bearer ").trim();
+    if token.is_empty() {
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit Spotify anmelden.".to_string(),
+        ));
+    }
+    let client = build_client()?;
+    let url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=50");
+    let resp = send_with_backoff(|| client.get(&url).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(ConnectorError::Message(format!(
+            "Spotify Playlist HTTP {}",
+            resp.status()
+        )));
+    }
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges JSON: {e}")))?;
     Ok(parse_spotify_wrapped_tracks_json(&json))
 }
 
-/// Searches Spotify tracks via official Spotify Web API v1.
-pub async fn fetch_spotify_search(access_token: &str, query: &str) -> Result<Vec<Track>, String> {
+#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+pub async fn fetch_spotify_playlist_tracks(
+    _access_token: &str,
+    playlist_id: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    if !is_valid_spotify_base62_id(playlist_id) {
+        return Err(ConnectorError::Message(
+            "Ungültige Spotify Playlist-ID (Base62 erforderlich).".to_string(),
+        ));
+    }
+    Err(ConnectorError::Unavailable(
+        "Spotify-API in Multi-Service-Builds deaktiviert (Policy III.5).".to_string(),
+    ))
+}
+
+#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+pub async fn fetch_spotify_search(
+    access_token: &str,
+    query: &str,
+) -> Result<Vec<Track>, ConnectorError> {
     let token = access_token.trim().trim_start_matches("Bearer ").trim();
     if token.is_empty() {
-        return Err("Paste a Spotify Web API Bearer token in Sources -> Spotify to search.".to_string());
+        return Err(ConnectorError::Message(
+            "Bitte zuerst mit Spotify anmelden.".to_string(),
+        ));
     }
     let client = build_client()?;
-    let mut url = Url::parse("https://api.spotify.com/v1/search").map_err(|e| format!("URL error: {e}"))?;
+    let mut url = Url::parse("https://api.spotify.com/v1/search")
+        .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
         .append_pair("type", "track")
         .append_pair("limit", "25")
         .append_pair("q", query.trim());
-    let resp = client.get(url).bearer_auth(token).send().await.map_err(|e| format!("Spotify search failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Spotify search HTTP {}", resp.status()));
+    let resp = send_with_backoff(|| client.get(url.clone()).bearer_auth(token)).await?;
+    if resp.status().as_u16() == 401 {
+        return Err(ConnectorError::Unauthorized(
+            "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
     }
-    let json: Value = resp.json().await.map_err(|e| format!("Invalid JSON: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(ConnectorError::Message(format!(
+            "Spotify Suche HTTP {}",
+            resp.status()
+        )));
+    }
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges JSON: {e}")))?;
     let Some(items) = json.pointer("/tracks/items").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -681,66 +918,113 @@ pub async fn fetch_spotify_search(access_token: &str, query: &str) -> Result<Vec
         .collect())
 }
 
-/// Triggers official Spotify Connect remote playback on the user's active Spotify device.
-pub async fn spotify_connect_play(access_token: &str, track_id: &str) -> Result<(), String> {
+#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+pub async fn fetch_spotify_search(
+    _access_token: &str,
+    _query: &str,
+) -> Result<Vec<Track>, ConnectorError> {
+    Err(ConnectorError::Unavailable(
+        "Spotify-Suche in Multi-Service-Builds deaktiviert (Policy III.5).".to_string(),
+    ))
+}
+
+#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+pub async fn spotify_connect_play(
+    access_token: &str,
+    track_id: &str,
+) -> Result<(), ConnectorError> {
+    if !is_valid_spotify_base62_id(track_id) {
+        return Err(ConnectorError::Message(
+            "Ungültige Spotify Track-ID (Base62 erforderlich).".to_string(),
+        ));
+    }
     let token = access_token.trim().trim_start_matches("Bearer ").trim();
     if token.is_empty() {
-        return Err("No Spotify token".to_string());
+        return Err(ConnectorError::Message(
+            "Kein Spotify-Token vorhanden.".to_string(),
+        ));
     }
     let client = build_client()?;
-    let resp = client
-        .put("https://api.spotify.com/v1/me/player/play")
-        .bearer_auth(token)
-        .json(&serde_json::json!({ "uris": [format!("spotify:track:{track_id}")] }))
-        .send()
-        .await
-        .map_err(|e| format!("Spotify Connect error: {e}"))?;
-    if resp.status().is_success() || resp.status().as_u16() == 204 {
+    let body = serde_json::json!({
+        "uris": [format!("spotify:track:{track_id}")]
+    });
+    let resp = send_with_backoff(|| {
+        client
+            .put("https://api.spotify.com/v1/me/player/play")
+            .bearer_auth(token)
+            .json(&body)
+    })
+    .await?;
+    if resp.status().is_success() {
         Ok(())
+    } else if resp.status().as_u16() == 401 {
+        Err(ConnectorError::Unauthorized(
+            "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ))
+    } else if resp.status().as_u16() == 404 {
+        Err(ConnectorError::Message(
+            "Kein aktives Spotify-Connect-Gerät gefunden — öffne Track in Spotify.".to_string(),
+        ))
+    } else if resp.status().as_u16() == 403 {
+        Err(ConnectorError::Message(
+            "Spotify Connect benötigt Spotify Premium — öffne Track in Spotify.".to_string(),
+        ))
     } else {
-        Err(format!("Spotify Connect HTTP {} (open Spotify app on device or use Open button)", resp.status()))
+        Err(ConnectorError::Message(format!(
+            "Spotify Connect HTTP {}",
+            resp.status()
+        )))
     }
 }
 
+#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+pub async fn spotify_connect_play(
+    _access_token: &str,
+    track_id: &str,
+) -> Result<(), ConnectorError> {
+    if !is_valid_spotify_base62_id(track_id) {
+        return Err(ConnectorError::Message(
+            "Ungültige Spotify Track-ID (Base62 erforderlich).".to_string(),
+        ));
+    }
+    Err(ConnectorError::Unavailable(
+        "Spotify Connect erfordert Freigabe (Policy III.5) — öffne Track in Spotify.".to_string(),
+    ))
+}
 
-/// Mobile OAuth 2.0 PKCE redirect URI registered in `AndroidManifest.xml`.
-pub const MOBILE_OAUTH_REDIRECT_URI: &str = "zerologmusic://callback";
-
-/// Exchanges an OAuth 2.0 PKCE authorization code for an access token (Spotify or Google).
+/// Exchanges an OAuth 2.0 PKCE authorization code for an access token (public client, zero client_secret).
 pub async fn exchange_oauth_pkce_token(
     token_url: &str,
     client_id: &str,
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
-) -> Result<String, String> {
+) -> Result<String, ConnectorError> {
     let client = build_client()?;
-    let resp = client
-        .post(token_url)
-        .form(&[
+    let resp = send_with_backoff(|| {
+        client.post(token_url).form(&[
             ("grant_type", "authorization_code"),
-            ("client_id", client_id.trim()),
-            ("code", code.trim()),
+            ("client_id", client_id),
+            ("code", code),
             ("redirect_uri", redirect_uri),
             ("code_verifier", code_verifier),
         ])
-        .send()
-        .await
-        .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
+    })
+    .await?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "OAuth token HTTP {status}: {}",
-            body.chars().take(180).collect::<String>()
-        ));
+        return Err(ConnectorError::Message(format!(
+            "OAuth Token-Austausch HTTP {}",
+            resp.status()
+        )));
     }
     let json: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid OAuth token JSON: {e}"))?;
+        .map_err(|e| ConnectorError::Message(format!("Ungültiges Token-JSON: {e}")))?;
     json.get("access_token")
         .and_then(Value::as_str)
         .map(ToString::to_string)
-        .ok_or_else(|| "OAuth response missing access_token".to_string())
+        .ok_or_else(|| {
+            ConnectorError::Message("OAuth-Antwort enthielt kein access_token.".to_string())
+        })
 }

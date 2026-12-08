@@ -35,6 +35,12 @@ pub trait AudioOutputBackend {
 
     /// Flushes any queued audio samples (e.g., on seek, stop, or format change).
     fn flush(&mut self) -> Result<(), AudioError>;
+
+    /// Returns the number of `f32` samples that can currently be accepted without
+    /// dropping or blocking. Unbounded sinks default to [`usize::MAX`].
+    fn available_space(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Null audio sink that discards written samples while tracking played frame counts.
@@ -251,6 +257,8 @@ mod cpal_backend {
     use crate::ringbuf::{AudioProducer, SpscRingBuffer};
     use crate::AudioError;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     /// Real-time OS audio output backend powered by CPAL (WASAPI / ALSA / CoreAudio).
     ///
@@ -263,6 +271,7 @@ mod cpal_backend {
         ringbuf_capacity_samples: usize,
         producer: Option<AudioProducer>,
         stream: Option<cpal::Stream>,
+        error_count: Arc<AtomicU64>,
     }
 
     impl CpalAudioOutput {
@@ -286,7 +295,20 @@ mod cpal_backend {
                 ringbuf_capacity_samples: default_cap,
                 producer: None,
                 stream: None,
+                error_count: Arc::new(AtomicU64::new(0)),
             })
+        }
+
+        /// Returns the number of real-time CPAL stream errors observed since construction
+        /// or the last call to [`CpalAudioOutput::reset_error_count`].
+        #[must_use]
+        pub fn error_count(&self) -> u64 {
+            self.error_count.load(Ordering::Relaxed)
+        }
+
+        /// Resets the lock-free CPAL stream error counter to zero.
+        pub fn reset_error_count(&self) {
+            self.error_count.store(0, Ordering::Relaxed);
         }
 
         /// Selects a specific output device by its [`AudioDeviceInfo::id`] (or `None` for OS default).
@@ -311,6 +333,7 @@ mod cpal_backend {
 
             let (producer, mut consumer) =
                 SpscRingBuffer::new(self.ringbuf_capacity_samples).split();
+            let error_count = Arc::clone(&self.error_count);
 
             let stream = device
                 .build_output_stream(
@@ -319,8 +342,9 @@ mod cpal_backend {
                         // Real-time audio callback: lock-free, allocation-free, I/O-free.
                         consumer.pop_into_or_silence(data);
                     },
-                    move |err| {
-                        tracing::error!(error = %err, "CPAL output stream callback error");
+                    move |_err| {
+                        // Real-time error callback: strictly lock-free, allocation-free, I/O-free.
+                        error_count.fetch_add(1, Ordering::Relaxed);
                     },
                     None,
                 )
@@ -427,10 +451,19 @@ mod cpal_backend {
         }
 
         fn flush(&mut self) -> Result<(), AudioError> {
-            if self.stream.is_some() {
-                self.start_stream()?;
+            // Atomically signal the real-time audio callback to discard all currently
+            // buffered samples without tearing down or recreating the OS audio stream.
+            if let Some(producer) = self.producer.as_mut() {
+                producer.request_flush();
             }
             Ok(())
+        }
+
+        fn available_space(&self) -> usize {
+            match &self.producer {
+                Some(producer) => producer.available_write(),
+                None => self.ringbuf_capacity_samples,
+            }
         }
     }
 }
@@ -489,5 +522,23 @@ mod tests {
         let taken = cap.take_captured();
         assert_eq!(taken, vec![0.5, -0.5, 0.25, -0.25]);
         assert!(cap.captured_samples().is_empty());
+        assert_eq!(cap.available_space(), usize::MAX);
+    }
+
+    #[cfg(feature = "cpal-output")]
+    #[test]
+    fn cpal_output_reports_space_error_counter_and_non_destructive_flush() {
+        let mut cpal = CpalAudioOutput::new(AudioFormat {
+            sample_rate_hz: 48_000,
+            channels: 2,
+        })
+        .expect("construct cpal output");
+        assert_eq!(cpal.name(), "cpal");
+        assert_eq!(cpal.error_count(), 0);
+        assert_eq!(cpal.available_space(), 24_000);
+        // Flushing before stream start is a non-destructive no-op.
+        cpal.flush().expect("flush should succeed");
+        cpal.reset_error_count();
+        assert_eq!(cpal.error_count(), 0);
     }
 }
