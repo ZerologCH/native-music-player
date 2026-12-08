@@ -281,6 +281,9 @@ impl TransferWorkbenchState {
         if dest.as_os_str().is_empty() {
             return Err("Bitte einen Ziel-Dateipfad für den Export angeben.".to_string());
         }
+        music_offline::vault::ensure_export_allowed(&dest).map_err(|e| {
+            format!("Export in geschützten Offline-Vault blockiert (Compliance/Sicherheit): {e}")
+        })?;
 
         let mut bytes = Vec::with_capacity(64 * 1024);
         let mut warnings = Vec::new();
@@ -347,6 +350,9 @@ impl TransferWorkbenchState {
         if path.as_os_str().is_empty() {
             return Err("Bitte einen Datei- oder Archivpfad zum Importieren angeben.".to_string());
         }
+        music_offline::vault::ensure_export_allowed(path).map_err(|e| {
+            format!("Import aus geschütztem Offline-Vault blockiert (Compliance/Sicherheit): {e}")
+        })?;
         if !path.exists() {
             return Err(format!("Pfad nicht gefunden: {}", path.display()));
         }
@@ -587,6 +593,9 @@ impl TransferWorkbenchState {
         } else {
             PathBuf::from(self.unresolved_export_path.trim())
         };
+        music_offline::vault::ensure_export_allowed(&dest).map_err(|e| {
+            format!("Unresolved-Export in geschützten Offline-Vault blockiert: {e}")
+        })?;
         let mut bytes = Vec::new();
         if as_csv {
             write_csv(&mut bytes, &exp, &CsvExportOptions::default())
@@ -762,6 +771,7 @@ pub fn build_library_export_from_app(app: &NativeMusicPlayerApp) -> LibraryExpor
             tpl.tracks = pl
                 .tracks
                 .iter()
+                .filter(|t| !music_offline::vault::is_vault_path(Path::new(&t.id.opaque_id)))
                 .enumerate()
                 .map(|(i, t)| track_to_transfer_track(t, i))
                 .collect();
@@ -774,6 +784,7 @@ pub fn build_library_export_from_app(app: &NativeMusicPlayerApp) -> LibraryExpor
         main_pl.is_public = Some(false);
         main_pl.tracks = tracks
             .iter()
+            .filter(|t| !music_offline::vault::is_vault_path(Path::new(&t.id.opaque_id)))
             .enumerate()
             .map(|(i, t)| track_to_transfer_track(t, i))
             .collect();
@@ -2685,6 +2696,49 @@ mod tests {
         assert_eq!(unm, 2);
         assert_eq!(wb.export_unresolved_items(false).expect("unresolved json"), 2);
         assert_eq!(wb.export_unresolved_items(true).expect("unresolved csv"), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_workbench_blocks_protected_offline_vault_export_and_import() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmp-transfer-vault-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vault_dir = dir.join(music_offline::VAULT_DIR_NAME);
+        fs::create_dir_all(&vault_dir).unwrap();
+        let marker = vault_dir.join(music_offline::VAULT_NO_EXPORT_MARKER);
+        fs::write(&marker, b"no-export").unwrap();
+        let zlof_file = vault_dir.join("protected_item.zlof");
+        fs::write(&zlof_file, b"ZLOF").unwrap();
+
+        let mut wb = TransferWorkbenchState::new(&dir);
+        let mut exp = LibraryExport::new(ExportSource::new(ProviderKind::Local, "vault_guard"));
+        exp.playlists.push(TransferPlaylist::new("Safe"));
+
+        // Export into vault dir or .zlof MUST be blocked!
+        wb.export_path_input = vault_dir.join("leak.json").display().to_string();
+        assert!(
+            wb.execute_local_export(&exp).is_err(),
+            "exporting into offline-vault MUST be blocked"
+        );
+        wb.export_path_input = dir.join("audio.zlof").display().to_string();
+        assert!(
+            wb.execute_local_export(&exp).is_err(),
+            "exporting to a .zlof path MUST be blocked"
+        );
+
+        // Importing from vault dir or .zlof MUST be blocked!
+        assert!(
+            wb.load_import_from_path(&zlof_file).is_err(),
+            "importing a .zlof vault file MUST be blocked"
+        );
+        assert!(
+            wb.load_import_from_path(&vault_dir).is_err(),
+            "importing an offline-vault directory MUST be blocked"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
