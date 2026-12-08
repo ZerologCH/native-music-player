@@ -2,7 +2,9 @@
 //! SPSC ring buffering, 10-band EQ, ReplayGain + soft-clip limiting, gapless
 //! next-track preloading, sample-rate transitions, and strict policy enforcement.
 
-use crate::decoder::{decode_bytes, decode_file, AudioFormat, DecodedMetadata};
+use crate::decoder::{
+    AudioFormat, DecodedMetadata, StreamingSymphoniaDecoder, STREAMING_MAX_CHUNK_SAMPLES,
+};
 use crate::dsp::{soft_clip_buffer, ReplayGainConfig, TenBandEq};
 use crate::output::{AudioDeviceInfo, AudioOutputBackend};
 use crate::ringbuf::{AudioConsumer, AudioProducer, SpscRingBuffer};
@@ -37,17 +39,25 @@ impl PlaybackPolicyContext {
     }
 }
 
-/// Decoded PCM track resident in the engine ready for playback or gapless handoff.
-#[derive(Clone, Debug)]
+/// Sample backing for a [`LoadedTrack`]: either pre-decoded PCM or a bounded-RAM
+/// streaming Symphonia decoder.
+#[derive(Debug)]
+enum TrackSource {
+    Pcm { samples: Vec<f32> },
+    Streaming(Box<StreamingSymphoniaDecoder>),
+}
+
+/// Active or preloaded track resident in the engine ready for playback or gapless handoff.
+#[derive(Debug)]
 pub struct LoadedTrack {
     pub metadata: DecodedMetadata,
-    pub samples: Vec<f32>,
+    source: TrackSource,
     pub cursor_sample: usize,
     pub policy: PlaybackPolicyContext,
 }
 
 impl LoadedTrack {
-    fn new(
+    fn from_pcm(
         metadata: DecodedMetadata,
         samples: Vec<f32>,
         policy: PlaybackPolicyContext,
@@ -68,7 +78,27 @@ impl LoadedTrack {
         }
         Ok(Self {
             metadata,
-            samples,
+            source: TrackSource::Pcm { samples },
+            cursor_sample: 0,
+            policy,
+        })
+    }
+
+    fn from_streaming(
+        decoder: StreamingSymphoniaDecoder,
+        policy: PlaybackPolicyContext,
+    ) -> Result<Self, AudioError> {
+        let metadata = decoder.metadata().clone();
+        let format = metadata.format();
+        if !format.is_valid() {
+            return Err(AudioError::InvalidFormat {
+                sample_rate_hz: format.sample_rate_hz,
+                channels: format.channels,
+            });
+        }
+        Ok(Self {
+            metadata,
+            source: TrackSource::Streaming(Box::new(decoder)),
             cursor_sample: 0,
             policy,
         })
@@ -80,13 +110,24 @@ impl LoadedTrack {
     }
 
     #[inline]
-    fn total_frames(&self) -> usize {
-        self.samples.len() / self.channels()
+    fn is_streaming(&self) -> bool {
+        matches!(self.source, TrackSource::Streaming(_))
     }
 
     #[inline]
-    fn remaining_frames(&self) -> usize {
-        self.samples.len().saturating_sub(self.cursor_sample) / self.channels()
+    fn is_exhausted(&self) -> bool {
+        match &self.source {
+            TrackSource::Pcm { samples } => self.cursor_sample >= samples.len(),
+            TrackSource::Streaming(dec) => dec.is_eof(),
+        }
+    }
+
+    #[inline]
+    fn working_buffer_bytes(&self) -> usize {
+        match &self.source {
+            TrackSource::Pcm { samples } => samples.capacity().saturating_mul(std::mem::size_of::<f32>()),
+            TrackSource::Streaming(dec) => dec.working_buffer_bytes(),
+        }
     }
 }
 
@@ -167,26 +208,32 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         self.output.current_format()
     }
 
-    /// Decodes an audio file from disk and loads it as the active track.
+    /// Opens an audio file from disk for bounded-RAM streaming chunked decoding and loads it
+    /// as the active track (never decodes the entire track's PCM into RAM).
     pub fn load_file(
         &mut self,
         path: &Path,
         policy: PlaybackPolicyContext,
     ) -> Result<DecodedMetadata, AudioError> {
-        let (metadata, samples) = decode_file(path)?;
-        self.load_pcm(metadata.clone(), samples, policy)?;
+        let decoder = StreamingSymphoniaDecoder::open_file(path)?;
+        let metadata = decoder.metadata().clone();
+        let track = LoadedTrack::from_streaming(decoder, policy)?;
+        self.install_active_track(track)?;
         Ok(metadata)
     }
 
-    /// Decodes in-memory audio bytes and loads them as the active track.
+    /// Opens in-memory audio bytes for bounded-RAM streaming chunked decoding and loads them
+    /// as the active track.
     pub fn load_bytes(
         &mut self,
         bytes: Vec<u8>,
         hint_ext: Option<&str>,
         policy: PlaybackPolicyContext,
     ) -> Result<DecodedMetadata, AudioError> {
-        let (metadata, samples) = decode_bytes(bytes, hint_ext)?;
-        self.load_pcm(metadata.clone(), samples, policy)?;
+        let decoder = StreamingSymphoniaDecoder::open_bytes(bytes, hint_ext)?;
+        let metadata = decoder.metadata().clone();
+        let track = LoadedTrack::from_streaming(decoder, policy)?;
+        self.install_active_track(track)?;
         Ok(metadata)
     }
 
@@ -200,7 +247,11 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         samples: Vec<f32>,
         policy: PlaybackPolicyContext,
     ) -> Result<(), AudioError> {
-        let track = LoadedTrack::new(metadata, samples, policy)?;
+        let track = LoadedTrack::from_pcm(metadata, samples, policy)?;
+        self.install_active_track(track)
+    }
+
+    fn install_active_track(&mut self, track: LoadedTrack) -> Result<(), AudioError> {
         let new_format = track.metadata.format();
         let had_previous = self.current_track.is_some();
 
@@ -221,26 +272,30 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         Ok(())
     }
 
-    /// Preloads and decodes the next audio file for gapless playback transition.
+    /// Preloads the next audio file as a bounded-RAM streaming decoder for gapless transition.
     pub fn preload_next_file(
         &mut self,
         path: &Path,
         policy: PlaybackPolicyContext,
     ) -> Result<DecodedMetadata, AudioError> {
-        let (metadata, samples) = decode_file(path)?;
-        self.preload_next_pcm(metadata.clone(), samples, policy)?;
+        let decoder = StreamingSymphoniaDecoder::open_file(path)?;
+        let metadata = decoder.metadata().clone();
+        let track = LoadedTrack::from_streaming(decoder, policy)?;
+        self.preloaded_next = Some(track);
         Ok(metadata)
     }
 
-    /// Preloads and decodes in-memory bytes for the next gapless track.
+    /// Preloads in-memory audio bytes as a bounded-RAM streaming decoder for gapless transition.
     pub fn preload_next_bytes(
         &mut self,
         bytes: Vec<u8>,
         hint_ext: Option<&str>,
         policy: PlaybackPolicyContext,
     ) -> Result<DecodedMetadata, AudioError> {
-        let (metadata, samples) = decode_bytes(bytes, hint_ext)?;
-        self.preload_next_pcm(metadata.clone(), samples, policy)?;
+        let decoder = StreamingSymphoniaDecoder::open_bytes(bytes, hint_ext)?;
+        let metadata = decoder.metadata().clone();
+        let track = LoadedTrack::from_streaming(decoder, policy)?;
+        self.preloaded_next = Some(track);
         Ok(metadata)
     }
 
@@ -251,9 +306,24 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         samples: Vec<f32>,
         policy: PlaybackPolicyContext,
     ) -> Result<(), AudioError> {
-        let track = LoadedTrack::new(metadata, samples, policy)?;
+        let track = LoadedTrack::from_pcm(metadata, samples, policy)?;
         self.preloaded_next = Some(track);
         Ok(())
+    }
+
+    /// Returns the total heap bytes currently reserved by the active track's sample/streaming
+    /// buffer plus the engine's DSP/IO scratch buffers (useful for verifying bounded streaming RAM).
+    #[must_use]
+    pub fn active_working_buffer_bytes(&self) -> usize {
+        let track_bytes = self
+            .current_track
+            .as_ref()
+            .map_or(0, LoadedTrack::working_buffer_bytes);
+        let engine_scratch = (self.dsp_scratch.capacity()
+            + self.io_scratch.capacity()
+            + self.pending_out.capacity())
+            .saturating_mul(std::mem::size_of::<f32>());
+        track_bytes.saturating_add(engine_scratch)
     }
 
     /// Returns `true` if a preloaded next track is ready for gapless handoff.
@@ -409,10 +479,20 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
             });
         }
 
-        let rate = u64::from(track.metadata.sample_rate_hz);
-        let target_frame = (position_ms.saturating_mul(rate) / 1000) as usize;
-        let clamped_frame = target_frame.min(track.total_frames());
-        track.cursor_sample = clamped_frame * track.channels();
+        let channels = track.channels();
+        match &mut track.source {
+            TrackSource::Pcm { samples } => {
+                let rate = u64::from(track.metadata.sample_rate_hz);
+                let target_frame = (position_ms.saturating_mul(rate) / 1000) as usize;
+                let total_frames = samples.len() / channels;
+                let clamped_frame = target_frame.min(total_frames);
+                track.cursor_sample = clamped_frame * channels;
+            }
+            TrackSource::Streaming(decoder) => {
+                let landed_frame = decoder.seek_ms(position_ms)?;
+                track.cursor_sample = (landed_frame as usize).saturating_mul(channels);
+            }
+        }
 
         self.consumer.clear();
         self.clear_pending_output();
@@ -489,7 +569,7 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 let track_finished = self
                     .current_track
                     .as_ref()
-                    .is_some_and(|t| t.remaining_frames() == 0);
+                    .is_some_and(LoadedTrack::is_exhausted);
                 if track_finished {
                     let transitioned_same_format = self.handle_track_end()?;
                     if !transitioned_same_format {
@@ -499,18 +579,19 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 continue;
             }
 
-            let (track_avail_frames, channels, policy_allows_dsp) = {
+            let (track_exhausted, channels, policy_allows_dsp, is_streaming) = {
                 let Some(track) = self.current_track.as_ref() else {
                     break;
                 };
                 (
-                    track.remaining_frames(),
+                    track.is_exhausted(),
                     track.channels(),
                     track.policy.dsp_allowed(),
+                    track.is_streaming(),
                 )
             };
 
-            if track_avail_frames == 0 {
+            if track_exhausted {
                 let transitioned_same_format = self.handle_track_end()?;
                 if transitioned_same_format {
                     continue;
@@ -518,8 +599,8 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 break;
             }
 
-            // 2. Check output capacity BEFORE advancing `cursor_sample` so callers pace
-            //    writes cleanly to bounded real-time backends (e.g., CPAL ring buffers)
+            // 2. Check output capacity BEFORE decoding/advancing `cursor_sample` so callers
+            //    pace writes cleanly to bounded real-time backends (e.g., CPAL ring buffers)
             //    without dropping frames.
             let output_avail_samples = self.output.available_space();
             let output_avail_frames = output_avail_samples / channels;
@@ -527,26 +608,46 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 break;
             }
 
-            let max_chunk_frames = (IO_SCRATCH_SAMPLES / channels).max(1);
-            let chunk_frames = track_avail_frames
-                .min(remaining_budget)
+            let max_chunk_frames = (IO_SCRATCH_SAMPLES.min(STREAMING_MAX_CHUNK_SAMPLES) / channels)
+                .max(1);
+            let target_frames = remaining_budget
                 .min(output_avail_frames)
                 .min(max_chunk_frames);
-            if chunk_frames == 0 {
+            if target_frames == 0 {
                 break;
             }
 
-            let sample_count = chunk_frames * channels;
             self.dsp_scratch.clear();
-            {
+            let sample_count = {
                 let track = self
                     .current_track
-                    .as_ref()
+                    .as_mut()
                     .expect("current_track checked above");
-                let start = track.cursor_sample;
-                let end = start + sample_count;
-                self.dsp_scratch
-                    .extend_from_slice(&track.samples[start..end]);
+                match &mut track.source {
+                    TrackSource::Pcm { samples } => {
+                        let avail_frames =
+                            samples.len().saturating_sub(track.cursor_sample) / channels;
+                        let chunk_frames = target_frames.min(avail_frames);
+                        let count = chunk_frames * channels;
+                        if count > 0 {
+                            let start = track.cursor_sample;
+                            let end = start + count;
+                            self.dsp_scratch.extend_from_slice(&samples[start..end]);
+                        }
+                        count
+                    }
+                    TrackSource::Streaming(decoder) => {
+                        decoder.next_chunk_bounded(&mut self.dsp_scratch, target_frames * channels)?
+                    }
+                }
+            };
+
+            if sample_count == 0 {
+                let transitioned_same_format = self.handle_track_end()?;
+                if transitioned_same_format {
+                    continue;
+                }
+                break;
             }
 
             let dsp_active = policy_allows_dsp && (self.eq.enabled || self.replay_gain.enabled);
@@ -574,10 +675,9 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                     track.cursor_sample += sample_count;
                 }
                 rendered_frames += self.accumulate_delivered_frames(written, channels);
-            } else if !dsp_active && written % channels == 0 {
-                // Backend accepted a partial write while stateful DSP was bypassed:
-                // only advance `cursor_sample` by the exact samples accepted so no samples
-                // are lost or prematurely consumed.
+            } else if !is_streaming && !dsp_active && written % channels == 0 {
+                // Backend accepted a partial write while stateful DSP was bypassed on an
+                // in-memory PCM buffer: only advance `cursor_sample` by accepted samples.
                 self.clear_pending_output();
                 if let Some(track) = self.current_track.as_mut() {
                     track.cursor_sample += written;
@@ -585,8 +685,8 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 rendered_frames += self.accumulate_delivered_frames(written, channels);
                 break;
             } else {
-                // Stateful DSP already advanced IIR filter delay lines (or backend accepted
-                // a sub-frame sample count): advance `cursor_sample` past the processed chunk
+                // Streaming decoder already consumed this chunk OR stateful DSP advanced
+                // IIR filter delay lines: advance `cursor_sample` past the processed chunk
                 // while retaining the exact unwritten tail in `pending_out` for the next tick.
                 if let Some(track) = self.current_track.as_mut() {
                     track.cursor_sample += sample_count;
@@ -598,7 +698,7 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
             let track_finished = self
                 .current_track
                 .as_ref()
-                .is_some_and(|t| t.remaining_frames() == 0);
+                .is_some_and(LoadedTrack::is_exhausted);
             if track_finished && !self.has_pending_output() {
                 let transitioned_same_format = self.handle_track_end()?;
                 if !transitioned_same_format {
@@ -1193,6 +1293,99 @@ mod tests {
                     "paced output must be bit-exact (report_space={report_space}, eq={enable_eq})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn streaming_file_playback_with_eq_has_zero_sample_drops_and_bounded_ram() {
+        use crate::decoder::decode_file;
+        use std::io::Write;
+
+        let sample_rate = 48_000_u32;
+        let channels = 2_u16;
+        // 1.5 seconds stereo = 72,000 frames = 144,000 samples (576 KiB if decoded all at once,
+        // streamed in <= 4096-sample chunks instead!).
+        let total_frames = 72_000_usize;
+        let mut raw_pcm = Vec::with_capacity(total_frames * usize::from(channels));
+        for n in 0..total_frames {
+            let t = n as f32 / sample_rate as f32;
+            let l = 0.35 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            let r = 0.25 * (2.0 * std::f32::consts::PI * 1_000.0 * t).cos();
+            raw_pcm.push(l);
+            raw_pcm.push(r);
+        }
+        let wav = build_pcm16_wav(sample_rate, channels, &raw_pcm);
+
+        let mut tmp = tempfile::Builder::new()
+            .suffix(".wav")
+            .tempfile()
+            .expect("create temp wav");
+        tmp.write_all(&wav).expect("write wav");
+        tmp.flush().expect("flush wav");
+
+        // Reference: full decode + load_pcm + EQ + CaptureAudioOutput
+        let (ref_meta, ref_samples) = decode_file(tmp.path()).expect("ref decode_file");
+        let mut ref_engine = AudioEngine::new(CaptureAudioOutput::new(AudioFormat {
+            sample_rate_hz: sample_rate,
+            channels,
+        }));
+        ref_engine
+            .load_pcm(ref_meta, ref_samples, local_policy())
+            .expect("load ref pcm");
+        ref_engine.set_eq_enabled(true).expect("enable ref eq");
+        ref_engine.eq_mut().set_band_gain(2, 4.5);
+        ref_engine.eq_mut().set_band_gain(7, -3.0);
+        while !ref_engine.is_track_ended() {
+            ref_engine.render_frames(1024).expect("render ref");
+        }
+        let reference_out = ref_engine.output().captured_samples().to_vec();
+        assert_eq!(reference_out.len(), total_frames * usize::from(channels));
+
+        // Streaming engine: load_file (uses StreamingSymphoniaDecoder) + same EQ + bounded pacing!
+        for report_space in [true, false] {
+            let mut stream_engine =
+                AudioEngine::new(BoundedRingAudioOutput::new(1024, report_space));
+            stream_engine
+                .load_file(tmp.path(), local_policy())
+                .expect("streaming load_file");
+            stream_engine
+                .set_eq_enabled(true)
+                .expect("enable streaming eq");
+            stream_engine.eq_mut().set_band_gain(2, 4.5);
+            stream_engine.eq_mut().set_band_gain(7, -3.0);
+
+            let mut max_working_bytes = stream_engine.active_working_buffer_bytes();
+            let mut ticks = 0usize;
+            while !stream_engine.is_track_ended() && ticks < 2_000 {
+                let _ = stream_engine
+                    .render_frames(1024)
+                    .expect("streaming render_frames");
+                max_working_bytes =
+                    max_working_bytes.max(stream_engine.active_working_buffer_bytes());
+                // Drain non-power-of-two sample count to stress partial writes & pending_out!
+                stream_engine.output_mut().drain_samples(540);
+                ticks += 1;
+            }
+            stream_engine.output_mut().drain_samples(usize::MAX);
+
+            assert!(
+                stream_engine.is_track_ended(),
+                "streaming file track should finish cleanly (report_space={report_space})"
+            );
+            assert!(
+                max_working_bytes <= 1024 * 1024,
+                "streaming working buffer must remain <= 1 MiB, got {max_working_bytes} bytes"
+            );
+            assert_eq!(
+                stream_engine.output().all_drained.len(),
+                reference_out.len(),
+                "zero samples may be dropped during streaming EQ playback"
+            );
+            assert_eq!(
+                stream_engine.output().all_drained,
+                reference_out,
+                "streaming EQ playback must match full PCM reference bit-for-bit"
+            );
         }
     }
 }

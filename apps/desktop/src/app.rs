@@ -462,6 +462,175 @@ impl Default for SearchCache {
 }
 
 // ============================================================================
+// SQLite-Backed Sliding-Window Paged Local Library (<= 512 Tracks in RAM)
+// ============================================================================
+
+/// Page size for SQLite-backed sliding-window pagination (128 tracks per page).
+pub const PAGED_LIBRARY_PAGE_SIZE: usize = 128;
+/// Maximum number of pages cached in RAM (4 pages x 128 rows = 512 tracks max).
+pub const PAGED_LIBRARY_MAX_CACHED_PAGES: usize = 4;
+/// Automatically switch large local libraries (> 2,000 tracks) to SQLite-backed pagination.
+pub const PAGED_LIBRARY_AUTO_THRESHOLD: usize = 2_000;
+/// Bounded local playback queue window built around a clicked track in paged mode.
+pub const PAGED_QUEUE_WINDOW_SIZE: usize = 256;
+
+struct CachedTrackPage {
+    is_filtered: bool,
+    page_index: usize,
+    tracks: Vec<Track>,
+    last_used_tick: u64,
+}
+
+/// SQLite-backed sliding-window view over a large (100k+ track) local library.
+///
+/// Keeps ONLY `total_count`, `filtered_count`, `active_query`, and a strictly bounded
+/// LRU page cache (`<= 4` pages x `128` rows = `<= 512` `Track` structs max) in RAM.
+/// Eliminates the 100k resident `Vec<Track>` and duplicate 100k `TrackSearchIndex`.
+pub struct PagedLocalLibrary {
+    pub account: AccountId,
+    pub total_count: usize,
+    pub filtered_count: usize,
+    pub active_query: String,
+    pages: Vec<CachedTrackPage>,
+    access_tick: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+impl PagedLocalLibrary {
+    /// Attaches a bounded sliding-window view to `storage` under `(ProviderId::Local, account)`.
+    pub fn attach(storage: &Storage, account: AccountId) -> Result<Self> {
+        storage.apply_low_memory_pragmas()?;
+        let total_count = storage.count_tracks(ProviderId::Local, &account)?;
+        Ok(Self {
+            account,
+            total_count,
+            filtered_count: 0,
+            active_query: String::new(),
+            pages: Vec::with_capacity(PAGED_LIBRARY_MAX_CACHED_PAGES),
+            access_tick: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+        })
+    }
+
+    /// Returns the number of cached pages currently resident in RAM (`<= 4`).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn cached_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns the total number of `Track` structs currently resident in the page cache (`<= 512`).
+    #[must_use]
+    pub fn cached_track_count(&self) -> usize {
+        self.pages.iter().map(|p| p.tracks.len()).sum()
+    }
+
+    /// Returns `(cache_hits, cache_misses)` for diagnostics and benchmarking.
+    #[must_use]
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.cache_hits, self.cache_misses)
+    }
+
+    /// Synchronizes the active FTS5 search query and refreshes `filtered_count` only on change.
+    pub fn sync_query(&mut self, storage: &Storage, query: &str) -> bool {
+        let trimmed = query.trim();
+        if self.active_query == trimmed {
+            return false;
+        }
+        self.active_query.clear();
+        self.active_query.push_str(trimmed);
+        // Drop stale filtered pages while keeping unfiltered library pages warm.
+        self.pages.retain(|p| !p.is_filtered);
+        self.filtered_count = if trimmed.is_empty() {
+            0
+        } else {
+            storage
+                .count_search_tracks(ProviderId::Local, &self.account, trimmed)
+                .unwrap_or(0)
+        };
+        true
+    }
+
+    /// Fetches row `row_idx` from the bounded LRU page cache, pulling a 128-row window
+    /// from SQLite transparently only on cache miss.
+    pub fn get_row(
+        &mut self,
+        storage: &Storage,
+        filtered: bool,
+        row_idx: usize,
+    ) -> Option<&Track> {
+        let limit_total = if filtered {
+            self.filtered_count
+        } else {
+            self.total_count
+        };
+        if row_idx >= limit_total {
+            return None;
+        }
+
+        let page_index = row_idx / PAGED_LIBRARY_PAGE_SIZE;
+        let in_page_idx = row_idx % PAGED_LIBRARY_PAGE_SIZE;
+        self.access_tick = self.access_tick.wrapping_add(1);
+
+        if let Some(pos) = self
+            .pages
+            .iter()
+            .position(|p| p.is_filtered == filtered && p.page_index == page_index)
+        {
+            self.pages[pos].last_used_tick = self.access_tick;
+            self.cache_hits = self.cache_hits.wrapping_add(1);
+            return self.pages[pos].tracks.get(in_page_idx);
+        }
+
+        self.cache_misses = self.cache_misses.wrapping_add(1);
+        let offset = page_index.saturating_mul(PAGED_LIBRARY_PAGE_SIZE);
+        let tracks = if filtered {
+            storage.search_track_window(
+                ProviderId::Local,
+                &self.account,
+                &self.active_query,
+                offset,
+                PAGED_LIBRARY_PAGE_SIZE,
+            )
+        } else {
+            storage.load_track_window(
+                ProviderId::Local,
+                &self.account,
+                offset,
+                PAGED_LIBRARY_PAGE_SIZE,
+            )
+        }
+        .unwrap_or_default();
+
+        let new_page = CachedTrackPage {
+            is_filtered: filtered,
+            page_index,
+            tracks,
+            last_used_tick: self.access_tick,
+        };
+
+        let slot = if self.pages.len() >= PAGED_LIBRARY_MAX_CACHED_PAGES {
+            let lru_pos = self
+                .pages
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.last_used_tick)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.pages[lru_pos] = new_page;
+            lru_pos
+        } else {
+            self.pages.push(new_page);
+            self.pages.len() - 1
+        };
+
+        self.pages[slot].tracks.get(in_page_idx)
+    }
+}
+
+// ============================================================================
 // Token Store Abstraction (Works with or without `os-keyring`)
 // ============================================================================
 
@@ -870,6 +1039,9 @@ enum AsyncEvent {
         tracks: Arc<Vec<Track>>,
         index: TrackSearchIndex,
     },
+    LargeLocalTracksScanned {
+        tracks: Vec<Track>,
+    },
     #[cfg(feature = "provider-youtube")]
     YouTubeLibraryLoaded {
         playlists: Vec<Playlist>,
@@ -953,9 +1125,12 @@ pub struct NativeMusicPlayerApp {
     pub focus_search_requested: bool,
     pub local_music_dir_input: String,
 
-    // Strictly isolated per-provider namespaces (Arc-backed for 0-clone 100k rendering)
+    // Strictly isolated per-provider namespaces (Arc-backed for small libraries;
+    // SQLite-backed sliding-window `PagedLocalLibrary` for large 2k..100k+ libraries!)
     pub local_tracks: Arc<Vec<Track>>,
     local_index: TrackSearchIndex,
+    pub paged_local: Option<PagedLocalLibrary>,
+    pub pending_local_scroll_row: Option<usize>,
 
     #[cfg(feature = "provider-youtube")]
     pub youtube_state: ConnectionState,
@@ -1038,7 +1213,7 @@ pub struct NativeMusicPlayerApp {
     last_visual_key: Option<VisualKey>,
     data_dir: PathBuf,
     initial_music_dir: Option<PathBuf>,
-    _storage: Storage,
+    storage: Storage,
     _single_instance: Option<SingleInstanceGuard>,
 
     #[allow(dead_code)]
@@ -1186,6 +1361,8 @@ impl NativeMusicPlayerApp {
             local_music_dir_input: dir_input,
             local_tracks: Arc::new(Vec::new()),
             local_index: TrackSearchIndex::default(),
+            paged_local: None,
+            pending_local_scroll_row: None,
             #[cfg(feature = "provider-youtube")]
             youtube_state: ConnectionState::Disconnected,
             #[cfg(feature = "provider-youtube")]
@@ -1266,7 +1443,7 @@ impl NativeMusicPlayerApp {
             last_visual_key: None,
             data_dir,
             initial_music_dir: initial_music_dir.clone(),
-            _storage: storage,
+            storage,
             _single_instance: single_instance,
             token_store,
             #[cfg(feature = "provider-spotify-live")]
@@ -1295,6 +1472,13 @@ impl NativeMusicPlayerApp {
 
         if initial_music_dir.is_some() {
             app.scan_local_music();
+        } else if app
+            .storage
+            .count_tracks(ProviderId::Local, &AccountId::local_default())
+            .unwrap_or(0)
+            > PAGED_LIBRARY_AUTO_THRESHOLD
+        {
+            let _ = app.attach_paged_local_library(AccountId::local_default());
         }
         app
     }
@@ -1492,7 +1676,9 @@ impl NativeMusicPlayerApp {
     }
 
     pub fn should_show_welcome(&self) -> bool {
-        !self.dismiss_welcome && !self.has_any_connected_provider() && self.local_tracks.is_empty()
+        !self.dismiss_welcome
+            && !self.has_any_connected_provider()
+            && self.local_track_count() == 0
     }
 
     #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
@@ -1673,7 +1859,12 @@ impl NativeMusicPlayerApp {
             applied += 1;
         }
 
-        self.set_local_tracks(combined);
+        let count = combined.len();
+        if count > PAGED_LIBRARY_AUTO_THRESHOLD {
+            let _ = self.persist_and_attach_paged_local(combined, AccountId::local_default());
+        } else {
+            self.set_local_tracks(combined);
+        }
         (applied, skipped)
     }
 
@@ -1750,8 +1941,177 @@ impl NativeMusicPlayerApp {
         self.data_gen = self.data_gen.wrapping_add(1);
     }
 
-    /// Replaces the local library and rebuilds the fast precomputed search index.
+    /// Returns a shared reference to the embedded SQLite storage engine.
+    #[allow(dead_code)]
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Attaches SQLite-backed sliding-window pagination (`PagedLocalLibrary`) for
+    /// `(ProviderId::Local, account)` and drops any resident in-memory `local_tracks`
+    /// and `local_index` so RAM stays strictly bounded (`<= 512` cached tracks).
+    pub fn attach_paged_local_library(&mut self, account: AccountId) -> Result<usize> {
+        let paged = PagedLocalLibrary::attach(&self.storage, account)?;
+        let total = paged.total_count;
+        self.local_tracks = Arc::new(Vec::new());
+        self.local_index = TrackSearchIndex::default();
+        self.search_cache = SearchCache::default();
+        self.paged_local = Some(paged);
+        self.invalidate_search_cache();
+        Ok(total)
+    }
+
+    /// Persists a large local track list in bounded 2,000-track SQLite batches, frees the
+    /// input vector, shrinks SQLite memory, and attaches `PagedLocalLibrary`.
+    pub fn persist_and_attach_paged_local(
+        &mut self,
+        mut tracks: Vec<Track>,
+        account: AccountId,
+    ) -> Result<usize> {
+        self.storage.apply_low_memory_pragmas()?;
+        let _ = self
+            .storage
+            .purge_provider_account(ProviderId::Local, &account);
+        for chunk in tracks.chunks(2_000) {
+            self.storage.upsert_tracks(chunk)?;
+        }
+        tracks.clear();
+        tracks.shrink_to_fit();
+        let _ = self.storage.checkpoint_and_shrink();
+        self.attach_paged_local_library(account)
+    }
+
+    /// Returns `true` when the active workspace is Local and backed by `PagedLocalLibrary`.
+    #[must_use]
+    pub fn is_local_paged(&self) -> bool {
+        self.workspace == ActiveWorkspace::LocalAndRadio && self.paged_local.is_some()
+    }
+
+    /// Returns total local track count across either SQLite-paged or in-memory storage.
+    #[must_use]
+    pub fn local_track_count(&self) -> usize {
+        self.paged_local
+            .as_ref()
+            .map_or(self.local_tracks.len(), |p| p.total_count)
+    }
+
+    /// Returns total track count in the active workspace without loading or cloning tracks.
+    #[must_use]
+    pub fn workspace_track_count(&self) -> usize {
+        match self.workspace {
+            ActiveWorkspace::LocalAndRadio => self.local_track_count(),
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+            ActiveWorkspace::Spotify => self.spotify_tracks.len(),
+            #[cfg(feature = "provider-youtube")]
+            ActiveWorkspace::YouTube => self.yt_tracks.len(),
+        }
+    }
+
+    /// Requests the virtualized local library scroll view to jump to `row_idx` on the next frame.
+    pub fn scroll_to_local_row(&mut self, row_idx: usize) {
+        self.pending_local_scroll_row = Some(row_idx);
+    }
+
+    /// Syncs `PagedLocalLibrary` with `self.search_query` and returns the matching row count.
+    pub fn paged_local_search_count(&mut self) -> usize {
+        let Some(paged) = self.paged_local.as_mut() else {
+            return 0;
+        };
+        paged.sync_query(&self.storage, &self.search_query);
+        if paged.active_query.is_empty() {
+            0
+        } else {
+            paged.filtered_count
+        }
+    }
+
+    /// Zero-clone helper that resolves a single visible row from `PagedLocalLibrary` and
+    /// invokes `paint_fn` with disjoint field borrows (`&Track`, `is_active`, resolved artwork).
+    pub fn with_paged_local_row<R>(
+        &mut self,
+        row_idx: usize,
+        filtered: bool,
+        ctx: &egui::Context,
+        paint_fn: impl FnOnce(&Track, bool, Option<&crate::artwork::ResolvedArt>) -> R,
+    ) -> Option<R> {
+        let reduced = self.effective_reduced_motion();
+        let paged = self.paged_local.as_mut()?;
+        let track = paged.get_row(&self.storage, filtered, row_idx)?;
+        let active = self.active_track_id.as_deref() == Some(track.id.opaque_id.as_str())
+            && self.active_provider == track.id.provider;
+        let art = if let Some(u) = track_artwork_url(track) {
+            if self.rt.is_none() {
+                self.rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("nmp-desktop-net")
+                    .enable_all()
+                    .build()
+                    .ok();
+            }
+            self.artwork
+                .get_or_fetch(track.id.provider, Some(u), self.rt.as_ref(), ctx, reduced)
+        } else {
+            None
+        };
+        Some(paint_fn(track, active, art.as_ref()))
+    }
+
+    /// Returns a cloned track at `row_idx` from `PagedLocalLibrary` (for shortcuts / benchmarks).
+    pub fn get_paged_local_track_cloned(&mut self, row_idx: usize, filtered: bool) -> Option<Track> {
+        let paged = self.paged_local.as_mut()?;
+        paged.get_row(&self.storage, filtered, row_idx).cloned()
+    }
+
+    /// Plays `row_idx` from the SQLite-backed paged local library and constructs a bounded
+    /// playback queue window (`<= 256` surrounding tracks) without cloning the full library.
+    pub fn play_paged_local_row(&mut self, row_idx: usize, filtered: bool) {
+        let Some((account, total, query)) = self.paged_local.as_ref().map(|p| {
+            let count = if filtered {
+                p.filtered_count
+            } else {
+                p.total_count
+            };
+            (p.account.clone(), count, p.active_query.clone())
+        }) else {
+            return;
+        };
+
+        if row_idx >= total {
+            return;
+        }
+
+        let half = PAGED_QUEUE_WINDOW_SIZE / 2;
+        let window_start = row_idx.saturating_sub(half);
+        let window_len = PAGED_QUEUE_WINDOW_SIZE.min(total.saturating_sub(window_start));
+        let window_tracks = if filtered && !query.is_empty() {
+            self.storage.search_track_window(
+                ProviderId::Local,
+                &account,
+                &query,
+                window_start,
+                window_len,
+            )
+        } else {
+            self.storage
+                .load_track_window(ProviderId::Local, &account, window_start, window_len)
+        }
+        .unwrap_or_default();
+
+        if window_tracks.is_empty() {
+            return;
+        }
+        let selected_pos = row_idx
+            .saturating_sub(window_start)
+            .min(window_tracks.len() - 1);
+        self.queue_domain = PlaybackDomain::Local;
+        self.queue = Arc::new(window_tracks);
+        self.queue_index = selected_pos;
+        self.start_current_queue_track();
+    }
+
+    /// Replaces the local library (small in-memory mode) and rebuilds the fast precomputed search index.
     pub fn set_local_tracks(&mut self, tracks: Vec<Track>) {
+        self.paged_local = None;
         let index = TrackSearchIndex::build(&tracks);
         self.local_tracks = Arc::new(tracks);
         self.local_index = index;
@@ -2120,11 +2480,15 @@ impl NativeMusicPlayerApp {
                     replay_gain_db: None,
                 });
             }
-            let index = TrackSearchIndex::build(&found);
-            let _ = tx.send(AsyncEvent::LocalTracksLoaded {
-                tracks: Arc::new(found),
-                index,
-            });
+            if found.len() > PAGED_LIBRARY_AUTO_THRESHOLD {
+                let _ = tx.send(AsyncEvent::LargeLocalTracksScanned { tracks: found });
+            } else {
+                let index = TrackSearchIndex::build(&found);
+                let _ = tx.send(AsyncEvent::LocalTracksLoaded {
+                    tracks: Arc::new(found),
+                    index,
+                });
+            }
             if let Some(c) = ctx {
                 c.request_repaint();
             }
@@ -2262,8 +2626,12 @@ impl NativeMusicPlayerApp {
         }
         match self.workspace {
             ActiveWorkspace::LocalAndRadio => {
-                // Local search is instant & live-cached via `filtered_workspace_indices()`.
-                let _ = self.filtered_workspace_indices();
+                if self.paged_local.is_some() {
+                    let _ = self.paged_local_search_count();
+                } else {
+                    // Local search is instant & live-cached via `filtered_workspace_indices()`.
+                    let _ = self.filtered_workspace_indices();
+                }
             }
             #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => {
@@ -2365,9 +2733,45 @@ impl NativeMusicPlayerApp {
 
     pub fn build_shortcuts(&self) -> Vec<ShortcutTile> {
         let mut tiles = Vec::with_capacity(6);
-        let tracks = self.workspace_tracks_arc();
         let playlists = self.workspace_playlists_arc();
         let prov = self.active_workspace_provider();
+
+        if self.is_local_paged() {
+            if let Some(paged) = &self.paged_local {
+                if paged.total_count > 0 {
+                    tiles.push(ShortcutTile {
+                        title: "Alle lokalen Titel".to_string(),
+                        cover_url: None,
+                        is_liked_tile: true,
+                        playlist_index: None,
+                        track_index: Some(0),
+                    });
+                    if let Ok(head) =
+                        self.storage
+                            .load_track_window(ProviderId::Local, &paged.account, 0, 6)
+                    {
+                        for (idx, t) in head.iter().enumerate() {
+                            if tiles.len() >= 6 {
+                                break;
+                            }
+                            if !tiles.iter().any(|x| x.title == t.title) {
+                                tiles.push(ShortcutTile {
+                                    title: t.title.clone(),
+                                    cover_url: track_artwork_url(t).map(ToString::to_string),
+                                    is_liked_tile: false,
+                                    playlist_index: None,
+                                    track_index: Some(idx),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            tiles.truncate(6);
+            return tiles;
+        }
+
+        let tracks = self.workspace_tracks_arc();
 
         if !tracks.is_empty() {
             let lbl = match self.workspace {
@@ -2418,8 +2822,12 @@ impl NativeMusicPlayerApp {
         if let Some(idx) = tile.playlist_index {
             self.open_playlist_by_index(idx);
         } else if let Some(track_idx) = tile.track_index {
-            let src = self.workspace_tracks_arc();
-            self.play_from_arc(src, track_idx);
+            if self.is_local_paged() {
+                self.play_paged_local_row(track_idx, false);
+            } else {
+                let src = self.workspace_tracks_arc();
+                self.play_from_arc(src, track_idx);
+            }
         }
     }
 
@@ -2822,6 +3230,22 @@ impl NativeMusicPlayerApp {
     }
 
     pub fn play_shuffle_workspace(&mut self) {
+        if self.is_local_paged() {
+            let total = self.local_track_count();
+            if total == 0 {
+                if let Some(st) = self.stations.first().cloned() {
+                    self.play_radio_station(st);
+                }
+                return;
+            }
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos() as usize;
+            self.shuffle = true;
+            self.play_paged_local_row(seed % total, false);
+            return;
+        }
         let tracks = self.workspace_tracks_arc();
         if tracks.is_empty() {
             if self.workspace == ActiveWorkspace::LocalAndRadio {
@@ -3127,11 +3551,19 @@ impl NativeMusicPlayerApp {
                 }
                 AsyncEvent::LocalTracksLoaded { tracks, index } => {
                     self.loading_busy = false;
+                    self.paged_local = None;
                     let n = tracks.len();
                     self.local_tracks = tracks;
                     self.local_index = index;
                     self.invalidate_search_cache();
                     self.notify(format!("{n} lokale Titel gefunden."));
+                }
+                AsyncEvent::LargeLocalTracksScanned { tracks } => {
+                    self.loading_busy = false;
+                    let count = self
+                        .persist_and_attach_paged_local(tracks, AccountId::local_default())
+                        .unwrap_or(0);
+                    self.notify(format!("{count} lokale Titel (SQLite-Paged) indexiert."));
                 }
                 #[cfg(feature = "provider-youtube")]
                 AsyncEvent::YouTubeLibraryLoaded {
@@ -4024,6 +4456,74 @@ mod tests {
 
         app.set_perf_hud_enabled(false);
         assert!(!app.perf_hud.is_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_local_library_stays_bounded_under_deep_scroll_search_and_queue_play() {
+        let dir = test_temp_dir("paged-local");
+        let db_path = dir.join("paged_local.db");
+        let storage = Storage::open(&db_path).expect("open disk sqlite");
+        storage.apply_low_memory_pragmas().expect("low mem pragmas");
+        let acc = AccountId::local_default();
+
+        // Insert 3,000 tracks in small batches (> PAGED_LIBRARY_AUTO_THRESHOLD = 2,000).
+        let tracks = crate::benchmarks::generate_inline_tracks(ProviderId::Local, &acc, 3_000);
+        for chunk in tracks.chunks(1_000) {
+            storage.upsert_tracks(chunk).expect("upsert batch");
+        }
+        drop(tracks);
+
+        // Opening app on a DB with > 2,000 tracks automatically engages `PagedLocalLibrary`.
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        assert!(app.is_local_paged(), "large DB must auto-enable PagedLocalLibrary");
+        assert!(app.local_tracks.is_empty(), "resident local_tracks must stay empty in paged mode");
+        assert_eq!(app.local_track_count(), 3_000);
+
+        app.dismiss_welcome = true;
+        app.layout = LayoutMode::Library;
+        app.nav_tab = DesktopNavTab::Library;
+
+        let ctx = egui::Context::default();
+        install_desktop_fonts(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Render top, mid (row 1,500), and deep tail (row 2,950) — cache MUST stay <= 512 tracks!
+        for target_row in [0usize, 500, 1_000, 1_500, 2_000, 2_500, 2_950] {
+            app.scroll_to_local_row(target_row);
+            let _ = ctx.run(raw.clone(), |c| app.render_ui(c));
+            let paged = app.paged_local.as_ref().expect("paged local active");
+            assert!(
+                paged.cached_track_count() <= PAGED_LIBRARY_PAGE_SIZE * PAGED_LIBRARY_MAX_CACHED_PAGES,
+                "cached tracks {} exceeded 512-row cap",
+                paged.cached_track_count()
+            );
+            assert!(paged.cached_page_count() <= PAGED_LIBRARY_MAX_CACHED_PAGES);
+        }
+
+        // FTS5 search view renders filtered rows via SQLite without loading full Vec<Track>.
+        app.nav_tab = DesktopNavTab::Search;
+        app.search_query = "alpine".to_string();
+        let _ = ctx.run(raw.clone(), |c| app.render_ui(c));
+        let hits = app.paged_local_search_count();
+        assert!(hits > 0, "expected FTS5 hits for 'alpine'");
+        assert!(
+            app.paged_local.as_ref().unwrap().cached_track_count() <= 512,
+            "search must respect 512-row page cache bound"
+        );
+
+        // Clicking a deep row builds a bounded playback queue (<= 256 tracks), never cloning 3k!
+        app.play_paged_local_row(1_500, false);
+        assert!(app.queue.len() <= PAGED_QUEUE_WINDOW_SIZE);
+        assert!(!app.queue.is_empty());
+        assert!(app.active_track_id.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

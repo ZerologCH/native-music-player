@@ -1,11 +1,12 @@
 //! Thread-safe SQLite storage facade for ZeroLog Native Music Player.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::Utc;
-use nmp_core::{AccountId, AccountStatus, Playlist, ProviderId, Track, TrackRef};
+use nmp_core::{AccountId, AccountStatus, ArtworkRef, Playlist, ProviderId, Track, TrackRef};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::cover_cache::{self, CachedCover, CoverCachePolicy, CoverCacheStats};
 use crate::migrations;
@@ -13,6 +14,20 @@ use crate::settings::{AppSettings, PlaybackSession};
 use crate::{provider_from_str, StorageError, StorageResult};
 
 const APP_SETTINGS_KEY: &str = "app_settings";
+/// Stride between cached SQLite `rowid` anchors for O(log N) deep-offset sliding windows.
+const ROWID_ANCHOR_STRIDE: usize = 1024;
+
+/// Sparse `rowid` landmark index for a single `(provider_id, account_id)` partition.
+///
+/// For 100,000 tracks at stride 1024 this holds just 98 `i64` values (< 1 KiB RAM)
+/// and turns arbitrary deep-offset jumps (`offset = 50_000`, `offset = 99_900`) into
+/// sub-millisecond indexed keyset seeks without touching skipped table heap pages.
+struct RowidKeysetCache {
+    provider: ProviderId,
+    account: AccountId,
+    data_version: i64,
+    anchors: Vec<i64>,
+}
 
 /// Persisted non-secret account metadata record.
 ///
@@ -30,6 +45,7 @@ pub struct AccountRecord {
 pub struct Storage {
     conn: Mutex<Connection>,
     cover_policy: RwLock<CoverCachePolicy>,
+    rowid_cache: Mutex<Option<RowidKeysetCache>>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -69,6 +85,7 @@ impl Storage {
         let mut conn = Connection::open(path)?;
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn)?;
+        ensure_columnar_track_columns(&conn)?;
 
         #[cfg(unix)]
         if is_new {
@@ -78,6 +95,7 @@ impl Storage {
         Ok(Self {
             conn: Mutex::new(conn),
             cover_policy: RwLock::new(CoverCachePolicy::default()),
+            rowid_cache: Mutex::new(None),
         })
     }
 
@@ -86,11 +104,38 @@ impl Storage {
         let mut conn = Connection::open_in_memory()?;
         migrations::configure_connection(&conn)?;
         migrations::run_migrations(&mut conn)?;
+        ensure_columnar_track_columns(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
             cover_policy: RwLock::new(CoverCachePolicy::default()),
+            rowid_cache: Mutex::new(None),
         })
+    }
+
+    /// Applies bounded low-memory SQLite pragmas suitable for 100k+ track sliding-window
+    /// pagination (`cache_size = -2048` / 2 MiB page cache cap, `mmap_size = 0`, `temp_store = FILE`).
+    pub fn apply_low_memory_pragmas(&self) -> StorageResult<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch(
+            "PRAGMA cache_size = -2048;
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = FILE;
+             PRAGMA shrink_memory;",
+        )?;
+        Ok(())
+    }
+
+    /// Checkpoints WAL (when disk-backed) and asks SQLite to release unused heap pages.
+    pub fn checkpoint_and_shrink(&self) -> StorageResult<()> {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+
+    fn invalidate_rowid_cache(&self) {
+        *self.rowid_cache.lock() = None;
     }
 
     /// Configures a custom [`CoverCachePolicy`] on this storage instance.
@@ -227,6 +272,7 @@ impl Storage {
     /// Inserts or updates a batch of tracks in a single SQLite transaction.
     ///
     /// Each track is stored strictly under its own `(track.id.provider, track.id.account_scope)`.
+    /// Populates both columnar fields (for zero-JSON sliding-window pagination) and `metadata_json`.
     pub fn upsert_tracks(&self, tracks: &[Track]) -> StorageResult<usize> {
         if tracks.is_empty() {
             return Ok(0);
@@ -235,25 +281,49 @@ impl Storage {
         let now = Utc::now().timestamp();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let mut json_buf = Vec::with_capacity(512);
 
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO tracks (
                      provider_id, account_id, opaque_id, title, artist, album,
-                     duration_ms, metadata_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     album_artist, duration_ms, track_number, disc_number, year, genre,
+                     codec, sample_rate_hz, bitrate_kbps, external_url, attribution,
+                     replay_gain_db, artwork_kind, artwork_uri, metadata_json, updated_at
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6,
+                     ?7, ?8, ?9, ?10, ?11, ?12,
+                     ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21, ?22
+                 )
                  ON CONFLICT(provider_id, account_id, opaque_id) DO UPDATE SET
                      title = excluded.title,
                      artist = excluded.artist,
                      album = excluded.album,
+                     album_artist = excluded.album_artist,
                      duration_ms = excluded.duration_ms,
+                     track_number = excluded.track_number,
+                     disc_number = excluded.disc_number,
+                     year = excluded.year,
+                     genre = excluded.genre,
+                     codec = excluded.codec,
+                     sample_rate_hz = excluded.sample_rate_hz,
+                     bitrate_kbps = excluded.bitrate_kbps,
+                     external_url = excluded.external_url,
+                     attribution = excluded.attribution,
+                     replay_gain_db = excluded.replay_gain_db,
+                     artwork_kind = excluded.artwork_kind,
+                     artwork_uri = excluded.artwork_uri,
                      metadata_json = excluded.metadata_json,
                      updated_at = excluded.updated_at",
             )?;
 
             for track in tracks {
-                let metadata_json = serde_json::to_string(track)?;
+                json_buf.clear();
+                serde_json::to_writer(&mut json_buf, track)?;
+                let metadata_json = std::str::from_utf8(&json_buf).unwrap_or("{}");
                 let duration_ms = i64::try_from(track.duration_ms).unwrap_or(i64::MAX);
+                let (artwork_kind, artwork_uri) = encode_artwork_ref(&track.artwork);
                 stmt.execute(params![
                     track.id.provider.as_str(),
                     track.id.account_scope.as_str(),
@@ -261,7 +331,20 @@ impl Storage {
                     track.title.as_str(),
                     track.artist.as_str(),
                     track.album.as_str(),
+                    track.album_artist.as_deref(),
                     duration_ms,
+                    track.track_number.map(i64::from),
+                    track.disc_number.map(i64::from),
+                    track.year.map(i64::from),
+                    track.genre.as_deref(),
+                    track.codec.as_deref(),
+                    track.sample_rate_hz.map(i64::from),
+                    track.bitrate_kbps.map(i64::from),
+                    track.external_url.as_deref(),
+                    track.attribution.as_deref(),
+                    track.replay_gain_db.map(i64::from),
+                    artwork_kind,
+                    artwork_uri,
                     metadata_json,
                     now,
                 ])?;
@@ -269,7 +352,316 @@ impl Storage {
         }
 
         tx.commit()?;
+        drop(conn);
+        self.invalidate_rowid_cache();
         Ok(tracks.len())
+    }
+
+    /// Loads a columnar sliding window of tracks strictly within `(provider, account)`
+    /// ordered deterministically by `rowid ASC`, WITHOUT deserializing `metadata_json`.
+    ///
+    /// Uses a tiny sparse `rowid` keyset landmark cache (1024-row stride, < 1 KiB at 100k
+    /// tracks) + deferred-join index seek so deep offsets (`offset = 50_000`, `99_900`) and
+    /// random jumps complete in sub-millisecond time without touching skipped table heap pages.
+    pub fn load_track_window(
+        &self,
+        provider: ProviderId,
+        account: &AccountId,
+        offset: usize,
+        limit: usize,
+    ) -> StorageResult<Vec<Track>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        let provider_str = provider.as_str();
+        let account_str = account.as_str();
+
+        // Keyset/rowid anchor lookup for deep offsets (`offset >= ROWID_ANCHOR_STRIDE`).
+        if offset >= ROWID_ANCHOR_STRIDE {
+            if let Some((anchor_rowid, rem_offset)) =
+                self.resolve_rowid_anchor(&conn, provider, account, offset)?
+            {
+                let rem_i64 = i64::try_from(rem_offset).unwrap_or(i64::MAX);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT t.opaque_id, t.title, t.artist, t.album, t.album_artist,
+                            t.duration_ms, t.track_number, t.disc_number, t.year, t.genre,
+                            t.codec, t.sample_rate_hz, t.bitrate_kbps, t.external_url,
+                            t.attribution, t.replay_gain_db, t.artwork_kind, t.artwork_uri
+                     FROM tracks t
+                     WHERE t.rowid IN (
+                         SELECT rowid
+                         FROM tracks
+                         WHERE provider_id = ?1 AND account_id = ?2 AND rowid >= ?3
+                         ORDER BY rowid ASC
+                         LIMIT ?4 OFFSET ?5
+                     )
+                     ORDER BY t.rowid ASC",
+                )?;
+                let rows = stmt.query_map(
+                    params![provider_str, account_str, anchor_rowid, limit_i64, rem_i64],
+                    |r| hydrate_track_from_columns(r, provider, account),
+                )?;
+                return rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(StorageError::from);
+            }
+            // Offset is beyond the end of this partition.
+            return Ok(Vec::new());
+        }
+
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.opaque_id, t.title, t.artist, t.album, t.album_artist,
+                    t.duration_ms, t.track_number, t.disc_number, t.year, t.genre,
+                    t.codec, t.sample_rate_hz, t.bitrate_kbps, t.external_url,
+                    t.attribution, t.replay_gain_db, t.artwork_kind, t.artwork_uri
+             FROM tracks t
+             WHERE t.rowid IN (
+                 SELECT rowid
+                 FROM tracks
+                 WHERE provider_id = ?1 AND account_id = ?2
+                 ORDER BY rowid ASC
+                 LIMIT ?3 OFFSET ?4
+             )
+             ORDER BY t.rowid ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![provider_str, account_str, limit_i64, offset_i64],
+            |r| hydrate_track_from_columns(r, provider, account),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(StorageError::from)
+    }
+
+    /// Counts tracks matching `query` strictly within `(provider, account)`.
+    ///
+    /// Uses `tracks_fts` trigram index whenever `query.trim().chars().count() >= 3`,
+    /// falling back cleanly to case-insensitive `LIKE` for 1–2 char queries.
+    pub fn count_search_tracks(
+        &self,
+        provider: ProviderId,
+        account: &AccountId,
+        query: &str,
+    ) -> StorageResult<usize> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.count_tracks(provider, account);
+        }
+
+        let conn = self.conn.lock();
+        let provider_str = provider.as_str();
+        let account_str = account.as_str();
+
+        let count: i64 = if trimmed.chars().count() >= 3 {
+            let fts_query = build_fts5_query(trimmed);
+            if is_single_scope_table(&conn, provider_str, account_str)? {
+                // Fast FTS5-only count when 100% of rows belong to `(provider, account)`
+                // (verified in O(log N) via MIN/MAX bounds on `idx_tracks_scope_rowid`).
+                let mut stmt = conn.prepare_cached(
+                    "SELECT COUNT(*) FROM tracks_fts WHERE tracks_fts MATCH ?1",
+                )?;
+                stmt.query_row(params![fts_query], |r| r.get(0))?
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT COUNT(*)
+                     FROM tracks_fts
+                     INNER JOIN tracks t ON t.rowid = tracks_fts.rowid
+                     WHERE tracks_fts MATCH ?1
+                       AND t.provider_id = ?2
+                       AND t.account_id = ?3",
+                )?;
+                stmt.query_row(params![fts_query, provider_str, account_str], |r| r.get(0))?
+            }
+        } else {
+            let pattern_lower = escape_like_pattern(&trimmed.to_lowercase());
+            let pattern_raw = escape_like_pattern(trimmed);
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(*)
+                 FROM tracks
+                 WHERE provider_id = ?1
+                   AND account_id = ?2
+                   AND (
+                       LOWER(title) LIKE ?3 ESCAPE '\\'
+                       OR LOWER(artist) LIKE ?3 ESCAPE '\\'
+                       OR LOWER(album) LIKE ?3 ESCAPE '\\'
+                       OR title LIKE ?4 ESCAPE '\\'
+                       OR artist LIKE ?4 ESCAPE '\\'
+                       OR album LIKE ?4 ESCAPE '\\'
+                   )",
+            )?;
+            stmt.query_row(
+                params![provider_str, account_str, pattern_lower, pattern_raw],
+                |r| r.get(0),
+            )?
+        };
+
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    /// Searches tracks strictly within `(provider, account)` and returns a paginated
+    /// columnar window (`offset`, `limit`) ordered deterministically by `rowid ASC`,
+    /// with ZERO `serde_json::from_str` per row.
+    ///
+    /// Uses `tracks_fts` trigram index when `query.trim().chars().count() >= 3`.
+    pub fn search_track_window(
+        &self,
+        provider: ProviderId,
+        account: &AccountId,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> StorageResult<Vec<Track>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.load_track_window(provider, account, offset, limit);
+        }
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        let provider_str = provider.as_str();
+        let account_str = account.as_str();
+
+        if trimmed.chars().count() >= 3 {
+            let fts_query = build_fts5_query(trimmed);
+            if is_single_scope_table(&conn, provider_str, account_str)? {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT t.opaque_id, t.title, t.artist, t.album, t.album_artist,
+                            t.duration_ms, t.track_number, t.disc_number, t.year, t.genre,
+                            t.codec, t.sample_rate_hz, t.bitrate_kbps, t.external_url,
+                            t.attribution, t.replay_gain_db, t.artwork_kind, t.artwork_uri
+                     FROM tracks t
+                     WHERE t.rowid IN (
+                         SELECT rowid
+                         FROM tracks_fts
+                         WHERE tracks_fts MATCH ?1
+                         ORDER BY rowid ASC
+                         LIMIT ?2 OFFSET ?3
+                     )
+                     ORDER BY t.rowid ASC",
+                )?;
+                let rows = stmt.query_map(params![fts_query, limit_i64, offset_i64], |r| {
+                    hydrate_track_from_columns(r, provider, account)
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(StorageError::from)
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT t.opaque_id, t.title, t.artist, t.album, t.album_artist,
+                            t.duration_ms, t.track_number, t.disc_number, t.year, t.genre,
+                            t.codec, t.sample_rate_hz, t.bitrate_kbps, t.external_url,
+                            t.attribution, t.replay_gain_db, t.artwork_kind, t.artwork_uri
+                     FROM tracks_fts
+                     INNER JOIN tracks t ON t.rowid = tracks_fts.rowid
+                     WHERE tracks_fts MATCH ?1
+                       AND t.provider_id = ?2
+                       AND t.account_id = ?3
+                     ORDER BY t.rowid ASC
+                     LIMIT ?4 OFFSET ?5",
+                )?;
+                let rows = stmt.query_map(
+                    params![fts_query, provider_str, account_str, limit_i64, offset_i64],
+                    |r| hydrate_track_from_columns(r, provider, account),
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(StorageError::from)
+            }
+        } else {
+            let pattern_lower = escape_like_pattern(&trimmed.to_lowercase());
+            let pattern_raw = escape_like_pattern(trimmed);
+            let mut stmt = conn.prepare_cached(
+                "SELECT opaque_id, title, artist, album, album_artist,
+                        duration_ms, track_number, disc_number, year, genre,
+                        codec, sample_rate_hz, bitrate_kbps, external_url,
+                        attribution, replay_gain_db, artwork_kind, artwork_uri
+                 FROM tracks
+                 WHERE provider_id = ?1
+                   AND account_id = ?2
+                   AND (
+                       LOWER(title) LIKE ?3 ESCAPE '\\'
+                       OR LOWER(artist) LIKE ?3 ESCAPE '\\'
+                       OR LOWER(album) LIKE ?3 ESCAPE '\\'
+                       OR title LIKE ?4 ESCAPE '\\'
+                       OR artist LIKE ?4 ESCAPE '\\'
+                       OR album LIKE ?4 ESCAPE '\\'
+                   )
+                 ORDER BY rowid ASC
+                 LIMIT ?5 OFFSET ?6",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    provider_str,
+                    account_str,
+                    pattern_lower,
+                    pattern_raw,
+                    limit_i64,
+                    offset_i64
+                ],
+                |r| hydrate_track_from_columns(r, provider, account),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(StorageError::from)
+        }
+    }
+
+    /// Resolves `(anchor_rowid, remainder_offset)` for `offset` using the sparse
+    /// 1024-row `rowid` keyset cache, rebuilding it lazily from `idx_tracks_scope_rowid`
+    /// only when absent or invalidated.
+    fn resolve_rowid_anchor(
+        &self,
+        conn: &Connection,
+        provider: ProviderId,
+        account: &AccountId,
+        offset: usize,
+    ) -> StorageResult<Option<(i64, usize)>> {
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut cache_guard = self.rowid_cache.lock();
+        let needs_rebuild = match cache_guard.as_ref() {
+            Some(c) => {
+                c.provider != provider
+                    || &c.account != account
+                    || c.data_version != data_version
+            }
+            None => true,
+        };
+
+        if needs_rebuild {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rowid
+                 FROM tracks
+                 WHERE provider_id = ?1 AND account_id = ?2
+                 ORDER BY rowid ASC",
+            )?;
+            let mut anchors = Vec::new();
+            let mut idx = 0usize;
+            let mut rows = stmt.query(params![provider.as_str(), account.as_str()])?;
+            while let Some(row) = rows.next()? {
+                if idx % ROWID_ANCHOR_STRIDE == 0 {
+                    anchors.push(row.get::<_, i64>(0)?);
+                }
+                idx += 1;
+            }
+            *cache_guard = Some(RowidKeysetCache {
+                provider,
+                account: account.clone(),
+                data_version,
+                anchors,
+            });
+        }
+
+        let cache = cache_guard.as_ref().expect("rowid cache initialized");
+        let bucket = offset / ROWID_ANCHOR_STRIDE;
+        let rem = offset % ROWID_ANCHOR_STRIDE;
+        Ok(cache.anchors.get(bucket).copied().map(|r| (r, rem)))
     }
 
     /// Searches tracks strictly within a single `(provider, account)` partition.
@@ -438,23 +830,47 @@ impl Storage {
         )?;
 
         if !playlist.tracks.is_empty() {
+            let mut json_buf = Vec::with_capacity(512);
             let mut track_stmt = tx.prepare(
                 "INSERT INTO tracks (
                      provider_id, account_id, opaque_id, title, artist, album,
-                     duration_ms, metadata_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     album_artist, duration_ms, track_number, disc_number, year, genre,
+                     codec, sample_rate_hz, bitrate_kbps, external_url, attribution,
+                     replay_gain_db, artwork_kind, artwork_uri, metadata_json, updated_at
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6,
+                     ?7, ?8, ?9, ?10, ?11, ?12,
+                     ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21, ?22
+                 )
                  ON CONFLICT(provider_id, account_id, opaque_id) DO UPDATE SET
                      title = excluded.title,
                      artist = excluded.artist,
                      album = excluded.album,
+                     album_artist = excluded.album_artist,
                      duration_ms = excluded.duration_ms,
+                     track_number = excluded.track_number,
+                     disc_number = excluded.disc_number,
+                     year = excluded.year,
+                     genre = excluded.genre,
+                     codec = excluded.codec,
+                     sample_rate_hz = excluded.sample_rate_hz,
+                     bitrate_kbps = excluded.bitrate_kbps,
+                     external_url = excluded.external_url,
+                     attribution = excluded.attribution,
+                     replay_gain_db = excluded.replay_gain_db,
+                     artwork_kind = excluded.artwork_kind,
+                     artwork_uri = excluded.artwork_uri,
                      metadata_json = excluded.metadata_json,
                      updated_at = excluded.updated_at",
             )?;
 
             for track in &playlist.tracks {
-                let metadata_json = serde_json::to_string(track)?;
+                json_buf.clear();
+                serde_json::to_writer(&mut json_buf, track)?;
+                let metadata_json = std::str::from_utf8(&json_buf).unwrap_or("{}");
                 let duration_ms = i64::try_from(track.duration_ms).unwrap_or(i64::MAX);
+                let (artwork_kind, artwork_uri) = encode_artwork_ref(&track.artwork);
                 track_stmt.execute(params![
                     track.id.provider.as_str(),
                     track.id.account_scope.as_str(),
@@ -462,7 +878,20 @@ impl Storage {
                     track.title.as_str(),
                     track.artist.as_str(),
                     track.album.as_str(),
+                    track.album_artist.as_deref(),
                     duration_ms,
+                    track.track_number.map(i64::from),
+                    track.disc_number.map(i64::from),
+                    track.year.map(i64::from),
+                    track.genre.as_deref(),
+                    track.codec.as_deref(),
+                    track.sample_rate_hz.map(i64::from),
+                    track.bitrate_kbps.map(i64::from),
+                    track.external_url.as_deref(),
+                    track.attribution.as_deref(),
+                    track.replay_gain_db.map(i64::from),
+                    artwork_kind,
+                    artwork_uri,
                     metadata_json,
                     now,
                 ])?;
@@ -499,6 +928,8 @@ impl Storage {
         }
 
         tx.commit()?;
+        drop(conn);
+        self.invalidate_rowid_cache();
         Ok(())
     }
 
@@ -790,6 +1221,8 @@ impl Storage {
         }
 
         tx.commit()?;
+        drop(conn);
+        self.invalidate_rowid_cache();
 
         tracing::info!(
             provider = provider_str,
@@ -808,7 +1241,172 @@ impl Storage {
     pub(crate) fn execute_sql_for_test(&self, sql: &str) -> StorageResult<()> {
         let conn = self.conn.lock();
         conn.execute_batch(sql)?;
+        drop(conn);
+        self.invalidate_rowid_cache();
         Ok(())
+    }
+}
+
+/// Idempotently adds columnar metadata columns and the `(provider_id, account_id)` rowid
+/// covering index to `tracks` without changing schema migration version.
+fn ensure_columnar_track_columns(conn: &Connection) -> StorageResult<()> {
+    let existing: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+
+    const EXTRA_COLUMNS: &[(&str, &str)] = &[
+        ("album_artist", "TEXT"),
+        ("track_number", "INTEGER"),
+        ("disc_number", "INTEGER"),
+        ("year", "INTEGER"),
+        ("genre", "TEXT"),
+        ("codec", "TEXT"),
+        ("sample_rate_hz", "INTEGER"),
+        ("bitrate_kbps", "INTEGER"),
+        ("external_url", "TEXT"),
+        ("attribution", "TEXT"),
+        ("replay_gain_db", "INTEGER"),
+        ("artwork_kind", "INTEGER"),
+        ("artwork_uri", "TEXT"),
+    ];
+
+    for &(col_name, col_type) in EXTRA_COLUMNS {
+        if !existing.contains(col_name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE tracks ADD COLUMN {col_name} {col_type};"
+            ))?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tracks_scope_rowid
+             ON tracks (provider_id, account_id);",
+    )?;
+    Ok(())
+}
+
+/// Returns `true` iff every single row in `tracks` belongs strictly to `(provider_str, account_str)`,
+/// verified in O(log N) via the first and last entries of `idx_tracks_scope_rowid`.
+fn is_single_scope_table(
+    conn: &Connection,
+    provider_str: &str,
+    account_str: &str,
+) -> StorageResult<bool> {
+    let min_scope: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT provider_id, account_id
+             FROM tracks
+             ORDER BY provider_id ASC, account_id ASC
+             LIMIT 1",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((min_p, min_a)) = min_scope else {
+        return Ok(true);
+    };
+    if min_p != provider_str || min_a != account_str {
+        return Ok(false);
+    }
+
+    let max_scope: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT provider_id, account_id
+             FROM tracks
+             ORDER BY provider_id DESC, account_id DESC
+             LIMIT 1",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(matches!(max_scope, Some((max_p, max_a)) if max_p == provider_str && max_a == account_str))
+}
+
+fn encode_artwork_ref(artwork: &ArtworkRef) -> (Option<i64>, Option<&str>) {
+    match artwork {
+        ArtworkRef::None => (None, None),
+        ArtworkRef::LocalPath(p) => (Some(1), Some(p.as_str())),
+        ArtworkRef::RemoteHttps(u) => (Some(2), Some(u.as_str())),
+    }
+}
+
+fn decode_artwork_ref(kind: Option<i64>, uri: Option<String>) -> ArtworkRef {
+    match (kind, uri) {
+        (Some(1), Some(p)) => ArtworkRef::LocalPath(p),
+        (Some(2), Some(u)) => ArtworkRef::RemoteHttps(u),
+        _ => ArtworkRef::None,
+    }
+}
+
+fn hydrate_track_from_columns(
+    r: &Row<'_>,
+    provider: ProviderId,
+    account: &AccountId,
+) -> rusqlite::Result<Track> {
+    let opaque_id: String = r.get(0)?;
+    let title: String = r.get(1)?;
+    let artist: String = r.get(2)?;
+    let album: String = r.get(3)?;
+    let album_artist: Option<String> = r.get(4)?;
+    let duration_ms_i64: i64 = r.get(5)?;
+    let track_number: Option<i64> = r.get(6)?;
+    let disc_number: Option<i64> = r.get(7)?;
+    let year: Option<i64> = r.get(8)?;
+    let genre: Option<String> = r.get(9)?;
+    let codec: Option<String> = r.get(10)?;
+    let sample_rate_hz: Option<i64> = r.get(11)?;
+    let bitrate_kbps: Option<i64> = r.get(12)?;
+    let external_url: Option<String> = r.get(13)?;
+    let attribution: Option<String> = r.get(14)?;
+    let replay_gain_db: Option<i64> = r.get(15)?;
+    let artwork_kind: Option<i64> = r.get(16)?;
+    let artwork_uri: Option<String> = r.get(17)?;
+
+    Ok(Track {
+        id: TrackRef {
+            provider,
+            account_scope: account.clone(),
+            opaque_id,
+        },
+        title,
+        artist,
+        album,
+        album_artist,
+        track_number: track_number.and_then(|v| u32::try_from(v).ok()),
+        disc_number: disc_number.and_then(|v| u32::try_from(v).ok()),
+        duration_ms: u64::try_from(duration_ms_i64.max(0)).unwrap_or(0),
+        year: year.and_then(|v| u32::try_from(v).ok()),
+        genre,
+        artwork: decode_artwork_ref(artwork_kind, artwork_uri),
+        codec,
+        sample_rate_hz: sample_rate_hz.and_then(|v| u32::try_from(v).ok()),
+        bitrate_kbps: bitrate_kbps.and_then(|v| u32::try_from(v).ok()),
+        external_url,
+        attribution,
+        replay_gain_db: replay_gain_db.and_then(|v| i32::try_from(v).ok()),
+    })
+}
+
+/// Builds a safe FTS5 query string for `tracks_fts` (trigram tokenizer).
+///
+/// - Multi-word queries where every whitespace-separated token has `>= 3` characters are
+///   escaped as space-separated FTS5 literals (`"tok1" "tok2"`) so cross-column terms
+///   (e.g. `"alpine nocturne"` spanning title + artist) match accurately.
+/// - Queries containing a short token (`< 3` chars, e.g. `"vol. 1"`) are escaped as a
+///   single contiguous phrase (`"vol. 1"`) so FTS5 trigram indexes the exact substring.
+fn build_fts5_query(trimmed: &str) -> String {
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() > 1 && tokens.iter().all(|t| t.chars().count() >= 3) {
+        let mut out = String::with_capacity(trimmed.len() + tokens.len() * 3);
+        for (i, tok) in tokens.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&escape_fts5_phrase(tok));
+        }
+        out
+    } else {
+        escape_fts5_phrase(trimmed)
     }
 }
 

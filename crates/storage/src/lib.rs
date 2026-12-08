@@ -820,4 +820,203 @@ mod tests {
             .execute_sql_for_test("INSERT INTO tracks_fts(tracks_fts) VALUES ('integrity-check');")
             .expect("fts5 integrity-check must succeed");
     }
+
+    #[test]
+    fn low_memory_pragmas_and_columnar_sliding_window_deep_pagination_zero_mismatch() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let db_path = dir.path().join("columnar_window.db");
+        let storage = Storage::open(&db_path).expect("open disk storage");
+        storage
+            .apply_low_memory_pragmas()
+            .expect("apply low-memory pragmas");
+
+        let local_acc = AccountId::local_default();
+        let other_acc = AccountId("other-user".to_string());
+
+        // Insert a rich track exercising EVERY single field (including ArtworkRef variants,
+        // external_url, attribution, album_artist, replay_gain_db) to verify zero data mismatch.
+        let rich_tracks = vec![
+            Track {
+                id: TrackRef::new(ProviderId::Local, local_acc.clone(), "rich-0"),
+                title: "Café Nocturne".to_string(),
+                artist: "Björk Consort".to_string(),
+                album: "Zürich Überwald Sessions".to_string(),
+                album_artist: Some("Björk Ensemble".to_string()),
+                track_number: Some(3),
+                disc_number: Some(2),
+                duration_ms: 245_678,
+                year: Some(2024),
+                genre: Some("Electronic".to_string()),
+                artwork: ArtworkRef::LocalPath("/music/covers/cafe.jpg".to_string()),
+                codec: Some("FLAC".to_string()),
+                sample_rate_hz: Some(96_000),
+                bitrate_kbps: Some(2_400),
+                external_url: Some("https://example.org/tracks/rich-0".to_string()),
+                attribution: Some("CC-BY-4.0".to_string()),
+                replay_gain_db: Some(-6),
+            },
+            Track {
+                id: TrackRef::new(ProviderId::Local, local_acc.clone(), "rich-1"),
+                title: "日本語の信号 (Naïve)".to_string(),
+                artist: "Alpine Drift".to_string(),
+                album: "Sketches Vol. 1".to_string(),
+                album_artist: None,
+                track_number: Some(7),
+                disc_number: None,
+                duration_ms: 198_000,
+                year: Some(2026),
+                genre: Some("Ambient".to_string()),
+                artwork: ArtworkRef::RemoteHttps("https://cdn.example.org/art.webp".to_string()),
+                codec: Some("OPUS".to_string()),
+                sample_rate_hz: Some(48_000),
+                bitrate_kbps: Some(192),
+                external_url: None,
+                attribution: None,
+                replay_gain_db: Some(2),
+            },
+        ];
+        storage
+            .upsert_tracks(&rich_tracks)
+            .expect("upsert rich tracks");
+
+        // Insert 4,096 more tracks in 1,024-row batches so keyset anchors span 4+ buckets.
+        const BULK_EXTRA: usize = 4_096;
+        let mut batch = Vec::with_capacity(1_024);
+        for i in 0..BULK_EXTRA {
+            let artist = if i % 64 == 7 {
+                "Soloist007".to_string()
+            } else {
+                format!("Artist {:03}", i % 200)
+            };
+            let mut tr = make_track(
+                ProviderId::Local,
+                &local_acc,
+                &format!("win-{i:05}"),
+                &format!("Window Track {i:05}"),
+                &artist,
+                &format!("Album {:03} Vol. {}", i % 300, (i % 12) + 1),
+            );
+            tr.track_number = Some((i % 20 + 1) as u32);
+            tr.disc_number = Some((i % 3 + 1) as u32);
+            tr.year = Some(1980 + (i % 46) as u32);
+            tr.duration_ms = 120_000 + (i as u64) * 10;
+            batch.push(tr);
+            if batch.len() == 1_024 {
+                storage.upsert_tracks(&batch).expect("upsert 1k batch");
+                batch.clear();
+            }
+        }
+        assert!(batch.is_empty());
+
+        // Add cross-account decoys with identical Unicode tokens to prove isolation!
+        let decoy = make_track(
+            ProviderId::Subsonic,
+            &other_acc,
+            "decoy-cafe",
+            "Café Nocturne Decoy",
+            "Björk Decoy",
+            "Zürich Decoy",
+        );
+        storage.upsert_tracks(&[decoy]).expect("upsert decoy");
+
+        let total = storage
+            .count_tracks(ProviderId::Local, &local_acc)
+            .expect("count local");
+        assert_eq!(total, BULK_EXTRA + 2);
+
+        // 1. Exact field-by-field fidelity for page 0 (zero JSON deserialize!).
+        let head = storage
+            .load_track_window(ProviderId::Local, &local_acc, 0, 4)
+            .expect("load window 0..4");
+        assert_eq!(head.len(), 4);
+        assert_eq!(head[0], rich_tracks[0]);
+        assert_eq!(head[1], rich_tracks[1]);
+        assert_eq!(head[2].id.opaque_id, "win-00000");
+        assert_eq!(head[3].id.opaque_id, "win-00001");
+
+        // 2. Deep offset jumps + random jumps + deterministic ordering across keyset buckets.
+        let deep_mid = storage
+            .load_track_window(ProviderId::Local, &local_acc, 2_050, 128)
+            .expect("deep mid window");
+        assert_eq!(deep_mid.len(), 128);
+        assert_eq!(deep_mid[0].id.opaque_id, "win-02048");
+        assert_eq!(deep_mid[127].id.opaque_id, "win-02175");
+
+        let deep_tail = storage
+            .load_track_window(ProviderId::Local, &local_acc, 4_048, 128)
+            .expect("deep tail window");
+        assert_eq!(deep_tail.len(), 50);
+        assert_eq!(deep_tail[0].id.opaque_id, "win-04046");
+        assert_eq!(deep_tail[49].id.opaque_id, "win-04095");
+
+        // Repeat jump back to mid is 100% deterministic.
+        let deep_mid_repeat = storage
+            .load_track_window(ProviderId::Local, &local_acc, 2_050, 128)
+            .expect("repeat deep mid window");
+        assert_eq!(deep_mid, deep_mid_repeat);
+
+        // Past-end offset returns empty cleanly.
+        assert!(storage
+            .load_track_window(ProviderId::Local, &local_acc, 50_000, 128)
+            .expect("past end window")
+            .is_empty());
+
+        // 3. Unicode / diacritic / CJK / cross-column / short-query FTS5 search + count parity.
+        for (query, expected_id) in [
+            ("café", "rich-0"),
+            ("CAFÉ", "rich-0"),
+            ("zürich", "rich-0"),
+            ("überwald", "rich-0"),
+            ("björk zürich", "rich-0"),
+            ("日本語", "rich-1"),
+            ("naïve", "rich-1"),
+        ] {
+            let cnt = storage
+                .count_search_tracks(ProviderId::Local, &local_acc, query)
+                .unwrap_or_else(|e| panic!("count_search_tracks({query}) failed: {e}"));
+            let hits = storage
+                .search_track_window(ProviderId::Local, &local_acc, query, 0, 32)
+                .unwrap_or_else(|e| panic!("search_track_window({query}) failed: {e}"));
+            assert_eq!(cnt, 1, "expected exactly 1 isolated hit for query '{query}'");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id.opaque_id, expected_id);
+        }
+
+        // Paginated search window over multi-page result set ("Soloist007" matches 64 rows).
+        let artist_cnt = storage
+            .count_search_tracks(ProviderId::Local, &local_acc, "Soloist007")
+            .expect("count Soloist007");
+        assert_eq!(artist_cnt, 64);
+        let p0 = storage
+            .search_track_window(ProviderId::Local, &local_acc, "Soloist007", 0, 25)
+            .expect("search page 0");
+        let p1 = storage
+            .search_track_window(ProviderId::Local, &local_acc, "Soloist007", 25, 25)
+            .expect("search page 1");
+        let p2 = storage
+            .search_track_window(ProviderId::Local, &local_acc, "Soloist007", 50, 25)
+            .expect("search page 2");
+        assert_eq!(p0.len() + p1.len() + p2.len(), artist_cnt);
+        assert_eq!(p0[0].id.opaque_id, "win-00007");
+        assert_eq!(p2.last().unwrap().id.opaque_id, "win-04039");
+
+        // Purge decoy account -> single-scope FTS5 fast path engages and returns identical results!
+        storage
+            .purge_provider_account(ProviderId::Subsonic, &other_acc)
+            .expect("purge decoy");
+        assert_eq!(
+            storage
+                .count_search_tracks(ProviderId::Local, &local_acc, "café")
+                .expect("single-scope count"),
+            1
+        );
+        let single_scope_hits = storage
+            .search_track_window(ProviderId::Local, &local_acc, "café", 0, 10)
+            .expect("single-scope search");
+        assert_eq!(single_scope_hits, vec![rich_tracks[0].clone()]);
+
+        storage
+            .checkpoint_and_shrink()
+            .expect("checkpoint_and_shrink");
+    }
 }

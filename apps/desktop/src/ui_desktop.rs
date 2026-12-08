@@ -983,15 +983,15 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 }
                 vspace(ui, 6.0);
 
-                // Favorites quick item (zero-clone track count)
-                let tracks = app.workspace_tracks_arc();
-                if !tracks.is_empty() {
+                // Favorites quick item (zero-clone track count, supports SQLite-paged 100k libraries)
+                let total_ws_tracks = app.workspace_track_count();
+                if total_ws_tracks > 0 {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
                     resp.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
                             true,
-                            format!("Favoriten, {} Titel", tracks.len()),
+                            format!("Favoriten, {total_ws_tracks} Titel"),
                         )
                     });
                     if resp.hovered() {
@@ -1015,7 +1015,7 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                         ui.painter(),
                         pos2(ar.right() + 10.0, r.top() + 32.0),
                         w - 78.0,
-                        &format!("{} Titel", tracks.len()),
+                        &format!("{total_ws_tracks} Titel"),
                         font_regular(12.0),
                         p.text_secondary,
                     );
@@ -1023,7 +1023,12 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                         paint_focus_ring(ui.painter(), r.shrink2(vec2(6.0, 2.0)), 6, p.focus_ring);
                     }
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        app.play_from_arc(Arc::clone(&tracks), 0);
+                        if app.is_local_paged() {
+                            app.play_paged_local_row(0, false);
+                        } else {
+                            let tracks = app.workspace_tracks_arc();
+                            app.play_from_arc(tracks, 0);
+                        }
                     }
                 }
 
@@ -1474,8 +1479,7 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 render_desktop_provider_banner(app, ui, p, w);
-                                let tracks = app.workspace_tracks_arc();
-                                if !tracks.is_empty() {
+                                if app.workspace_track_count() > 0 {
                                     render_desktop_tracks_carousel(
                                         app,
                                         ui,
@@ -1694,18 +1698,33 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                     match app.classic_sub_tab {
                         ClassicSubTab::Tracks => {
                             render_desktop_provider_banner(app, ui, p, w);
-                            let tracks = app.workspace_tracks_arc();
-                            if !tracks.is_empty() {
-                                render_virtualized_tracks_table(
-                                    app,
-                                    ui,
-                                    ctx,
-                                    p,
-                                    w,
-                                    tracks,
-                                    true,
-                                    "cl_tracks_virt",
-                                );
+                            if app.is_local_paged() {
+                                if app.local_track_count() > 0 {
+                                    render_paged_local_tracks_table(
+                                        app,
+                                        ui,
+                                        ctx,
+                                        p,
+                                        w,
+                                        false,
+                                        true,
+                                        "cl_tracks_virt",
+                                    );
+                                }
+                            } else {
+                                let tracks = app.workspace_tracks_arc();
+                                if !tracks.is_empty() {
+                                    render_virtualized_tracks_table(
+                                        app,
+                                        ui,
+                                        ctx,
+                                        p,
+                                        w,
+                                        tracks,
+                                        true,
+                                        "cl_tracks_virt",
+                                    );
+                                }
                             }
                         }
                         ClassicSubTab::Playlists => {
@@ -2071,7 +2090,7 @@ fn render_desktop_provider_banner(
             vspace(ui, 14.0);
         }
 
-        ActiveWorkspace::LocalAndRadio if app.local_tracks.is_empty() => {
+        ActiveWorkspace::LocalAndRadio if app.local_track_count() == 0 => {
             ui.horizontal(|ui| {
                 ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
                 if small_pill_button(
@@ -2209,8 +2228,8 @@ fn render_desktop_tracks_carousel(
     heading: &str,
     radius: u8,
 ) {
-    let tracks = app.workspace_tracks_arc();
-    if tracks.is_empty() {
+    let total_count = app.workspace_track_count();
+    if total_count == 0 {
         return;
     }
 
@@ -2224,7 +2243,7 @@ fn render_desktop_tracks_carousel(
         ui.allocate_exact_size(vec2(12.0, 1.0), Sense::hover());
         if small_pill_button(
             ui,
-            &format!("Alle {} anzeigen", tracks.len()),
+            &format!("Alle {total_count} anzeigen"),
             p.surface_2,
             p.text_secondary,
             Some(Stroke::new(1.0_f32, p.border)),
@@ -2236,6 +2255,76 @@ fn render_desktop_tracks_carousel(
         }
     });
     vspace(ui, 10.0);
+
+    if app.is_local_paged() {
+        let mut clicked_idx = None;
+        ScrollArea::horizontal()
+            .id_salt(("d_tr_car", app.workspace as u8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
+                    for idx in 0..total_count.min(20) {
+                        let clicked = app
+                            .with_paged_local_row(idx, false, ctx, |track, active, art| {
+                                let cw = 160.0;
+                                let ch = 212.0;
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(cw, ch), Sense::click());
+                                resp.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        WidgetType::Button,
+                                        true,
+                                        format!("{} — {}", track.title, track.artist),
+                                    )
+                                });
+                                if ui.is_rect_visible(r) {
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            r.expand(5.0),
+                                            CornerRadius::same(8),
+                                            p.surface_2,
+                                        );
+                                    }
+                                    let ar = Rect::from_min_size(r.left_top(), vec2(cw, cw));
+                                    paint_cover_art(ui.painter(), ar, radius, art, &track.title);
+                                    paint_single_line_ellipsis(
+                                        ui.painter(),
+                                        pos2(r.left(), ar.bottom() + 8.0),
+                                        cw,
+                                        &track.title,
+                                        font_semibold(13.5),
+                                        if active { p.accent_text } else { p.text_primary },
+                                    );
+                                    paint_single_line_ellipsis(
+                                        ui.painter(),
+                                        pos2(r.left(), ar.bottom() + 27.0),
+                                        cw,
+                                        &track.artist,
+                                        font_regular(12.0),
+                                        p.text_secondary,
+                                    );
+                                    if resp.has_focus() {
+                                        paint_focus_ring(ui.painter(), r, radius, p.focus_ring);
+                                    }
+                                }
+                                resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                            })
+                            .unwrap_or(false);
+                        if clicked {
+                            clicked_idx = Some(idx);
+                        }
+                        ui.allocate_exact_size(vec2(14.0, 1.0), Sense::hover());
+                    }
+                });
+            });
+        if let Some(idx) = clicked_idx {
+            app.play_paged_local_row(idx, false);
+        }
+        vspace(ui, 20.0);
+        return;
+    }
+
+    let tracks = app.workspace_tracks_arc();
     ScrollArea::horizontal()
         .id_salt(("d_tr_car", app.workspace as u8))
         .show(ui, |ui| {
@@ -2364,15 +2453,15 @@ fn render_desktop_library_view(
     p: LookPalette,
     w: f32,
 ) {
-    let tracks = app.workspace_tracks_arc();
+    let total_count = app.workspace_track_count();
     ui.horizontal(|ui| {
         ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
         ui.label(
-            egui::RichText::new(format!("Bibliothek ({} Titel)", tracks.len()))
+            egui::RichText::new(format!("Bibliothek ({total_count} Titel)"))
                 .font(font_bold(22.0))
                 .color(p.text_primary),
         );
-        if !tracks.is_empty() {
+        if total_count > 0 {
             ui.allocate_exact_size(vec2(14.0, 1.0), Sense::hover());
             if small_pill_button(
                 ui,
@@ -2390,7 +2479,7 @@ fn render_desktop_library_view(
     });
     vspace(ui, 10.0);
     render_desktop_provider_banner(app, ui, p, w);
-    if tracks.is_empty() {
+    if total_count == 0 {
         ui.horizontal(|ui| {
             ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
             ui.label(
@@ -2399,7 +2488,19 @@ fn render_desktop_library_view(
                     .color(p.text_secondary),
             );
         });
+    } else if app.is_local_paged() {
+        render_paged_local_tracks_table(
+            app,
+            ui,
+            ctx,
+            p,
+            w,
+            false,
+            app.layout == LayoutMode::Classic,
+            "d_library_virt",
+        );
     } else {
+        let tracks = app.workspace_tracks_arc();
         render_virtualized_tracks_table(
             app,
             ui,
@@ -2581,6 +2682,54 @@ fn render_virtualized_indexed_tracks_table(
     }
 }
 
+/// Virtualized O(visible) track table backed by SQLite sliding-window `PagedLocalLibrary`
+/// (<= 512 cached `Track` rows in RAM; zero 100k `Vec<Track>`, zero per-row `Track` clones!).
+#[allow(clippy::too_many_arguments)]
+fn render_paged_local_tracks_table(
+    app: &mut NativeMusicPlayerApp,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    p: LookPalette,
+    w: f32,
+    filtered: bool,
+    dense: bool,
+    id_salt: &str,
+) {
+    let total_rows = if filtered {
+        app.paged_local_search_count()
+    } else {
+        app.local_track_count()
+    };
+    let row_h = if dense { 44.0 } else { 54.0 };
+    let art_s = if dense { 32.0 } else { 40.0 };
+    let mut clicked_idx = None;
+
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false]);
+    if let Some(target_row) = app.pending_local_scroll_row.take() {
+        let clamped = target_row.min(total_rows.saturating_sub(1));
+        scroll = scroll.vertical_scroll_offset(clamped as f32 * row_h);
+    }
+
+    scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+        for idx in row_range {
+            let clicked = app
+                .with_paged_local_row(idx, filtered, ctx, |track, active, art| {
+                    paint_track_row_parts(ui, p, w, idx, track, active, art, row_h, art_s, dense)
+                })
+                .unwrap_or(false);
+            if clicked {
+                clicked_idx = Some(idx);
+            }
+        }
+    });
+
+    if let Some(idx) = clicked_idx {
+        app.play_paged_local_row(idx, filtered);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_track_row(
     app: &mut NativeMusicPlayerApp,
@@ -2590,6 +2739,36 @@ fn paint_track_row(
     w: f32,
     display_idx: usize,
     track: &Track,
+    row_h: f32,
+    art_s: f32,
+    dense: bool,
+) -> bool {
+    let active = app.is_track_active(track);
+    let cover = track_artwork_url(track);
+    let art = app.resolve_artwork(track.id.provider, cover, ctx);
+    paint_track_row_parts(
+        ui,
+        p,
+        w,
+        display_idx,
+        track,
+        active,
+        art.as_ref(),
+        row_h,
+        art_s,
+        dense,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_track_row_parts(
+    ui: &mut Ui,
+    p: LookPalette,
+    w: f32,
+    display_idx: usize,
+    track: &Track,
+    active: bool,
+    art: Option<&crate::artwork::ResolvedArt>,
     row_h: f32,
     art_s: f32,
     dense: bool,
@@ -2604,7 +2783,6 @@ fn paint_track_row(
     });
 
     if ui.is_rect_visible(r) {
-        let active = app.is_track_active(track);
         if active {
             ui.painter().rect_filled(
                 r.shrink2(vec2(12.0, 1.0)),
@@ -2630,9 +2808,7 @@ fn paint_track_row(
             pos2(r.left() + 62.0, r.center().y - art_s * 0.5),
             vec2(art_s, art_s),
         );
-        let cover = track_artwork_url(track);
-        let art = app.resolve_artwork(track.id.provider, cover, ctx);
-        paint_cover_art(ui.painter(), ar, 4, art.as_ref(), &track.title);
+        paint_cover_art(ui.painter(), ar, 4, art, &track.title);
 
         let tx = ar.right() + 12.0;
         let tw = (r.right() - tx - 148.0).max(100.0);
@@ -2703,7 +2879,13 @@ fn render_desktop_search_view(
     w: f32,
 ) {
     let remote = app.remote_search_results_arc();
-    let indices = if remote.is_none() {
+    let use_paged_local = remote.is_none() && app.is_local_paged();
+    let paged_hits = if use_paged_local {
+        Some(app.paged_local_search_count())
+    } else {
+        None
+    };
+    let indices = if remote.is_none() && !use_paged_local {
         Some(app.filtered_workspace_indices())
     } else {
         None
@@ -2711,6 +2893,7 @@ fn render_desktop_search_view(
     let hit_count = remote
         .as_ref()
         .map(|r| r.len())
+        .or(paged_hits)
         .or_else(|| indices.as_ref().map(|i| i.len()))
         .unwrap_or(0);
 
@@ -2746,6 +2929,30 @@ fn render_desktop_search_view(
             app.layout == LayoutMode::Classic,
             "d_search_remote_virt",
         );
+    } else if use_paged_local {
+        if hit_count > 0 {
+            render_paged_local_tracks_table(
+                app,
+                ui,
+                ctx,
+                p,
+                w,
+                true,
+                app.layout == LayoutMode::Classic,
+                "d_search_local_virt",
+            );
+        } else if !app.search_query.trim().is_empty() {
+            ui.horizontal(|ui| {
+                ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
+                ui.label(
+                    egui::RichText::new(format!("Keine Treffer für „{}“.", app.search_query.trim()))
+                        .font(font_regular(14.0))
+                        .color(p.text_secondary),
+                );
+            });
+        } else {
+            render_desktop_provider_banner(app, ui, p, w);
+        }
     } else if let Some(idx_arc) = indices {
         if !idx_arc.is_empty() {
             let source = app.workspace_tracks_arc();
@@ -3936,7 +4143,8 @@ fn render_profile_modal(
                 }
             }
 
-            let loc_sub = format!("{} Titel auf diesem PC", app.local_tracks.len());
+            let loc_count = app.local_track_count();
+            let loc_sub = format!("{loc_count} Titel auf diesem PC");
             if let Some(DesktopAcctAction::Connect | DesktopAcctAction::Sync) = render_d_acct_row(
                 ui,
                 w,
@@ -3944,7 +4152,7 @@ fn render_profile_modal(
                 "Lokale Musik",
                 &loc_sub,
                 accent_for_layout(LayoutMode::Classic),
-                !app.local_tracks.is_empty(),
+                loc_count > 0,
             ) {
                 app.scan_local_music();
             }
@@ -4283,7 +4491,7 @@ fn render_settings_modal(
                         }
                         ui.allocate_exact_size(vec2(10.0, 1.0), Sense::hover());
                         ui.label(
-                            egui::RichText::new(format!("{} lokale Titel", app.local_tracks.len()))
+                            egui::RichText::new(format!("{} lokale Titel", app.local_track_count()))
                                 .font(font_mono(12.0))
                                 .color(p.text_secondary),
                         );

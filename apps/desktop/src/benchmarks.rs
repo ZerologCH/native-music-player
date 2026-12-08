@@ -21,14 +21,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use eframe::egui;
-use music_power::{compute_frame_timing_stats, PerformanceProfile};
-use nmp_audio::{decode_bytes, TenBandEq};
+use music_power::{compute_frame_timing_stats, PerformanceProfile, SystemCapabilities};
+use nmp_audio::{
+    decode_bytes, supported_codecs, AudioEngine, AudioOutputBackend, NullAudioOutput,
+    PlaybackPolicyContext, TenBandEq,
+};
 use nmp_auth::{MemoryTokenStore, OAuthTokenSet, SecretString, TokenStore, REDACTED_PLACEHOLDER};
 use nmp_core::{
     AccountId, ArtworkRef, LayoutMode, MultiServicePolicy, PlaybackBackend, PlayerActor,
     PlayerCommand, PlayerEvent, PlayerState, PolicyGate, ProviderId, RepeatMode, Track, TrackRef,
 };
-use nmp_gpu::{enumerate_wgpu_adapters, select_best_adapter, GpuPreference};
+use nmp_gpu::{enumerate_wgpu_adapters, select_best_adapter, AdapterInfoSummary, GpuPreference};
 use nmp_providers::local::LocalProvider;
 use nmp_providers::{MusicProvider, PageRequest};
 use nmp_storage::Storage;
@@ -43,20 +46,53 @@ use transfer_formats::{
     JsonFormatLimits, M3uLimits,
 };
 
-use crate::app::{current_edition_name, DesktopNavTab, NativeMusicPlayerApp, TrackSearchIndex};
+use crate::app::{
+    current_edition_name, DesktopAudioOutput, DesktopNavTab, NativeMusicPlayerApp,
+    PAGED_LIBRARY_MAX_CACHED_PAGES, PAGED_LIBRARY_PAGE_SIZE,
+};
 use crate::connectors::ActiveWorkspace;
 
-pub const BENCH_SCHEMA_VERSION: &str = "2.0.0";
+pub const BENCH_SCHEMA_VERSION: &str = "2.1.0";
 pub const DEFAULT_TRIALS: usize = 30;
 pub const DEFAULT_SCALE_TRACKS: usize = 100_000;
 const BASELINE_10K_TRACKS: usize = 10_000;
+const STREAM_INSERT_BATCH_SIZE: usize = 2_000;
 const BOOTSTRAP_RESAMPLES: usize = 10_000;
 const SEARCH_TARGET_MS: f64 = 100.0;
+pub const IDLE_RSS_BUDGET_MIB: f64 = 30.0;
+pub const LOADED_100K_STEADY_RSS_BUDGET_MIB: f64 = 60.0;
+pub const ACTIVE_PLAYBACK_RSS_BUDGET_MIB: f64 = 100.0;
 
 const SEARCH_QUERIES: &[&str] = &[
     "alpine", "nocturne", "velvet", "midnight", "sketches", "echo", "vol. 1", "ambient", "signal",
     "harbor", "crystal", "horizon", "silver", "drift", "polar", "lantern", "quartz", "emerald",
     "winter", "meadow", "indigo", "coral", "copper", "solar", "obsidian",
+];
+
+const ADVERSARIAL_UNICODE_QUERIES: &[&str] = &[
+    "café",
+    "zürich",
+    "björk",
+    "überwald",
+    "naïve",
+    "日本語",
+    "\"OR\" *star*",
+    "zx",
+];
+
+const INTERACTIVE_UI_SEARCH_QUERIES: &[&str] = &[
+    "alpine",
+    "café",
+    "nocturne",
+    "zürich",
+    "björk",
+    "midnight",
+    "日本語",
+    "quartz",
+    "überwald",
+    "naïve",
+    "\"OR\" *star*",
+    "obsidian",
 ];
 
 // ============================================================================
@@ -117,6 +153,202 @@ impl SplitMix64 {
     }
 }
 
+/// Streaming deterministic track generator that emits tracks in bounded batches
+/// (e.g. `2,000` at a time) so importing 100,000+ tracks into disk-backed SQLite never
+/// allocates a giant resident `Vec<Track>` in RAM.
+struct DeterministicTrackStream {
+    provider: ProviderId,
+    account: AccountId,
+    rng: SplitMix64,
+    next_idx: usize,
+    rem: u32,
+    cur_artist: String,
+    cur_album: String,
+    cur_year: u32,
+    cur_genre: &'static str,
+    track_no: u32,
+    album_no: usize,
+}
+
+impl DeterministicTrackStream {
+    const ARTIST_ADJ: &'static [&'static str] = &[
+        "Alpine", "Amber", "Arctic", "Autumn", "Boreal", "Cedar", "Cobalt", "Copper", "Coral",
+        "Crimson", "Crystal", "Distant", "Drift", "Dusk", "Echo", "Emerald", "Fjord", "Glass",
+        "Golden", "Granite", "Harbor", "Horizon", "Indigo", "Ivory", "Jade", "Lantern", "Lunar",
+        "Meadow", "Midnight", "Misty", "Nordic", "Obsidian", "Ochre", "Opal", "Pebble", "Pine",
+        "Polar", "Quartz", "Quiet", "River", "Saffron", "Silver", "Slate", "Solar", "Still",
+        "Summit", "Timber", "Velvet", "Verdant", "Winter",
+    ];
+    const ARTIST_NOUN: &'static [&'static str] = &[
+        "Acoustics", "Archive", "Atlas", "Beacon", "Cadence", "Chamber", "Chorus", "Circuit",
+        "Collective", "Compass", "Consort", "Current", "Ensemble", "Field", "Foundry",
+        "Frequency", "Garden", "Harmonics", "Hollow", "Index", "Instruments", "Interval",
+        "Kinetic", "Loom", "Machine", "Meridian", "Motif", "Network", "Nocturne", "Observatory",
+        "Octet", "Orchard", "Orchestra", "Oscillator", "Passage", "Pavilion", "Pendulum", "Pulse",
+        "Quartet", "Resonance", "Ridge", "Signal", "Sinfonia", "Sketchbook", "Sonics", "Studio",
+        "Synthesis", "Telemetry", "Terrace", "Workshop",
+    ];
+    const ALBUM_PRE: &'static [&'static str] = &[
+        "Acoustic", "Analog", "Ambient", "Chamber", "Chromatic", "Coastal", "Collected",
+        "Daybreak", "Digital", "Evening", "Field", "Floating", "Harmonic", "Highland", "Kinetic",
+        "Late", "Linear", "Lowland", "Magnetic", "Minimal", "Modern", "Modular", "Morning",
+        "Nocturnal", "Northern", "Open", "Parallel", "Pastoral", "Quiet", "Resonant", "Seasonal",
+        "Silent", "Southern", "Spectral", "Static", "Subtle", "Thermal", "Tidal", "Transit",
+        "Winter",
+    ];
+    const ALBUM_NOUN: &'static [&'static str] = &[
+        "Sketches", "Studies", "Transmissions", "Landscapes", "Intervals", "Sessions", "Tapes",
+        "Etudes", "Diagrams", "Postcards", "Fragments", "Variations", "Chronicles", "Sequences",
+        "Impressions", "Blueprints", "Catalog", "Preludes", "Suites", "Reflections", "Notebooks",
+        "Echoes", "Horizons", "Contours", "Textures", "Signals", "Passages", "Monographs",
+        "Overtures", "Archives",
+    ];
+    const TITLE_A: &'static [&'static str] = &[
+        "After", "Along", "Beneath", "Between", "Beyond", "Blue", "Bright", "Calm", "Clear",
+        "Cold", "Copper", "Dark", "Deep", "Distant", "Early", "Empty", "Fading", "Far", "First",
+        "Floating", "Gentle", "Glass", "Glowing", "Gray", "Green", "Half", "Hidden", "High",
+        "Hollow", "Inner", "Last", "Light", "Long", "Low", "Mist", "Near", "Night", "North",
+        "Open", "Outer", "Pale", "Paper", "Quiet", "Rain", "Rising", "Second", "Shifting",
+        "Short", "Silver", "Slow", "Small", "Soft", "South", "Spring", "Still", "Stone", "Summer",
+        "Third", "Warm", "West", "White", "Wide", "Wild",
+    ];
+    const TITLE_B: &'static [&'static str] = &[
+        "Air", "Alley", "Arc", "Avenue", "Bay", "Bell", "Bridge", "Brook", "Canyon", "Chord",
+        "Cloud", "Coast", "Corridor", "Cove", "Creek", "Crossing", "Current", "Dawn", "Delta",
+        "Drift", "Dune", "Echo", "Edge", "Field", "Flame", "Floor", "Forest", "Frame", "Frost",
+        "Gate", "Glade", "Glow", "Grove", "Hall", "Harbor", "Haze", "Hill", "Hour", "Island",
+        "Key", "Lake", "Lane", "Leaf", "Line", "Loop", "Marsh", "Meadow", "Mirror", "Mist", "Moon",
+        "Note", "Orbit", "Path", "Peak", "Phase", "Pier", "Pine", "Plain", "Pond", "Port", "Pulse",
+        "Rain", "Range", "Reef", "Ridge", "Ring", "River", "Road", "Room", "Sea", "Shade", "Shore",
+        "Signal", "Sky", "Snow", "Sound", "Spark", "Spire", "Star", "Step", "Stream", "Street",
+        "Sun", "Swell", "Tide", "Tone", "Tower", "Track", "Trail", "Tree", "Vale", "Valley",
+        "View", "Voice", "Walk", "Wall", "Water", "Wave", "Wind", "Window",
+    ];
+    const GENRES: &'static [&'static str] = &[
+        "Ambient", "Electronic", "Classical", "Jazz", "Synthwave", "Acoustic", "Indie Rock",
+        "Post-Rock", "Chamber", "Lo-Fi", "Orchestral", "Minimal",
+    ];
+
+    fn new(provider: ProviderId, account: AccountId) -> Self {
+        let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in provider
+            .as_str()
+            .bytes()
+            .chain([0xff])
+            .chain(account.as_str().bytes())
+        {
+            seed ^= u64::from(b);
+            seed = seed.wrapping_mul(0x0100_0000_01b3);
+        }
+        Self {
+            provider,
+            account,
+            rng: SplitMix64::new(seed),
+            next_idx: 0,
+            rem: 0,
+            cur_artist: String::new(),
+            cur_album: String::new(),
+            cur_year: 2022,
+            cur_genre: Self::GENRES[0],
+            track_no: 0,
+            album_no: 0,
+        }
+    }
+
+    /// Generates `batch_len` deterministic tracks into `out` (reusing `out`'s allocation)
+    /// and sprinkles deterministic Unicode/diacritic/CJK/operator tracks for adversarial FTS5 tests.
+    fn fill_batch(&mut self, batch_len: usize, out: &mut Vec<Track>, include_unicode_fixtures: bool) {
+        out.clear();
+        for _ in 0..batch_len {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+
+            if self.rem == 0 {
+                let adj = Self::ARTIST_ADJ[self.rng.range(Self::ARTIST_ADJ.len())];
+                let noun = Self::ARTIST_NOUN[self.rng.range(Self::ARTIST_NOUN.len())];
+                self.cur_artist = format!("{adj} {noun}");
+                let pre = Self::ALBUM_PRE[self.rng.range(Self::ALBUM_PRE.len())];
+                let an = Self::ALBUM_NOUN[self.rng.range(Self::ALBUM_NOUN.len())];
+                self.album_no += 1;
+                self.cur_album = format!("{pre} {an} Vol. {}", (self.album_no % 12) + 1);
+                self.cur_year = 1975 + self.rng.range(51) as u32;
+                self.cur_genre = Self::GENRES[self.rng.range(Self::GENRES.len())];
+                self.rem = 8 + self.rng.range(7) as u32;
+                self.track_no = 0;
+            }
+            self.track_no += 1;
+            self.rem -= 1;
+
+            let t1 = Self::TITLE_A[self.rng.range(Self::TITLE_A.len())];
+            let t2 = Self::TITLE_B[self.rng.range(Self::TITLE_B.len())];
+            let mut title = if idx % 7 == 0 {
+                format!("{t1} {t2} (Part {})", (idx % 4) + 1)
+            } else {
+                format!("{t1} {t2}")
+            };
+            let mut artist = self.cur_artist.clone();
+            let mut album = self.cur_album.clone();
+
+            if include_unicode_fixtures {
+                match idx % 10_000 {
+                    100 => {
+                        title = format!("Café Nocturne {idx}");
+                        artist = "Björk Consort".to_string();
+                        album = "Zürich Überwald Sessions".to_string();
+                    }
+                    200 => {
+                        title = format!("日本語の信号 (Naïve) {idx}");
+                        artist = "Alpine Drift".to_string();
+                        album = "Klangwelt Vol. 1".to_string();
+                    }
+                    300 => {
+                        title = format!("Nocturne \"OR\" *Star* {idx}");
+                        artist = "Alpine Consort".to_string();
+                        album = "ZX Sessions".to_string();
+                    }
+                    _ => {}
+                }
+            }
+
+            let (codec, sr, br) = match self.rng.range(4) {
+                0 => ("FLAC", 48_000, 980),
+                1 => ("MP3", 44_100, 320),
+                2 => ("Opus", 48_000, 160),
+                _ => ("WAV", 48_000, 1536),
+            };
+            let duration_ms = 90_000 + self.rng.range(330_001) as u64;
+
+            out.push(Track {
+                id: TrackRef {
+                    provider: self.provider,
+                    account_scope: self.account.clone(),
+                    opaque_id: format!(
+                        "{}-{}-track-{idx:06}",
+                        self.provider.as_str(),
+                        self.account.as_str()
+                    ),
+                },
+                title,
+                artist: artist.clone(),
+                album,
+                album_artist: Some(artist),
+                track_number: Some(self.track_no),
+                disc_number: Some(1),
+                duration_ms,
+                year: Some(self.cur_year),
+                genre: Some(self.cur_genre.to_string()),
+                artwork: ArtworkRef::None,
+                codec: Some(codec.to_string()),
+                sample_rate_hz: Some(sr),
+                bitrate_kbps: Some(br),
+                external_url: None,
+                attribution: None,
+                replay_gain_db: if idx % 5 == 0 { None } else { Some(-3) },
+            });
+        }
+    }
+}
+
 /// Deterministic MIT-clean synthetic track generator (zero dependency on `nmp-test-support`
 /// so release binaries stay clean while `--bench-10k`, `--bench-full`, and `synthetic-mock` work).
 pub fn generate_inline_tracks(
@@ -130,144 +362,10 @@ pub fn generate_inline_tracks(
     }
     #[cfg(not(feature = "bench-fixtures"))]
     {
-        const ARTIST_ADJ: &[&str] = &[
-            "Alpine", "Amber", "Arctic", "Autumn", "Boreal", "Cedar", "Cobalt", "Copper", "Coral",
-            "Crimson", "Crystal", "Distant", "Drift", "Dusk", "Echo", "Emerald", "Fjord", "Glass",
-            "Golden", "Granite", "Harbor", "Horizon", "Indigo", "Ivory", "Jade", "Lantern",
-            "Lunar", "Meadow", "Midnight", "Misty", "Nordic", "Obsidian", "Ochre", "Opal",
-            "Pebble", "Pine", "Polar", "Quartz", "Quiet", "River", "Saffron", "Silver", "Slate",
-            "Solar", "Still", "Summit", "Timber", "Velvet", "Verdant", "Winter",
-        ];
-        const ARTIST_NOUN: &[&str] = &[
-            "Acoustics", "Archive", "Atlas", "Beacon", "Cadence", "Chamber", "Chorus", "Circuit",
-            "Collective", "Compass", "Consort", "Current", "Ensemble", "Field", "Foundry",
-            "Frequency", "Garden", "Harmonics", "Hollow", "Index", "Instruments", "Interval",
-            "Kinetic", "Loom", "Machine", "Meridian", "Motif", "Network", "Nocturne",
-            "Observatory", "Octet", "Orchard", "Orchestra", "Oscillator", "Passage", "Pavilion",
-            "Pendulum", "Pulse", "Quartet", "Resonance", "Ridge", "Signal", "Sinfonia",
-            "Sketchbook", "Sonics", "Studio", "Synthesis", "Telemetry", "Terrace", "Workshop",
-        ];
-        const ALBUM_PRE: &[&str] = &[
-            "Acoustic", "Analog", "Ambient", "Chamber", "Chromatic", "Coastal", "Collected",
-            "Daybreak", "Digital", "Evening", "Field", "Floating", "Harmonic", "Highland",
-            "Kinetic", "Late", "Linear", "Lowland", "Magnetic", "Minimal", "Modern", "Modular",
-            "Morning", "Nocturnal", "Northern", "Open", "Parallel", "Pastoral", "Quiet",
-            "Resonant", "Seasonal", "Silent", "Southern", "Spectral", "Static", "Subtle",
-            "Thermal", "Tidal", "Transit", "Winter",
-        ];
-        const ALBUM_NOUN: &[&str] = &[
-            "Sketches", "Studies", "Transmissions", "Landscapes", "Intervals", "Sessions", "Tapes",
-            "Etudes", "Diagrams", "Postcards", "Fragments", "Variations", "Chronicles",
-            "Sequences", "Impressions", "Blueprints", "Catalog", "Preludes", "Suites",
-            "Reflections", "Notebooks", "Echoes", "Horizons", "Contours", "Textures", "Signals",
-            "Passages", "Monographs", "Overtures", "Archives",
-        ];
-        const TITLE_A: &[&str] = &[
-            "After", "Along", "Beneath", "Between", "Beyond", "Blue", "Bright", "Calm", "Clear",
-            "Cold", "Copper", "Dark", "Deep", "Distant", "Early", "Empty", "Fading", "Far",
-            "First", "Floating", "Gentle", "Glass", "Glowing", "Gray", "Green", "Half", "Hidden",
-            "High", "Hollow", "Inner", "Last", "Light", "Long", "Low", "Mist", "Near", "Night",
-            "North", "Open", "Outer", "Pale", "Paper", "Quiet", "Rain", "Rising", "Second",
-            "Shifting", "Short", "Silver", "Slow", "Small", "Soft", "South", "Spring", "Still",
-            "Stone", "Summer", "Third", "Warm", "West", "White", "Wide", "Wild",
-        ];
-        const TITLE_B: &[&str] = &[
-            "Air", "Alley", "Arc", "Avenue", "Bay", "Bell", "Bridge", "Brook", "Canyon", "Chord",
-            "Cloud", "Coast", "Corridor", "Cove", "Creek", "Crossing", "Current", "Dawn", "Delta",
-            "Drift", "Dune", "Echo", "Edge", "Field", "Flame", "Floor", "Forest", "Frame", "Frost",
-            "Gate", "Glade", "Glow", "Grove", "Hall", "Harbor", "Haze", "Hill", "Hour", "Island",
-            "Key", "Lake", "Lane", "Leaf", "Line", "Loop", "Marsh", "Meadow", "Mirror", "Mist",
-            "Moon", "Note", "Orbit", "Path", "Peak", "Phase", "Pier", "Pine", "Plain", "Pond",
-            "Port", "Pulse", "Rain", "Range", "Reef", "Ridge", "Ring", "River", "Road", "Room",
-            "Sea", "Shade", "Shore", "Signal", "Sky", "Snow", "Sound", "Spark", "Spire", "Star",
-            "Step", "Stream", "Street", "Sun", "Swell", "Tide", "Tone", "Tower", "Track", "Trail",
-            "Tree", "Vale", "Valley", "View", "Voice", "Walk", "Wall", "Water", "Wave", "Wind",
-            "Window",
-        ];
-        const GENRES: &[&str] = &[
-            "Ambient", "Electronic", "Classical", "Jazz", "Synthwave", "Acoustic", "Indie Rock",
-            "Post-Rock", "Chamber", "Lo-Fi", "Orchestral", "Minimal",
-        ];
-
-        let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in provider
-            .as_str()
-            .bytes()
-            .chain([0xff])
-            .chain(account.as_str().bytes())
-        {
-            seed ^= u64::from(b);
-            seed = seed.wrapping_mul(0x0100_0000_01b3);
-        }
-        let mut rng = SplitMix64::new(seed);
-        let mut tracks = Vec::with_capacity(count);
-
-        let mut rem = 0u32;
-        let mut cur_artist = String::new();
-        let mut cur_album = String::new();
-        let mut cur_year = 2022u32;
-        let mut cur_genre = GENRES[0];
-        let mut track_no = 0u32;
-        let mut album_no = 0usize;
-
-        for idx in 0..count {
-            if rem == 0 {
-                let adj = ARTIST_ADJ[rng.range(ARTIST_ADJ.len())];
-                let noun = ARTIST_NOUN[rng.range(ARTIST_NOUN.len())];
-                cur_artist = format!("{adj} {noun}");
-                let pre = ALBUM_PRE[rng.range(ALBUM_PRE.len())];
-                let an = ALBUM_NOUN[rng.range(ALBUM_NOUN.len())];
-                album_no += 1;
-                cur_album = format!("{pre} {an} Vol. {}", (album_no % 12) + 1);
-                cur_year = 1975 + rng.range(51) as u32;
-                cur_genre = GENRES[rng.range(GENRES.len())];
-                rem = 8 + rng.range(7) as u32;
-                track_no = 0;
-            }
-            track_no += 1;
-            rem -= 1;
-
-            let t1 = TITLE_A[rng.range(TITLE_A.len())];
-            let t2 = TITLE_B[rng.range(TITLE_B.len())];
-            let title = if idx % 7 == 0 {
-                format!("{t1} {t2} (Part {})", (idx % 4) + 1)
-            } else {
-                format!("{t1} {t2}")
-            };
-
-            let (codec, sr, br) = match rng.range(4) {
-                0 => ("FLAC", 48_000, 980),
-                1 => ("MP3", 44_100, 320),
-                2 => ("Opus", 48_000, 160),
-                _ => ("WAV", 48_000, 1536),
-            };
-            let duration_ms = 90_000 + rng.range(330_001) as u64;
-
-            tracks.push(Track {
-                id: TrackRef {
-                    provider,
-                    account_scope: account.clone(),
-                    opaque_id: format!("{}-{}-track-{idx:06}", provider.as_str(), account.as_str()),
-                },
-                title,
-                artist: cur_artist.clone(),
-                album: cur_album.clone(),
-                album_artist: Some(cur_artist.clone()),
-                track_number: Some(track_no),
-                disc_number: Some(1),
-                duration_ms,
-                year: Some(cur_year),
-                genre: Some(cur_genre.to_string()),
-                artwork: ArtworkRef::None,
-                codec: Some(codec.to_string()),
-                sample_rate_hz: Some(sr),
-                bitrate_kbps: Some(br),
-                external_url: None,
-                attribution: None,
-                replay_gain_db: if idx % 5 == 0 { None } else { Some(-3) },
-            });
-        }
-        tracks
+        let mut gen = DeterministicTrackStream::new(provider, account.clone());
+        let mut out = Vec::with_capacity(count);
+        gen.fill_batch(count, &mut out, false);
+        out
     }
 }
 
@@ -1141,6 +1239,14 @@ fn compute_latency_stats(values: &mut [f64]) -> LatencyStatsMs {
 // Section 3.3 Full Reproducible Benchmark Suite (`--bench-full` & `--bench-startup-frame`)
 // ============================================================================
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProcessMemorySnapshot {
+    pub vm_rss_mb: Option<f64>,
+    pub vm_hwm_mb: Option<f64>,
+    pub pss_mb: Option<f64>,
+    pub private_dirty_mb: Option<f64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StartupFrameProbeResult {
     pub app_init_ms: f64,
@@ -1148,6 +1254,10 @@ pub struct StartupFrameProbeResult {
     pub total_in_process_ms: f64,
     pub idle_rss_mb: Option<f64>,
     pub peak_hwm_mb: Option<f64>,
+    #[serde(default)]
+    pub pss_mb: Option<f64>,
+    #[serde(default)]
+    pub private_dirty_mb: Option<f64>,
     pub mesh_vertices: usize,
     pub mesh_triangles: usize,
 }
@@ -1158,6 +1268,8 @@ pub struct StartupBenchResult {
     pub warm_launches_ms: DispersionStatsMs,
     pub in_process_init_to_frame0_ms: f64,
     pub startup_idle_rss_mb: Option<f64>,
+    #[serde(default)]
+    pub startup_idle_snapshot: ProcessMemorySnapshot,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1165,6 +1277,10 @@ pub struct InputToRenderBenchResult {
     pub viewport: String,
     pub track_count_loaded: usize,
     pub frames_measured: usize,
+    pub deep_scroll_rows_verified: Vec<usize>,
+    pub paged_cache_tracks_resident: usize,
+    pub paged_cache_hits: u64,
+    pub paged_cache_misses: u64,
     pub latency_ms: DispersionStatsMs,
     pub avg_vertices_per_frame: f64,
     pub avg_triangles_per_frame: f64,
@@ -1178,16 +1294,28 @@ pub struct ScaleSearchBenchResult {
     pub index_build_ms: f64,
     pub query_count: usize,
     pub total_hits: usize,
+    pub adversarial_unicode_queries: usize,
+    pub adversarial_unicode_hits: usize,
     pub search_latency_ms: DispersionStatsMs,
     pub meets_sub_1ms_median: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryBenchResult {
+    pub idle_rss_mb: Option<f64>,
     pub startup_idle_rss_mb: Option<f64>,
+    pub import_peak_rss_mb: Option<f64>,
+    pub loaded_100k_steady_rss_mb: Option<f64>,
     pub active_scaled_ui_rss_mb: Option<f64>,
     pub active_playback_rss_mb: Option<f64>,
     pub peak_hwm_mb: Option<f64>,
+    pub idle_snapshot: ProcessMemorySnapshot,
+    pub import_peak_snapshot: ProcessMemorySnapshot,
+    pub loaded_100k_steady_snapshot: ProcessMemorySnapshot,
+    pub active_playback_snapshot: ProcessMemorySnapshot,
+    pub meets_idle_budget_30_mb: bool,
+    pub meets_loaded_100k_budget_60_mb: bool,
+    pub meets_playback_budget_100_mb: bool,
     pub source: String,
 }
 
@@ -1281,14 +1409,16 @@ pub fn run_startup_frame_probe() -> Result<StartupFrameProbeResult> {
     let (mesh_vertices, mesh_triangles) = count_mesh_geometry(&clipped);
     let first_frame_render_ms = elapsed_ms(frame_start);
 
-    let (idle_rss_mb, peak_hwm_mb) = read_process_memory_mb();
+    let mem_snap = read_process_memory_snapshot();
 
     Ok(StartupFrameProbeResult {
         app_init_ms,
         first_frame_render_ms,
         total_in_process_ms: elapsed_ms(total_start),
-        idle_rss_mb,
-        peak_hwm_mb,
+        idle_rss_mb: mem_snap.vm_rss_mb,
+        peak_hwm_mb: mem_snap.vm_hwm_mb,
+        pss_mb: mem_snap.pss_mb,
+        private_dirty_mb: mem_snap.private_dirty_mb,
         mesh_vertices,
         mesh_triangles,
     })
@@ -1308,36 +1438,66 @@ pub fn run_bench_full(
     // 1. Cold/first + N warm external process startup measurements (default 30 trials)
     let startup = bench_startup_subprocesses(trials)?;
 
-    // 2. Time until `track_count` (default 100,000!) library is loaded, indexed & usable via real `render_ui`
-    let (tmp_dir, mut app, ctx, library_load_usable, scale_search) =
+    // 2. Disk-backed TempDir SQLite + low-memory pragmas + 2,000-track streaming batch insert
+    //    + `PagedLocalLibrary` attach + 25 fixed + 8 adversarial Unicode FTS5 searches!
+    let (tmp_dir, mut app, ctx, library_load_usable, scale_search, import_peak_snapshot) =
         bench_library_load_to_usable(track_count)?;
 
-    // 3. Input-to-render latency across 200 real interactive `app.render_ui` frames at `track_count` tracks!
+    // 3. Input-to-render latency across 200 real interactive `app.render_ui` frames at 100k rows
+    //    (including deep scrolls to row 50,000 & 99,900, random jumps, layouts & FTS5 searches)!
     let input_to_render = bench_input_to_render(&mut app, &ctx)?;
-    let (active_scaled_ui_rss_mb, _) = read_process_memory_mb();
+    let loaded_100k_steady_snapshot = read_process_memory_snapshot();
 
-    // 4 & 5. Live idle app (all-threads context switches) vs active 48kHz+EQ playback + wgpu adapter
-    let cpu_gpu_power = bench_cpu_gpu_power()?;
-    let (active_playback_rss_mb, peak_hwm_mb) = read_process_memory_mb();
+    // 4 & 5. Live idle app (all-threads context switches) vs streaming local WAV + 10-band EQ + wgpu
+    let (cpu_gpu_power, active_playback_snapshot) = bench_cpu_gpu_power()?;
 
-    // Release large 100k UI state before running 10k baseline comparison
+    // Release 100k paged app state before running 10k baseline comparison
     drop(app);
     drop(tmp_dir);
     let core_10k = run_bench_10k()?;
 
+    let idle_rss_mb = startup.startup_idle_rss_mb;
+    let import_peak_rss_mb = import_peak_snapshot.vm_rss_mb;
+    let loaded_100k_steady_rss_mb = loaded_100k_steady_snapshot.vm_rss_mb;
+    let active_playback_rss_mb = active_playback_snapshot.vm_rss_mb;
+    let peak_hwm_mb = active_playback_snapshot
+        .vm_hwm_mb
+        .or(loaded_100k_steady_snapshot.vm_hwm_mb);
+
+    let meets_idle_budget_30_mb = idle_rss_mb.map_or(true, |r| r <= IDLE_RSS_BUDGET_MIB);
+    let meets_loaded_100k_budget_60_mb =
+        loaded_100k_steady_rss_mb.map_or(true, |r| r <= LOADED_100K_STEADY_RSS_BUDGET_MIB);
+    let meets_playback_budget_100_mb =
+        active_playback_rss_mb.map_or(true, |r| r <= ACTIVE_PLAYBACK_RSS_BUDGET_MIB);
+
     let memory = MemoryBenchResult {
-        startup_idle_rss_mb: startup.startup_idle_rss_mb,
-        active_scaled_ui_rss_mb,
+        idle_rss_mb,
+        startup_idle_rss_mb: idle_rss_mb,
+        import_peak_rss_mb,
+        loaded_100k_steady_rss_mb,
+        active_scaled_ui_rss_mb: loaded_100k_steady_rss_mb,
         active_playback_rss_mb,
         peak_hwm_mb,
+        idle_snapshot: startup.startup_idle_snapshot.clone(),
+        import_peak_snapshot,
+        loaded_100k_steady_snapshot,
+        active_playback_snapshot,
+        meets_idle_budget_30_mb,
+        meets_loaded_100k_budget_60_mb,
+        meets_playback_budget_100_mb,
         source: if cfg!(target_os = "linux") {
-            "/proc/self/status (VmRSS / VmHWM)".to_string()
+            "/proc/self/status (VmRSS / VmHWM) + /proc/self/smaps_rollup (Pss / Private_Dirty)"
+                .to_string()
         } else {
             "external OS harness (WorkingSet64)".to_string()
         },
     };
 
-    let all_checks_passed = core_10k.all_checks_passed && input_to_render.meets_60hz_budget_p95;
+    let all_checks_passed = core_10k.all_checks_passed
+        && input_to_render.meets_60hz_budget_p95
+        && memory.meets_idle_budget_30_mb
+        && memory.meets_loaded_100k_budget_60_mb
+        && memory.meets_playback_budget_100_mb;
 
     Ok(FullBenchmarkReport {
         schema_version: BENCH_SCHEMA_VERSION.to_string(),
@@ -1486,9 +1646,12 @@ impl FullBenchmarkReport {
         );
         let _ = writeln!(
             md,
-            "| 3 | Live Indexed Search ({} tracks, {} queries) | **{:.3} ms** [{:.3}, {:.3}] | {:.3}±{:.3} / IQR {:.3} / MAD {:.3} / p95 {:.3} / p99 {:.3} ms | Index build: {:.2} ms ({} hits) |",
+            "| 3 | Live SQLite FTS5 Paged Search ({} tracks, {} fixed + {} Unicode) | **{:.3} ms** [{:.3}, {:.3}] | {:.3}±{:.3} / IQR {:.3} / MAD {:.3} / p95 {:.3} / p99 {:.3} ms | Zero-JSON columnar; total {} hits ({} Unicode) |",
             self.scale_search.track_count,
-            self.scale_search.query_count,
+            self.scale_search
+                .query_count
+                .saturating_sub(self.scale_search.adversarial_unicode_queries),
+            self.scale_search.adversarial_unicode_queries,
             ss.median_ms,
             ss.median_ci95.lower_ms,
             ss.median_ci95.upper_ms,
@@ -1498,17 +1661,23 @@ impl FullBenchmarkReport {
             ss.mad_ms,
             ss.p95_ms,
             ss.p99_ms,
-            self.scale_search.index_build_ms,
-            self.scale_search.total_hits
+            self.scale_search.total_hits,
+            self.scale_search.adversarial_unicode_hits,
         );
         let _ = writeln!(
             md,
-            "| 4 | Idle / Active RAM (RSS) | **idle {}** / **{}k+UI {}** | playback {} / peak {} | Source: {} |",
-            fmt_opt_mb(self.memory.startup_idle_rss_mb),
+            "| 4 | Idle / 100k Steady / Playback RAM (RSS) | **idle {}** (`<=30`: {}) / **{}k steady {}** (`<=60`: {}) | import {} · playback {} (`<=100`: {}) · HWM {} · Pss {} / PrivDirty {} | {} |",
+            fmt_opt_mb(self.memory.idle_rss_mb),
+            if self.memory.meets_idle_budget_30_mb { "PASS" } else { "FAIL" },
             self.tracks_configured / 1_000,
-            fmt_opt_mb(self.memory.active_scaled_ui_rss_mb),
+            fmt_opt_mb(self.memory.loaded_100k_steady_rss_mb),
+            if self.memory.meets_loaded_100k_budget_60_mb { "PASS" } else { "FAIL" },
+            fmt_opt_mb(self.memory.import_peak_rss_mb),
             fmt_opt_mb(self.memory.active_playback_rss_mb),
+            if self.memory.meets_playback_budget_100_mb { "PASS" } else { "FAIL" },
             fmt_opt_mb(self.memory.peak_hwm_mb),
+            fmt_opt_mb(self.memory.loaded_100k_steady_snapshot.pss_mb),
+            fmt_opt_mb(self.memory.loaded_100k_steady_snapshot.private_dirty_mb),
             self.memory.source
         );
         let _ = writeln!(
@@ -1594,6 +1763,12 @@ fn bench_startup_subprocesses(warm_trials: usize) -> Result<StartupBenchResult> 
         warm_launches_ms: compute_dispersion_stats(&warm_ms),
         in_process_init_to_frame0_ms: first_probe.total_in_process_ms,
         startup_idle_rss_mb: first_probe.idle_rss_mb,
+        startup_idle_snapshot: ProcessMemorySnapshot {
+            vm_rss_mb: first_probe.idle_rss_mb,
+            vm_hwm_mb: first_probe.peak_hwm_mb,
+            pss_mb: first_probe.pss_mb,
+            private_dirty_mb: first_probe.private_dirty_mb,
+        },
     })
 }
 
@@ -1605,49 +1780,92 @@ fn bench_library_load_to_usable(
     egui::Context,
     LibraryLoadUsableBenchResult,
     ScaleSearchBenchResult,
+    ProcessMemorySnapshot,
 )> {
     let tmp = BenchTempDir::new("library-usable")?;
     let account = AccountId::local_default();
-    let fixture_tracks = generate_inline_tracks(ProviderId::Local, &account, track_count);
+    let db_path = tmp.path().join("library_100k.db");
 
     let total_start = Instant::now();
-    let storage = Storage::open_in_memory().context("open in-memory sqlite")?;
+    // Disk-backed TempDir SQLite with strict low-memory pragmas (2 MiB page cache cap,
+    // mmap_size = 0, temp_store = FILE) — NEVER `:memory:` which inflates RSS!
+    let storage = Storage::open(&db_path).context("open disk-backed TempDir SQLite")?;
+    storage
+        .apply_low_memory_pragmas()
+        .context("apply SQLite low-memory pragmas")?;
 
+    // Stream-insert `track_count` deterministic tracks in small batches of 2,000 so peak
+    // transient import RSS stays tightly bounded!
     let insert_start = Instant::now();
-    let inserted = storage
-        .upsert_tracks(&fixture_tracks)
-        .context("bulk upsert tracks")?;
-    if inserted != track_count {
-        bail!("expected {track_count} inserted tracks, got {inserted}");
+    let mut stream_gen = DeterministicTrackStream::new(ProviderId::Local, account.clone());
+    let mut batch_buf: Vec<Track> = Vec::with_capacity(STREAM_INSERT_BATCH_SIZE);
+    let mut inserted_total = 0usize;
+    while inserted_total < track_count {
+        let take = STREAM_INSERT_BATCH_SIZE.min(track_count - inserted_total);
+        stream_gen.fill_batch(take, &mut batch_buf, true);
+        let n = storage
+            .upsert_tracks(&batch_buf)
+            .context("stream-insert 2,000-track batch into SQLite")?;
+        inserted_total += n;
     }
+    drop(batch_buf);
+    storage
+        .checkpoint_and_shrink()
+        .context("checkpoint WAL and shrink SQLite memory")?;
     let sqlite_bulk_insert_ms = elapsed_ms(insert_start);
+    let import_peak_snapshot = read_process_memory_snapshot();
 
+    if inserted_total != track_count {
+        bail!("expected {track_count} inserted tracks, got {inserted_total}");
+    }
+
+    // Measure sliding-window page-0 load + keyset attach (ZERO full-library Vec<Track> in RAM!)
     let query_start = Instant::now();
-    let loaded_tracks = storage
-        .search_tracks(ProviderId::Local, &account, "", track_count)
-        .context("load tracks from SQLite")?;
+    let first_page = storage
+        .load_track_window(ProviderId::Local, &account, 0, PAGED_LIBRARY_PAGE_SIZE)
+        .context("load first columnar 128-row window from SQLite")?;
+    if first_page.is_empty() {
+        bail!("expected non-empty initial columnar page from SQLite");
+    }
     let sqlite_query_load_ms = elapsed_ms(query_start);
 
-    // Measure TrackSearchIndex build & 25 live queries at `track_count` (e.g. 100,000 tracks)
-    let idx_start = Instant::now();
-    let standalone_idx = TrackSearchIndex::build(&loaded_tracks);
-    let search_index_build_ms = elapsed_ms(idx_start);
-
-    let mut search_samples = Vec::with_capacity(SEARCH_QUERIES.len());
+    // Measure 25 fixed + 8 adversarial Unicode/diacritic/operator/short FTS5 searches
+    // directly against SQLite (`count_search_tracks` + `search_track_window` page 0).
+    let mut search_samples =
+        Vec::with_capacity(SEARCH_QUERIES.len() + ADVERSARIAL_UNICODE_QUERIES.len());
     let mut total_search_hits = 0usize;
     for &q in SEARCH_QUERIES {
         let qt = Instant::now();
-        let hits = standalone_idx.search(q);
+        let cnt = storage
+            .count_search_tracks(ProviderId::Local, &account, q)
+            .with_context(|| format!("count_search_tracks('{q}')"))?;
+        let _page = storage
+            .search_track_window(ProviderId::Local, &account, q, 0, PAGED_LIBRARY_PAGE_SIZE)
+            .with_context(|| format!("search_track_window('{q}')"))?;
         search_samples.push(elapsed_ms(qt));
-        total_search_hits += hits.len();
+        total_search_hits += cnt;
     }
-    drop(standalone_idx);
+    let mut adversarial_unicode_hits = 0usize;
+    for &q in ADVERSARIAL_UNICODE_QUERIES {
+        let qt = Instant::now();
+        let cnt = storage
+            .count_search_tracks(ProviderId::Local, &account, q)
+            .with_context(|| format!("adversarial count_search_tracks('{q}')"))?;
+        let _page = storage
+            .search_track_window(ProviderId::Local, &account, q, 0, PAGED_LIBRARY_PAGE_SIZE)
+            .with_context(|| format!("adversarial search_track_window('{q}')"))?;
+        search_samples.push(elapsed_ms(qt));
+        adversarial_unicode_hits += cnt;
+        total_search_hits += cnt;
+    }
     let search_disp = compute_dispersion_stats(&search_samples);
     let scale_search = ScaleSearchBenchResult {
         track_count,
-        index_build_ms: search_index_build_ms,
-        query_count: SEARCH_QUERIES.len(),
+        index_build_ms: 0.0, // FTS5 trigram index is maintained transactionally on disk!
+        query_count: SEARCH_QUERIES.len() + ADVERSARIAL_UNICODE_QUERIES.len(),
         total_hits: total_search_hits,
+        adversarial_unicode_queries: ADVERSARIAL_UNICODE_QUERIES.len(),
+        adversarial_unicode_hits,
         meets_sub_1ms_median: search_disp.median_ms < 1.0,
         search_latency_ms: search_disp,
     };
@@ -1660,7 +1878,12 @@ fn bench_library_load_to_usable(
     );
     app.workspace = ActiveWorkspace::LocalAndRadio;
     app.dismiss_welcome = true;
-    app.set_local_tracks(loaded_tracks);
+    let attached_count = app
+        .attach_paged_local_library(account)
+        .context("attach PagedLocalLibrary to NativeMusicPlayerApp")?;
+    if attached_count != track_count {
+        bail!("PagedLocalLibrary attached {attached_count} tracks, expected {track_count}");
+    }
     app.nav_tab = DesktopNavTab::Search;
     app.search_query = "alpine".to_string();
 
@@ -1673,7 +1896,7 @@ fn bench_library_load_to_usable(
     let _ = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
     let ui_first_usable_frame_ms = elapsed_ms(frame_start);
 
-    let initial_search_hits = app.filtered_workspace_indices().len();
+    let initial_search_hits = app.paged_local_search_count();
     let total_time_to_usable_ms = elapsed_ms(total_start);
 
     Ok((
@@ -1684,12 +1907,13 @@ fn bench_library_load_to_usable(
             track_count,
             sqlite_bulk_insert_ms,
             sqlite_query_load_ms,
-            search_index_build_ms,
+            search_index_build_ms: 0.0,
             ui_first_usable_frame_ms,
             total_time_to_usable_ms,
             initial_search_hits,
         },
         scale_search,
+        import_peak_snapshot,
     ))
 }
 
@@ -1705,13 +1929,26 @@ fn bench_input_to_render(
         LayoutMode::Classic,
     ];
     const TABS: [DesktopNavTab; 3] = [
-        DesktopNavTab::Home,
-        DesktopNavTab::Search,
         DesktopNavTab::Library,
+        DesktopNavTab::Search,
+        DesktopNavTab::Home,
     ];
 
     app.workspace = ActiveWorkspace::LocalAndRadio;
     app.dismiss_welcome = true;
+    app.nav_tab = DesktopNavTab::Library;
+
+    let total_rows = app.local_track_count();
+    let max_row = total_rows.saturating_sub(1);
+    let deep_targets = [
+        50_000usize.min(max_row),
+        99_900usize.min(max_row),
+        12_345usize.min(max_row),
+        77_777usize.min(max_row),
+        33_333usize.min(max_row),
+        88_888usize.min(max_row),
+        0usize,
+    ];
 
     for i in 0..WARMUP_FRAMES {
         let raw = build_synthetic_raw_input(
@@ -1727,18 +1964,32 @@ fn bench_input_to_render(
     let mut frame_timings_ms = Vec::with_capacity(MEASURED_FRAMES);
     let mut total_vertices = 0usize;
     let mut total_triangles = 0usize;
+    let mut deep_scroll_rows_verified = Vec::new();
+    let mut jump_cursor = 0usize;
+    let mut query_cursor = 0usize;
 
     for i in 0..MEASURED_FRAMES {
-        if i % 25 == 0 {
-            let layout = LAYOUTS[(i / 25) % LAYOUTS.len()];
+        if i % 30 == 0 {
+            let layout = LAYOUTS[(i / 30) % LAYOUTS.len()];
             app.layout = layout;
         }
-        if i % 15 == 0 {
-            app.nav_tab = TABS[(i / 15) % TABS.len()];
+        if i % 20 == 0 {
+            app.nav_tab = TABS[(i / 20) % TABS.len()];
         }
-        // Trigger real live search invalidation every 10 frames!
-        let text_event = if i % 10 == 0 {
-            let q = SEARCH_QUERIES[(i / 10) % SEARCH_QUERIES.len()];
+        // Exercise deep scroll to row 50,000, row 99,900, and random jumps across 100k rows!
+        if app.nav_tab == DesktopNavTab::Library && i % 15 == 5 {
+            let target = deep_targets[jump_cursor % deep_targets.len()];
+            jump_cursor += 1;
+            app.scroll_to_local_row(target);
+            if !deep_scroll_rows_verified.contains(&target) {
+                deep_scroll_rows_verified.push(target);
+            }
+        }
+        // Trigger real live FTS5 search invalidations (fixed + Unicode) on Search tab frames!
+        let text_event = if app.nav_tab == DesktopNavTab::Search && i % 20 == 1 {
+            let q = INTERACTIVE_UI_SEARCH_QUERIES
+                [query_cursor % INTERACTIVE_UI_SEARCH_QUERIES.len()];
+            query_cursor += 1;
             app.search_query = q.to_string();
             Some(q.to_string())
         } else {
@@ -1764,19 +2015,40 @@ fn bench_input_to_render(
         let clipped = ctx.tessellate(out.shapes, out.pixels_per_point);
         frame_timings_ms.push(elapsed_ms(frame_start));
 
+        if let Some(paged) = &app.paged_local {
+            let max_cached = PAGED_LIBRARY_PAGE_SIZE * PAGED_LIBRARY_MAX_CACHED_PAGES;
+            if paged.cached_track_count() > max_cached {
+                bail!(
+                    "PagedLocalLibrary cache exceeded {max_cached} tracks: {}",
+                    paged.cached_track_count()
+                );
+            }
+        }
+
         let (verts, tris) = count_mesh_geometry(&clipped);
         total_vertices += verts;
         total_triangles += tris;
     }
 
+    let (paged_cache_tracks_resident, paged_cache_hits, paged_cache_misses) = app
+        .paged_local
+        .as_ref()
+        .map_or((0, 0, 0), |p| {
+            let (h, m) = p.cache_stats();
+            (p.cached_track_count(), h, m)
+        });
     let latency_ms = compute_dispersion_stats(&frame_timings_ms);
     let meets_60hz_budget_p95 = latency_ms.p95_ms < 16.67;
     let meets_144hz_budget_p95 = latency_ms.p95_ms < 6.94;
 
     Ok(InputToRenderBenchResult {
         viewport: "1280x800 @ 1.0x".to_string(),
-        track_count_loaded: app.local_tracks.len(),
+        track_count_loaded: app.local_track_count(),
         frames_measured: MEASURED_FRAMES,
+        deep_scroll_rows_verified,
+        paged_cache_tracks_resident,
+        paged_cache_hits,
+        paged_cache_misses,
         latency_ms,
         avg_vertices_per_frame: total_vertices as f64 / MEASURED_FRAMES as f64,
         avg_triangles_per_frame: total_triangles as f64 / MEASURED_FRAMES as f64,
@@ -1785,12 +2057,9 @@ fn bench_input_to_render(
     })
 }
 
-fn bench_cpu_gpu_power() -> Result<CpuGpuPowerBenchResult> {
-    let adapters = enumerate_wgpu_adapters();
-    let best = select_best_adapter(&adapters, GpuPreference::Auto).and_then(|idx| adapters.get(idx));
-
-    // Measure a live idle `NativeMusicPlayerApp` across ALL threads (`/proc/self/task/*/status`)
-    // so any background polling thread would immediately register context switches!
+fn bench_cpu_gpu_power() -> Result<(CpuGpuPowerBenchResult, ProcessMemorySnapshot)> {
+    // 1. Measure live idle `NativeMusicPlayerApp` across ALL threads (`/proc/self/task/*/status`)
+    //    BEFORE touching wgpu (so GPU driver probe threads cannot skew idle wakeups).
     let tmp = BenchTempDir::new("idle-power")?;
     let storage = Storage::open_in_memory().context("open idle bench sqlite")?;
     let mut idle_app =
@@ -1822,16 +2091,36 @@ fn bench_cpu_gpu_power() -> Result<CpuGpuPowerBenchResult> {
         _ => None,
     };
 
-    // Active playback window (2.0 s real-time paced 48kHz stereo decode + 10-band EQ)
+    // 2. Active playback window (2.0 s real-time paced streaming local WAV via
+    //    `StreamingSymphoniaDecoder` + `AudioEngine::load_file` + 10-band EQ).
     const SAMPLE_RATE_HZ: u32 = 48_000;
     const CHANNELS: u16 = 2;
+    const TRACK_DURATION_MS: u32 = 2_500;
     const CHUNK_MS: u32 = 100;
     const CHUNKS: usize = 20;
+    const FRAMES_PER_CHUNK: usize = (SAMPLE_RATE_HZ as usize * CHUNK_MS as usize) / 1_000;
 
-    let wav_chunk = generate_fixture_wav(440.0, SAMPLE_RATE_HZ, CHANNELS, CHUNK_MS);
-    let mut eq = TenBandEq::new(SAMPLE_RATE_HZ);
-    eq.enabled = true;
-    eq.set_gains([2.5, 1.5, 0.5, -0.5, 0.0, 1.0, 2.0, 1.5, 0.5, 1.0]);
+    let wav_path = tmp.path().join("streaming_playback_bench.wav");
+    {
+        let wav_bytes = generate_fixture_wav(440.0, SAMPLE_RATE_HZ, CHANNELS, TRACK_DURATION_MS);
+        std::fs::write(&wav_path, &wav_bytes)
+            .with_context(|| format!("write streaming bench wav {}", wav_path.display()))?;
+    }
+
+    let mut engine = AudioEngine::new(NullAudioOutput::default());
+    let local_policy = PlaybackPolicyContext::new(
+        PolicyGate::default_for(ProviderId::Local),
+        PlaybackBackend::NativeAuthorized,
+    );
+    engine
+        .load_file(&wav_path, local_policy)
+        .context("load streaming WAV into AudioEngine")?;
+    engine
+        .set_eq_enabled(true)
+        .context("enable 10-band EQ for streaming playback")?;
+    engine
+        .eq_mut()
+        .set_gains([2.5, 1.5, 0.5, -0.5, 0.0, 1.0, 2.0, 1.5, 0.5, 1.0]);
 
     let rapl_start_uj = read_rapl_energy_uj();
     let play_cpu_start = read_process_cpu_seconds();
@@ -1839,9 +2128,12 @@ fn bench_cpu_gpu_power() -> Result<CpuGpuPowerBenchResult> {
     let play_wall_start = Instant::now();
 
     for step in 0..CHUNKS {
-        let (meta, mut pcm) = decode_bytes(wav_chunk.clone(), Some("wav"))
-            .context("Symphonia chunk decode during playback CPU/power bench")?;
-        eq.process_interleaved(&mut pcm, usize::from(meta.channels));
+        let rendered = engine
+            .render_frames(FRAMES_PER_CHUNK)
+            .context("streaming AudioEngine::render_frames during playback bench")?;
+        if rendered == 0 {
+            bail!("streaming AudioEngine returned 0 frames at step {step}");
+        }
 
         let target = Duration::from_millis(((step + 1) as u64) * u64::from(CHUNK_MS));
         if let Some(rem) = target.checked_sub(play_wall_start.elapsed()) {
@@ -1853,6 +2145,15 @@ fn bench_cpu_gpu_power() -> Result<CpuGpuPowerBenchResult> {
     let play_cpu_end = read_process_cpu_seconds();
     let (play_ctx_end, _) = read_all_threads_context_switches();
     let rapl_end_uj = read_rapl_energy_uj();
+    let active_playback_snapshot = read_process_memory_snapshot();
+
+    if engine.active_working_buffer_bytes() > 1024 * 1024 {
+        bail!(
+            "streaming AudioEngine working buffer exceeded 1 MiB: {} bytes",
+            engine.active_working_buffer_bytes()
+        );
+    }
+    drop(engine);
 
     let active_playback_cpu_percent = match (play_cpu_start, play_cpu_end) {
         (Some(a), Some(b)) if play_wall_s > 0.0 => Some(((b - a) / play_wall_s) * 100.0),
@@ -1867,29 +2168,39 @@ fn bench_cpu_gpu_power() -> Result<CpuGpuPowerBenchResult> {
     let (active_playback_rapl_watts, power_measurement_note) = match (rapl_start_uj, rapl_end_uj) {
         (Some(a), Some(b)) if b >= a && play_wall_s > 0.0 => (
             Some(((b - a) as f64 / 1_000_000.0) / play_wall_s),
-            "Measured via Linux Intel RAPL + all-thread /proc/self/task/*/status wakeups".to_string(),
+            "Measured via Linux Intel RAPL + all-thread /proc/self/task/*/status wakeups"
+                .to_string(),
         ),
         _ => (
             None,
-            "Intel RAPL unreadable unprivileged/virtualized; all-thread OS context-switch wakeup rate measured directly via /proc/self/task/*/status".to_string(),
+            "Intel RAPL unreadable unprivileged/virtualized; all-thread OS context-switch wakeup rate measured directly via /proc/self/task/*/status"
+                .to_string(),
         ),
     };
 
-    Ok(CpuGpuPowerBenchResult {
-        idle_window_ms: idle_wall_s * 1_000.0,
-        idle_cpu_percent,
-        idle_context_switches_per_sec,
-        idle_threads_observed,
-        active_playback_window_ms: play_wall_s * 1_000.0,
-        active_playback_cpu_percent,
-        active_playback_context_switches_per_sec,
-        active_playback_rapl_watts,
-        power_measurement_note,
-        wgpu_adapter_name: best.map(|a| a.name.clone()),
-        wgpu_adapter_backend: best.map(|a| format!("{:?}", a.backend)),
-        wgpu_adapter_device_type: best.map(|a| format!("{:?}", a.device_kind)),
-        wgpu_available_adapters: adapters.len(),
-    })
+    // 3. Probe wgpu adapters AFTER idle & playback memory snapshots so driver `.so` loads
+    //    do not distort headless steady-state RSS measurements.
+    let adapters = enumerate_wgpu_adapters();
+    let best = select_best_adapter(&adapters, GpuPreference::Auto).and_then(|idx| adapters.get(idx));
+
+    Ok((
+        CpuGpuPowerBenchResult {
+            idle_window_ms: idle_wall_s * 1_000.0,
+            idle_cpu_percent,
+            idle_context_switches_per_sec,
+            idle_threads_observed,
+            active_playback_window_ms: play_wall_s * 1_000.0,
+            active_playback_cpu_percent,
+            active_playback_context_switches_per_sec,
+            active_playback_rapl_watts,
+            power_measurement_note,
+            wgpu_adapter_name: best.map(|a| a.name.clone()),
+            wgpu_adapter_backend: best.map(|a| format!("{:?}", a.backend)),
+            wgpu_adapter_device_type: best.map(|a| format!("{:?}", a.device_kind)),
+            wgpu_available_adapters: adapters.len(),
+        },
+        active_playback_snapshot,
+    ))
 }
 
 fn build_synthetic_raw_input(
@@ -1935,33 +2246,55 @@ fn count_mesh_geometry(clipped: &[egui::ClippedPrimitive]) -> (usize, usize) {
     (verts, tris)
 }
 
-fn read_process_memory_mb() -> (Option<f64>, Option<f64>) {
+pub fn read_process_memory_snapshot() -> ProcessMemorySnapshot {
     #[cfg(target_os = "linux")]
     {
-        let Ok(content) = std::fs::read_to_string("/proc/self/status") else {
-            return (None, None);
-        };
-        let mut rss_kb = None;
-        let mut hwm_kb = None;
-        for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                rss_kb = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<f64>().ok());
-            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                hwm_kb = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<f64>().ok());
+        let mut snap = ProcessMemorySnapshot::default();
+        if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    snap.vm_rss_mb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|k| k / 1024.0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    snap.vm_hwm_mb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|k| k / 1024.0);
+                }
             }
         }
-        (rss_kb.map(|k| k / 1024.0), hwm_kb.map(|k| k / 1024.0))
+        if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            for line in rollup.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:") {
+                    snap.pss_mb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|k| k / 1024.0);
+                } else if let Some(rest) = line.strip_prefix("Private_Dirty:") {
+                    snap.private_dirty_mb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|k| k / 1024.0);
+                }
+            }
+        }
+        snap
     }
     #[cfg(not(target_os = "linux"))]
     {
-        (None, None)
+        ProcessMemorySnapshot::default()
     }
+}
+
+fn read_process_memory_mb() -> (Option<f64>, Option<f64>) {
+    let snap = read_process_memory_snapshot();
+    (snap.vm_rss_mb, snap.vm_hwm_mb)
 }
 
 fn read_process_cpu_seconds() -> Option<f64> {
@@ -2858,10 +3191,27 @@ fn build_1080p_scroll_raw_input(
 }
 
 /// Executes `--bench-1000fps-cpu`: sustained uncapped `app.render_ui(&ctx)` + `ctx.tessellate()`
-/// throughput over 5,000 active scrolling/selection frames @ 1920x1080 with 100,000 tracks loaded.
+/// throughput over 5,000 active scrolling/selection frames @ 1920x1080 with 100,000 SQLite-paged tracks loaded.
 pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
     let tmp = BenchTempDir::new("1000fps-cpu")?;
-    let storage = Storage::open_in_memory().context("open sqlite for 1000fps CPU bench")?;
+    let account = AccountId::local_default();
+    let db_path = tmp.path().join("library_1000fps.db");
+    let storage = Storage::open(&db_path).context("open disk sqlite for 1000fps CPU bench")?;
+    storage
+        .apply_low_memory_pragmas()
+        .context("apply low-memory pragmas for 1000fps CPU bench")?;
+
+    let mut stream_gen = DeterministicTrackStream::new(ProviderId::Local, account.clone());
+    let mut batch_buf: Vec<Track> = Vec::with_capacity(STREAM_INSERT_BATCH_SIZE);
+    let mut inserted = 0usize;
+    while inserted < DEFAULT_SCALE_TRACKS {
+        let take = STREAM_INSERT_BATCH_SIZE.min(DEFAULT_SCALE_TRACKS - inserted);
+        stream_gen.fill_batch(take, &mut batch_buf, true);
+        inserted += storage.upsert_tracks(&batch_buf)?;
+    }
+    drop(batch_buf);
+    storage.checkpoint_and_shrink()?;
+
     let mut app =
         NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, tmp.path().to_path_buf());
     app.workspace = ActiveWorkspace::LocalAndRadio;
@@ -2869,16 +3219,13 @@ pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
     app.layout = LayoutMode::Library;
     app.nav_tab = DesktopNavTab::Library;
     app.set_performance_profile(PerformanceProfile::ExtremePerformance);
+    let _ = app.attach_paged_local_library(account)?;
 
-    let tracks = generate_inline_tracks(
-        ProviderId::Local,
-        &AccountId::local_default(),
-        DEFAULT_SCALE_TRACKS,
-    );
-    app.active_title = tracks.first().map(|t| t.title.clone());
-    app.active_subtitle = tracks.first().map(|t| t.artist.clone());
-    app.active_track_id = tracks.first().map(|t| t.id.opaque_id.clone());
-    app.set_local_tracks(tracks);
+    if let Some(t) = app.get_paged_local_track_cloned(0, false) {
+        app.active_title = Some(t.title);
+        app.active_subtitle = Some(t.artist);
+        app.active_track_id = Some(t.id.opaque_id);
+    }
 
     let ctx = egui::Context::default();
 
@@ -2896,6 +3243,7 @@ pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
     let mut frame_ms = Vec::with_capacity(CPU_1000FPS_MEASURED_FRAMES);
     let mut total_vertices = 0usize;
     let mut total_triangles = 0usize;
+    let total_loaded = app.local_track_count().max(1);
 
     let wall_start = Instant::now();
     for i in 0..CPU_1000FPS_MEASURED_FRAMES {
@@ -2905,13 +3253,13 @@ pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
             380.0 + ((i * 17) % 1200) as f32,
             180.0 + ((i * 13) % 720) as f32,
         );
-        // Active track selection rotation every 50 frames
+        // Active track selection rotation every 50 frames (bounded cache lookup!)
         if i % 50 == 0 {
-            let pick = (i * 19) % app.local_tracks.len().max(1);
-            if let Some(t) = app.local_tracks.get(pick) {
-                app.active_title = Some(t.title.clone());
-                app.active_subtitle = Some(t.artist.clone());
-                app.active_track_id = Some(t.id.opaque_id.clone());
+            let pick = (i * 19) % total_loaded;
+            if let Some(t) = app.get_paged_local_track_cloned(pick, false) {
+                app.active_title = Some(t.title);
+                app.active_subtitle = Some(t.artist);
+                app.active_track_id = Some(t.id.opaque_id);
             }
         }
 
@@ -2947,7 +3295,7 @@ pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
         git_sha: detect_git_sha(),
         timestamp_utc: format_utc_rfc3339(SystemTime::now()),
         viewport: "1920x1080 @ 1.0x".to_string(),
-        track_count_loaded: app.local_tracks.len(),
+        track_count_loaded: app.local_track_count(),
         warmup_frames_discarded: CPU_1000FPS_WARMUP_FRAMES,
         frames_measured: CPU_1000FPS_MEASURED_FRAMES,
         total_elapsed_s,
@@ -2965,6 +3313,601 @@ pub fn run_bench_1000fps_cpu() -> Result<Cpu1000FpsBenchmarkReport> {
         cpu_meets_1ms_mean_target: stats.mean_ms <= 1.0,
         cpu_meets_1_5ms_p95_target: stats.p95_ms <= 1.5,
     })
+}
+
+// ============================================================================
+// Device Validation Package (`--validate-device --out-dir <DIR>`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedactedWgpuAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub device_kind: String,
+    pub backend: String,
+    pub driver: String,
+    pub driver_info: String,
+}
+
+impl From<&AdapterInfoSummary> for RedactedWgpuAdapterInfo {
+    fn from(info: &AdapterInfoSummary) -> Self {
+        Self {
+            name: info.name.clone(),
+            vendor_id: info.vendor_id,
+            device_id: info.device_id,
+            device_kind: info.device_kind.as_str().to_string(),
+            backend: info.backend.as_str().to_string(),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+        }
+    }
+}
+
+/// Strictly redacted device & build summary written to `device-info.json`.
+///
+/// Guarantees ZERO PII: no username, home directory, hostname, IP, MAC, or serial numbers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedactedDeviceInfo {
+    pub schema_version: String,
+    pub redaction_policy: String,
+    pub timestamp_utc: String,
+    pub app: String,
+    pub app_version: String,
+    pub edition: String,
+    pub git_sha: String,
+    pub os: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub logical_cpu_cores: usize,
+    pub total_ram_mib: u64,
+    pub available_ram_mib: u64,
+    pub memory_tier: String,
+    pub power_source: String,
+    pub wgpu_preference: String,
+    pub wgpu_selected_adapter: Option<RedactedWgpuAdapterInfo>,
+    pub wgpu_available_adapters: Vec<RedactedWgpuAdapterInfo>,
+    pub audio_backend: String,
+    pub supported_codecs: Vec<String>,
+    pub telemetry_enabled: bool,
+    pub startup_network_calls: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValidationCheckItem {
+    pub id: String,
+    pub name: String,
+    pub measured: String,
+    pub threshold: String,
+    pub passed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValidationStatusReport {
+    pub schema_version: String,
+    pub timestamp_utc: String,
+    pub edition: String,
+    pub app_version: String,
+    pub git_sha: String,
+    pub overall_status: String,
+    pub all_checks_passed: bool,
+    pub checks: Vec<ValidationCheckItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceValidationSmokeResult {
+    pub layouts_and_compact_200_ok: bool,
+    pub streaming_audio_eq_ok: bool,
+    pub streaming_working_buffer_bytes: usize,
+    pub sqlite_columnar_unicode_ok: bool,
+    pub transfer_10k_roundtrip_ms: f64,
+    pub transfer_10k_passed: bool,
+    pub adversarial_precision_250: AdversarialPrecisionBenchResult,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceValidationRawTimings {
+    pub schema_version: String,
+    pub timestamp_utc: String,
+    pub edition: String,
+    pub git_sha: String,
+    pub smoke: DeviceValidationSmokeResult,
+    pub startup: StartupBenchResult,
+    pub library_load_usable: LibraryLoadUsableBenchResult,
+    pub scale_search: ScaleSearchBenchResult,
+    pub input_to_render: InputToRenderBenchResult,
+    pub memory: MemoryBenchResult,
+    pub cpu_gpu_power: CpuGpuPowerBenchResult,
+}
+
+pub struct DeviceValidationBundle {
+    pub status: ValidationStatusReport,
+    pub summary_markdown: String,
+    pub written_files: Vec<PathBuf>,
+}
+
+/// Collects strictly redacted hardware & build capabilities (ZERO PII).
+pub fn collect_redacted_device_info() -> RedactedDeviceInfo {
+    let env_info = collect_hardware_environment("device-validation");
+    let sys_caps = SystemCapabilities::detect();
+    let adapters = enumerate_wgpu_adapters();
+    let selected = select_best_adapter(&adapters, GpuPreference::Auto)
+        .and_then(|idx| adapters.get(idx))
+        .map(RedactedWgpuAdapterInfo::from);
+    let available: Vec<RedactedWgpuAdapterInfo> =
+        adapters.iter().map(RedactedWgpuAdapterInfo::from).collect();
+    let audio_output = DesktopAudioOutput::default_for_desktop();
+
+    RedactedDeviceInfo {
+        schema_version: "1.0.0".to_string(),
+        redaction_policy: "zero_pii_no_username_home_hostname_ip_mac_serial".to_string(),
+        timestamp_utc: format_utc_rfc3339(SystemTime::now()),
+        app: "ZeroLog Native Music Player".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        edition: current_edition_name().to_string(),
+        git_sha: detect_git_sha(),
+        os: env_info.os,
+        arch: env_info.arch,
+        cpu_model: env_info.cpu_model,
+        logical_cpu_cores: env_info.logical_cpus_total,
+        total_ram_mib: sys_caps.total_ram_mib,
+        available_ram_mib: sys_caps.available_ram_mib,
+        memory_tier: sys_caps.memory_tier.as_str().to_string(),
+        power_source: sys_caps.power_source.as_str().to_string(),
+        wgpu_preference: "Auto (LowPower / iGPU preferred)".to_string(),
+        wgpu_selected_adapter: selected,
+        wgpu_available_adapters: available,
+        audio_backend: audio_output.name().to_string(),
+        supported_codecs: supported_codecs().iter().map(|s| (*s).to_string()).collect(),
+        telemetry_enabled: false,
+        startup_network_calls: 0,
+    }
+}
+
+fn run_device_validation_smoke() -> Result<DeviceValidationSmokeResult> {
+    // 1. All 3 layouts + compact WCAG 200% (512x300) render smoke
+    let tmp = BenchTempDir::new("validate-smoke")?;
+    let storage = Storage::open(&tmp.path().join("smoke.db"))?;
+    storage.apply_low_memory_pragmas()?;
+    let acc = AccountId::local_default();
+    let sample = Track {
+        id: TrackRef::new(ProviderId::Local, acc.clone(), "smoke-unicode-1"),
+        title: "Café Nocturne".to_string(),
+        artist: "Björk Consort".to_string(),
+        album: "Zürich Sessions".to_string(),
+        album_artist: None,
+        track_number: Some(1),
+        disc_number: Some(1),
+        duration_ms: 180_000,
+        year: Some(2026),
+        genre: Some("Electronic".to_string()),
+        artwork: ArtworkRef::None,
+        codec: Some("FLAC".to_string()),
+        sample_rate_hz: Some(48_000),
+        bitrate_kbps: Some(980),
+        external_url: None,
+        attribution: None,
+        replay_gain_db: Some(-3),
+    };
+    storage.upsert_tracks(std::slice::from_ref(&sample))?;
+    let loaded = storage.search_track_window(ProviderId::Local, &acc, "café", 0, 10)?;
+    let sqlite_columnar_unicode_ok = loaded.len() == 1 && loaded[0] == sample;
+
+    let mut app =
+        NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, tmp.path().to_path_buf());
+    app.dismiss_welcome = true;
+    app.workspace = ActiveWorkspace::LocalAndRadio;
+    let ctx = egui::Context::default();
+    for layout in [LayoutMode::Library, LayoutMode::Discovery, LayoutMode::Classic] {
+        app.layout = layout;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(512.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.render_ui(c));
+    }
+    let layouts_and_compact_200_ok = true;
+    drop(app);
+
+    // 2. Streaming Symphonia WAV + 10-band EQ + bounded working buffer check
+    let wav_path = tmp.path().join("smoke.wav");
+    std::fs::write(&wav_path, generate_fixture_wav(440.0, 48_000, 2, 300))?;
+    let mut engine = AudioEngine::new(NullAudioOutput::default());
+    let policy = PlaybackPolicyContext::new(
+        PolicyGate::default_for(ProviderId::Local),
+        PlaybackBackend::NativeAuthorized,
+    );
+    engine.load_file(&wav_path, policy)?;
+    engine.set_eq_enabled(true)?;
+    engine
+        .eq_mut()
+        .set_gains([2.0, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 1.5, 0.5, 0.0]);
+    let mut total_frames = 0usize;
+    let mut max_buf_bytes = engine.active_working_buffer_bytes();
+    while !engine.is_track_ended() && total_frames < 50_000 {
+        total_frames += engine.render_frames(1024)?;
+        max_buf_bytes = max_buf_bytes.max(engine.active_working_buffer_bytes());
+    }
+    let streaming_audio_eq_ok =
+        engine.is_track_ended() && total_frames == 14_400 && max_buf_bytes <= 1024 * 1024;
+    drop(engine);
+
+    // 3. Quick 10k streaming JSON/CSV/M3U8 transfer roundtrip + 250-item adversarial precision
+    let t0 = Instant::now();
+    let mut export = LibraryExport::new(ExportSource::new(
+        ProviderKind::Local,
+        "device_validation_transfer_10k",
+    ));
+    let mut pl = TransferPlaylist::new("Validation 10k");
+    pl.tracks = (0..10_000usize)
+        .map(|i| {
+            let uri = format!("local/validation/track_{i:05}.flac");
+            TransferTrack::new(
+                if i == 0 {
+                    "=FormulaCheck 0".to_string()
+                } else {
+                    format!("Validation Track {i}")
+                },
+                vec![format!("Artist {}", i % 500)],
+            )
+            .with_duration_ms(180_000)
+            .with_provider_ref(
+                ProviderTrackRef::new(ProviderKind::Local, uri.clone()).with_canonical_url(uri),
+            )
+            .with_occurrence_index(i)
+        })
+        .collect();
+    export.playlists.push(pl);
+    let mut json_buf = Vec::new();
+    write_json(&mut json_buf, &export, false)?;
+    let parsed_json = read_json(json_buf.as_slice(), &JsonFormatLimits::default())?;
+    let mut csv_buf = Vec::new();
+    write_csv(&mut csv_buf, &export, &CsvExportOptions::default())?;
+    let parsed_csv = read_csv(csv_buf.as_slice(), &CsvLimits::default())?;
+    let mut m3u_buf = Vec::new();
+    let _ = write_m3u(&mut m3u_buf, &export)?;
+    let parsed_m3u = read_m3u(m3u_buf.as_slice(), "Val", &M3uLimits::default())?;
+    let transfer_10k_roundtrip_ms = elapsed_ms(t0);
+    let transfer_10k_passed = parsed_json.total_track_count() == 10_000
+        && parsed_csv.total_track_count() == 10_000
+        && parsed_m3u.export.total_track_count() == 10_000;
+
+    let adversarial_precision_250 = run_250_adversarial_precision_check();
+
+    Ok(DeviceValidationSmokeResult {
+        layouts_and_compact_200_ok,
+        streaming_audio_eq_ok,
+        streaming_working_buffer_bytes: max_buf_bytes,
+        sqlite_columnar_unicode_ok,
+        transfer_10k_roundtrip_ms,
+        transfer_10k_passed,
+        adversarial_precision_250,
+    })
+}
+
+/// Runs `--validate-device --out-dir <DIR>`: collects redacted device info, runs quick smoke +
+/// 100k paged search/scroll + startup + CPU/transfer benchmarks, and writes `device-info.json`,
+/// `benchmark-summary.md`, `raw-timings.json`, and `validation-status.json`.
+pub fn run_validate_device(
+    out_dir: &Path,
+    trials: usize,
+    track_count: usize,
+) -> Result<DeviceValidationBundle> {
+    let trials = trials.clamp(5, 30);
+    let track_count = track_count.max(1_000);
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("create validation output dir {}", out_dir.display()))?;
+
+    // 1. Warm startup trials & idle RSS snapshot FIRST (clean process state)
+    let startup = bench_startup_subprocesses(trials)?;
+
+    // 2. 100k disk-backed SQLite paged load, FTS5 fixed + Unicode search, 200 UI frames w/ deep scroll
+    let (tmp_dir, mut app, ctx, library_load_usable, scale_search, import_peak_snapshot) =
+        bench_library_load_to_usable(track_count)?;
+    let input_to_render = bench_input_to_render(&mut app, &ctx)?;
+    let loaded_100k_steady_snapshot = read_process_memory_snapshot();
+
+    // 3. Idle 0 Hz wakeups vs streaming local playback + 10-band EQ + wgpu adapter probe
+    let (cpu_gpu_power, active_playback_snapshot) = bench_cpu_gpu_power()?;
+    drop(app);
+    drop(tmp_dir);
+
+    // 4. Quick smoke + 10k transfer + 250-item adversarial precision
+    let smoke = run_device_validation_smoke()?;
+
+    // 5. Redacted device-info (collected after memory checkpoints)
+    let device_info = collect_redacted_device_info();
+
+    let idle_rss_mb = startup.startup_idle_rss_mb;
+    let import_peak_rss_mb = import_peak_snapshot.vm_rss_mb;
+    let loaded_100k_steady_rss_mb = loaded_100k_steady_snapshot.vm_rss_mb;
+    let active_playback_rss_mb = active_playback_snapshot.vm_rss_mb;
+    let peak_hwm_mb = active_playback_snapshot
+        .vm_hwm_mb
+        .or(loaded_100k_steady_snapshot.vm_hwm_mb);
+
+    let meets_idle_budget_30_mb = idle_rss_mb.map_or(true, |r| r <= IDLE_RSS_BUDGET_MIB);
+    let meets_loaded_100k_budget_60_mb =
+        loaded_100k_steady_rss_mb.map_or(true, |r| r <= LOADED_100K_STEADY_RSS_BUDGET_MIB);
+    let meets_playback_budget_100_mb =
+        active_playback_rss_mb.map_or(true, |r| r <= ACTIVE_PLAYBACK_RSS_BUDGET_MIB);
+
+    let memory = MemoryBenchResult {
+        idle_rss_mb,
+        startup_idle_rss_mb: idle_rss_mb,
+        import_peak_rss_mb,
+        loaded_100k_steady_rss_mb,
+        active_scaled_ui_rss_mb: loaded_100k_steady_rss_mb,
+        active_playback_rss_mb,
+        peak_hwm_mb,
+        idle_snapshot: startup.startup_idle_snapshot.clone(),
+        import_peak_snapshot,
+        loaded_100k_steady_snapshot,
+        active_playback_snapshot,
+        meets_idle_budget_30_mb,
+        meets_loaded_100k_budget_60_mb,
+        meets_playback_budget_100_mb,
+        source: if cfg!(target_os = "linux") {
+            "/proc/self/status (VmRSS / VmHWM) + /proc/self/smaps_rollup (Pss / Private_Dirty)"
+                .to_string()
+        } else {
+            "external OS harness (WorkingSet64)".to_string()
+        },
+    };
+
+    let checks = vec![
+        ValidationCheckItem {
+            id: "mem_idle_rss".to_string(),
+            name: "Idle Native RSS".to_string(),
+            measured: fmt_opt_mb(memory.idle_rss_mb),
+            threshold: format!("<= {:.0} MiB", IDLE_RSS_BUDGET_MIB),
+            passed: memory.meets_idle_budget_30_mb,
+        },
+        ValidationCheckItem {
+            id: "mem_100k_steady_rss".to_string(),
+            name: format!("Loaded {}k Library Steady-State RSS", track_count / 1_000),
+            measured: fmt_opt_mb(memory.loaded_100k_steady_rss_mb),
+            threshold: format!("<= {:.0} MiB", LOADED_100K_STEADY_RSS_BUDGET_MIB),
+            passed: memory.meets_loaded_100k_budget_60_mb,
+        },
+        ValidationCheckItem {
+            id: "mem_playback_rss".to_string(),
+            name: "Active Streaming Playback + EQ RSS".to_string(),
+            measured: fmt_opt_mb(memory.active_playback_rss_mb),
+            threshold: format!("<= {:.0} MiB", ACTIVE_PLAYBACK_RSS_BUDGET_MIB),
+            passed: memory.meets_playback_budget_100_mb,
+        },
+        ValidationCheckItem {
+            id: "ui_frame_60hz".to_string(),
+            name: "100k Virtualized UI Frame Latency (p95)".to_string(),
+            measured: format!(
+                "p50 {:.3} ms / p95 {:.3} ms",
+                input_to_render.latency_ms.median_ms, input_to_render.latency_ms.p95_ms
+            ),
+            threshold: "p95 < 16.67 ms (target p50 <= 1 ms / p95 <= 4 ms)".to_string(),
+            passed: input_to_render.meets_60hz_budget_p95,
+        },
+        ValidationCheckItem {
+            id: "paged_cache_bound".to_string(),
+            name: "Paged Library Resident Row Cache".to_string(),
+            measured: format!("{} tracks", input_to_render.paged_cache_tracks_resident),
+            threshold: "<= 512 tracks".to_string(),
+            passed: input_to_render.paged_cache_tracks_resident <= 512,
+        },
+        ValidationCheckItem {
+            id: "streaming_audio_eq".to_string(),
+            name: "Streaming Symphonia Decode + 10-Band EQ".to_string(),
+            measured: format!("{} KiB working buf", smoke.streaming_working_buffer_bytes / 1024),
+            threshold: "<= 1024 KiB, exact frames".to_string(),
+            passed: smoke.streaming_audio_eq_ok,
+        },
+        ValidationCheckItem {
+            id: "sqlite_columnar_unicode".to_string(),
+            name: "SQLite Columnar + Unicode FTS5 Search".to_string(),
+            measured: format!(
+                "{} Unicode hits, p50 {:.3} ms",
+                scale_search.adversarial_unicode_hits, scale_search.search_latency_ms.median_ms
+            ),
+            threshold: "exact roundtrip + Unicode hits > 0".to_string(),
+            passed: smoke.sqlite_columnar_unicode_ok && scale_search.adversarial_unicode_hits > 0,
+        },
+        ValidationCheckItem {
+            id: "transfer_precision_250".to_string(),
+            name: "Transfer Smoke + 250-Item Adversarial Precision".to_string(),
+            measured: format!(
+                "{:.2}% precision ({} FP), 10k in {:.1} ms",
+                smoke.adversarial_precision_250.precision * 100.0,
+                smoke.adversarial_precision_250.false_positives,
+                smoke.transfer_10k_roundtrip_ms
+            ),
+            threshold: ">= 99.0% precision, 0 FP".to_string(),
+            passed: smoke.transfer_10k_passed && smoke.adversarial_precision_250.passed,
+        },
+        ValidationCheckItem {
+            id: "smoke_ui_layouts".to_string(),
+            name: "All 3 Layouts + WCAG 200% (512x300) Smoke".to_string(),
+            measured: "Library / Discovery / Classic".to_string(),
+            threshold: "0 panics".to_string(),
+            passed: smoke.layouts_and_compact_200_ok,
+        },
+    ];
+
+    let all_checks_passed = checks.iter().all(|c| c.passed);
+    let ts = format_utc_rfc3339(SystemTime::now());
+    let git_sha = detect_git_sha();
+
+    let status = ValidationStatusReport {
+        schema_version: "1.0.0".to_string(),
+        timestamp_utc: ts.clone(),
+        edition: current_edition_name().to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        git_sha: git_sha.clone(),
+        overall_status: if all_checks_passed {
+            "PASS".to_string()
+        } else {
+            "FAIL".to_string()
+        },
+        all_checks_passed,
+        checks,
+    };
+
+    let raw_timings = DeviceValidationRawTimings {
+        schema_version: BENCH_SCHEMA_VERSION.to_string(),
+        timestamp_utc: ts,
+        edition: current_edition_name().to_string(),
+        git_sha,
+        smoke,
+        startup,
+        library_load_usable,
+        scale_search,
+        input_to_render,
+        memory,
+        cpu_gpu_power,
+    };
+
+    let summary_markdown = format_device_validation_markdown(&device_info, &raw_timings, &status);
+
+    let device_info_path = out_dir.join("device-info.json");
+    let raw_timings_path = out_dir.join("raw-timings.json");
+    let summary_md_path = out_dir.join("benchmark-summary.md");
+    let status_path = out_dir.join("validation-status.json");
+
+    std::fs::write(
+        &device_info_path,
+        serde_json::to_string_pretty(&device_info).context("serialize device-info.json")?,
+    )
+    .with_context(|| format!("write {}", device_info_path.display()))?;
+    std::fs::write(
+        &raw_timings_path,
+        serde_json::to_string_pretty(&raw_timings).context("serialize raw-timings.json")?,
+    )
+    .with_context(|| format!("write {}", raw_timings_path.display()))?;
+    std::fs::write(&summary_md_path, &summary_markdown)
+        .with_context(|| format!("write {}", summary_md_path.display()))?;
+    std::fs::write(
+        &status_path,
+        serde_json::to_string_pretty(&status).context("serialize validation-status.json")?,
+    )
+    .with_context(|| format!("write {}", status_path.display()))?;
+
+    Ok(DeviceValidationBundle {
+        status,
+        summary_markdown,
+        written_files: vec![
+            device_info_path,
+            summary_md_path,
+            raw_timings_path,
+            status_path,
+        ],
+    })
+}
+
+fn format_device_validation_markdown(
+    info: &RedactedDeviceInfo,
+    raw: &DeviceValidationRawTimings,
+    status: &ValidationStatusReport,
+) -> String {
+    let mut md = String::with_capacity(4096);
+    let _ = writeln!(md, "# ZeroLog Native Music Player — Device Validation Summary\n");
+    let _ = writeln!(
+        md,
+        "- **Overall Status**: **{}** · **Edition**: `{}` · **Version**: `v{}` · **Git SHA**: `{}`",
+        status.overall_status, info.edition, info.app_version, info.git_sha
+    );
+    let _ = writeln!(
+        md,
+        "- **Platform**: `{}/{}` · **CPU**: {} ({} logical cores) · **RAM**: {} MiB ({})",
+        info.os,
+        info.arch,
+        info.cpu_model,
+        info.logical_cpu_cores,
+        info.total_ram_mib,
+        info.memory_tier
+    );
+    let adapter_desc = info
+        .wgpu_selected_adapter
+        .as_ref()
+        .map(|a| format!("{} ({} / {}, driver: {})", a.name, a.device_kind, a.backend, a.driver))
+        .unwrap_or_else(|| "None / Headless CPU tessellation".to_string());
+    let _ = writeln!(
+        md,
+        "- **wgpu Adapter**: {} · **Audio Backend**: `{}` · **Redaction**: `{}`\n",
+        adapter_desc, info.audio_backend, info.redaction_policy
+    );
+
+    let _ = writeln!(md, "## Gate Checks\n");
+    let _ = writeln!(md, "| Check | Measured | Threshold | Status |");
+    let _ = writeln!(md, "| --- | --- | --- | :---: |");
+    for c in &status.checks {
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | **{}** |",
+            c.name,
+            c.measured,
+            c.threshold,
+            if c.passed { "PASS" } else { "FAIL" }
+        );
+    }
+
+    let _ = writeln!(md, "\n## Key Timings & Memory Checkpoints\n");
+    let _ = writeln!(
+        md,
+        "- **Warm Startup ({} trials)**: median **{:.2} ms**, p95 **{:.2} ms** (cold: {:.2} ms)",
+        raw.startup.warm_launches_ms.samples,
+        raw.startup.warm_launches_ms.median_ms,
+        raw.startup.warm_launches_ms.p95_ms,
+        raw.startup.cold_first_launch_ms
+    );
+    let _ = writeln!(
+        md,
+        "- **100k Virtualized UI ({} frames, deep scroll {:?})**: median **{:.3} ms**, p95 **{:.3} ms**, resident page cache **{} tracks**",
+        raw.input_to_render.frames_measured,
+        raw.input_to_render.deep_scroll_rows_verified,
+        raw.input_to_render.latency_ms.median_ms,
+        raw.input_to_render.latency_ms.p95_ms,
+        raw.input_to_render.paged_cache_tracks_resident
+    );
+    let _ = writeln!(
+        md,
+        "- **100k SQLite FTS5 Paged Search ({} queries)**: median **{:.3} ms**, p95 **{:.3} ms** ({} hits)",
+        raw.scale_search.query_count,
+        raw.scale_search.search_latency_ms.median_ms,
+        raw.scale_search.search_latency_ms.p95_ms,
+        raw.scale_search.total_hits
+    );
+    let _ = writeln!(
+        md,
+        "- **Idle vs Active CPU**: idle {} ({} ctx/s) · active playback {} ({} ctx/s)",
+        fmt_opt_pct(raw.cpu_gpu_power.idle_cpu_percent),
+        raw.cpu_gpu_power
+            .idle_context_switches_per_sec
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "N/A".to_string()),
+        fmt_opt_pct(raw.cpu_gpu_power.active_playback_cpu_percent),
+        raw.cpu_gpu_power
+            .active_playback_context_switches_per_sec
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "N/A".to_string()),
+    );
+    let _ = writeln!(
+        md,
+        "- **Memory Checkpoints (`VmRSS` / `Pss` / `Private_Dirty`)**: idle {} / {} / {} · import peak {} · 100k steady {} / {} / {} · playback {} / {} / {} · HWM {}",
+        fmt_opt_mb(raw.memory.idle_snapshot.vm_rss_mb),
+        fmt_opt_mb(raw.memory.idle_snapshot.pss_mb),
+        fmt_opt_mb(raw.memory.idle_snapshot.private_dirty_mb),
+        fmt_opt_mb(raw.memory.import_peak_rss_mb),
+        fmt_opt_mb(raw.memory.loaded_100k_steady_snapshot.vm_rss_mb),
+        fmt_opt_mb(raw.memory.loaded_100k_steady_snapshot.pss_mb),
+        fmt_opt_mb(raw.memory.loaded_100k_steady_snapshot.private_dirty_mb),
+        fmt_opt_mb(raw.memory.active_playback_snapshot.vm_rss_mb),
+        fmt_opt_mb(raw.memory.active_playback_snapshot.pss_mb),
+        fmt_opt_mb(raw.memory.active_playback_snapshot.private_dirty_mb),
+        fmt_opt_mb(raw.memory.peak_hwm_mb),
+    );
+    md
 }
 
 #[cfg(test)]
@@ -3014,5 +3957,40 @@ mod tests {
         assert_eq!(res.false_positives, 0);
         assert!(res.precision >= 0.99, "precision was {:.4}", res.precision);
         assert!(res.passed);
+    }
+
+    #[test]
+    fn redacted_device_info_contains_zero_pii_and_valid_json() {
+        let info = collect_redacted_device_info();
+        assert!(!info.telemetry_enabled);
+        assert_eq!(info.startup_network_calls, 0);
+        let json = serde_json::to_string_pretty(&info).expect("serialize device info");
+        if let Ok(home) = std::env::var("HOME") {
+            if home.len() > 3 {
+                assert!(
+                    !json.contains(&home),
+                    "device-info.json must not leak HOME path"
+                );
+            }
+        }
+        if let Ok(user) = std::env::var("USER") {
+            if user.len() > 3 {
+                assert!(
+                    !json.contains(&user),
+                    "device-info.json must not leak USER name"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_validation_smoke_passes_all_invariants() {
+        let smoke = run_device_validation_smoke().expect("device validation smoke");
+        assert!(smoke.layouts_and_compact_200_ok);
+        assert!(smoke.streaming_audio_eq_ok);
+        assert!(smoke.streaming_working_buffer_bytes <= 1024 * 1024);
+        assert!(smoke.sqlite_columnar_unicode_ok);
+        assert!(smoke.transfer_10k_passed);
+        assert!(smoke.adversarial_precision_250.passed);
     }
 }

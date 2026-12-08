@@ -143,6 +143,10 @@ struct Cli {
     #[arg(long = "bench-1000fps-cpu")]
     bench_1000fps_cpu: bool,
 
+    /// Execute the laptop/device validation package (redacted device-info.json, benchmark-summary.md, raw-timings.json, validation-status.json).
+    #[arg(long = "validate-device")]
+    validate_device: bool,
+
     /// Internal/harness fast probe: initialize app + fonts + render Frame 0, print JSON and exit.
     #[arg(long = "bench-startup-frame")]
     bench_startup_frame: bool,
@@ -370,6 +374,46 @@ fn main() -> Result<()> {
         }
         if !report.all_checks_passed {
             bail!("one or more 100k transfer benchmark budgets failed");
+        }
+        return Ok(());
+    }
+
+    if cli.validate_device {
+        let out_dir = cli
+            .out_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("device-validation-output"));
+        let bundle = benchmarks::run_validate_device(&out_dir, cli.trials, cli.tracks)?;
+        eprintln!(
+            "Wrote device validation package to {} ({} files):\n{}",
+            out_dir.display(),
+            bundle.written_files.len(),
+            bundle
+                .written_files
+                .iter()
+                .map(|p| format!("  - {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        match cli.format.as_str() {
+            "json" => println!(
+                "{}",
+                serde_json::to_string_pretty(&bundle.status)
+                    .context("serialize validation-status JSON")?
+            ),
+            "markdown" => println!("{}", bundle.summary_markdown),
+            _ => {
+                println!("{}", bundle.summary_markdown);
+                println!();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&bundle.status)
+                        .context("serialize validation-status JSON")?
+                );
+            }
+        }
+        if !bundle.status.all_checks_passed {
+            bail!("one or more device validation checks failed");
         }
         return Ok(());
     }
@@ -811,6 +855,16 @@ mod tests {
         let fps_bench = Cli::try_parse_from(["native-music-player", "--bench-1000fps-cpu"])
             .expect("parse --bench-1000fps-cpu");
         assert!(fps_bench.bench_1000fps_cpu);
+
+        let val_dev = Cli::try_parse_from([
+            "native-music-player",
+            "--validate-device",
+            "--out-dir",
+            "/tmp/device-val",
+        ])
+        .expect("parse --validate-device --out-dir");
+        assert!(val_dev.validate_device);
+        assert_eq!(val_dev.out_dir, Some(PathBuf::from("/tmp/device-val")));
     }
 
     #[test]
