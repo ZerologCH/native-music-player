@@ -48,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
@@ -74,12 +75,25 @@ public class MainActivity extends NativeActivity {
     private static final String YT_APP_BASE_URL = YT_APP_ORIGIN + "/";
     private static final int SECRET_BLOB_VERSION_V2_AAD = 2;
     private static final int REQ_MEDIA_PERMISSION = 4201;
+    private static final int REQ_NOTIF_PERMISSION = 4202;
     private static final int MIN_YT_VIEWPORT_DP = 220;
+    private static final int MAX_PENDING_MEDIA_CMDS = 16;
+
+    public static final int MEDIA_CMD_QUEUED = -1;
+    public static final int MEDIA_CMD_PAUSED = 0;
+    public static final int MEDIA_CMD_PLAYING = 1;
+    public static final int MEDIA_CMD_STOPPED = 2;
+
+    private static final ConcurrentLinkedQueue<String> MEDIA_COMMANDS = new ConcurrentLinkedQueue<>();
+    private static volatile boolean mediaServiceRunning = false;
     private static volatile MainActivity activeInstance = null;
+
+    private static native int nativeDispatchMediaCommand(String command);
 
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean focusRequested = false;
+    private volatile boolean notifPermissionRequested = false;
 
     private volatile float cachedLeftInsetDp = 0.0f;
     private volatile float cachedTopInsetDp = 34.0f;
@@ -88,9 +102,11 @@ public class MainActivity extends NativeActivity {
     private volatile float cachedDensity = 3.0f;
     private volatile float cachedFontScale = 1.0f;
 
-    // Lazy official visible YouTube IFrame Player host (never allocated at cold start)
+    // Lazy persistent warm official visible YouTube IFrame Player host (never allocated at cold start)
     private WebView ytPlayerView = null;
     private FrameLayout ytOverlayHost = null;
+    private volatile boolean ytShellLoaded = false;
+    private volatile boolean ytPlayerReady = false;
     private volatile String ytCurrentVideoId = "";
     private volatile boolean ytIsPlaying = false;
     private volatile boolean ytViewportVisible = false;
@@ -284,13 +300,22 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        stopMediaServiceInternal();
         if (ytPlayerView != null) {
             try {
+                ytPlayerView.evaluateJavascript("nmpStop();", null);
+                ytPlayerView.loadUrl("about:blank");
                 ytPlayerView.destroy();
             } catch (Throwable ignored) {
             }
             ytPlayerView = null;
         }
+        ytShellLoaded = false;
+        ytPlayerReady = false;
+        ytIsPlaying = false;
+        ytViewportVisible = false;
+        ytPendingPlayWhenVisible = false;
+        ytCurrentVideoId = "";
         if (audioManager != null && focusRequest != null && Build.VERSION.SDK_INT >= 26) {
             try {
                 audioManager.abandonAudioFocusRequest(focusRequest);
@@ -696,6 +721,7 @@ public class MainActivity extends NativeActivity {
 
     public void clearProviderCookiesInstance() {
         runOnUiThread(() -> {
+            resetYtPlayerShellInternal();
             try {
                 CookieManager cm = CookieManager.getInstance();
                 cm.removeAllCookies(null);
@@ -703,6 +729,120 @@ public class MainActivity extends NativeActivity {
             } catch (Throwable ignored) {
             }
         });
+    }
+
+    // =========================================================================
+    // Foreground Media Playback Service (STRICTLY Local / Radio / Self-Hosted ONLY!)
+    // NEVER started or kept alive while YouTube playback is active.
+    // =========================================================================
+
+    static boolean isYouTubeActiveNow() {
+        MainActivity act = activeInstance;
+        return act != null && (!act.ytCurrentVideoId.isEmpty() || act.ytIsPlaying);
+    }
+
+    static void onMediaServiceDestroyed() {
+        mediaServiceRunning = false;
+    }
+
+    private void stopMediaServiceInternal() {
+        try {
+            stopService(new Intent(this, MediaPlaybackService.class));
+        } catch (Throwable ignored) {
+        }
+        mediaServiceRunning = false;
+    }
+
+    public void syncMediaBackgroundServiceInstance(
+            boolean active, String title, String artist, boolean playing) {
+        runOnUiThread(() -> {
+            // HARD COMPLIANCE GUARD: NEVER run MediaPlaybackService while YouTube is active.
+            boolean allowActive = active && ytCurrentVideoId.isEmpty() && !ytIsPlaying;
+            if (!allowActive) {
+                if (mediaServiceRunning || !active) {
+                    stopMediaServiceInternal();
+                }
+                return;
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= 33
+                        && playing
+                        && !notifPermissionRequested
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                                != PackageManager.PERMISSION_GRANTED) {
+                    notifPermissionRequested = true;
+                    try {
+                        requestPermissions(
+                                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                                REQ_NOTIF_PERMISSION);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Intent svc = new Intent(this, MediaPlaybackService.class);
+                svc.setAction(MediaPlaybackService.ACTION_SYNC);
+                svc.putExtra(MediaPlaybackService.EXTRA_TITLE, title != null ? title : "");
+                svc.putExtra(MediaPlaybackService.EXTRA_ARTIST, artist != null ? artist : "");
+                svc.putExtra(MediaPlaybackService.EXTRA_PLAYING, playing);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+                mediaServiceRunning = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "syncMediaBackgroundService start skipped: " + t.getMessage());
+            }
+        });
+    }
+
+    public static void syncMediaBackgroundService(
+            boolean active, String title, String artist, boolean playing) {
+        MainActivity act = activeInstance;
+        if (act != null) {
+            act.syncMediaBackgroundServiceInstance(active, title, artist, playing);
+        }
+    }
+
+    public static int enqueueMediaCommand(String cmd) {
+        if (cmd == null) {
+            return MEDIA_CMD_QUEUED;
+        }
+        if (!"play".equals(cmd)
+                && !"pause".equals(cmd)
+                && !"play_pause".equals(cmd)
+                && !"next".equals(cmd)
+                && !"prev".equals(cmd)
+                && !"stop".equals(cmd)) {
+            return MEDIA_CMD_QUEUED;
+        }
+        // Hard compliance guard: background notification controls NEVER control YouTube playback.
+        if (isYouTubeActiveNow() && !"stop".equals(cmd)) {
+            return MEDIA_CMD_STOPPED;
+        }
+        try {
+            int outcome = nativeDispatchMediaCommand(cmd);
+            if (outcome != MEDIA_CMD_QUEUED) {
+                return outcome;
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeDispatchMediaCommand skipped: " + t.getMessage());
+        }
+        while (MEDIA_COMMANDS.size() >= MAX_PENDING_MEDIA_CMDS) {
+            MEDIA_COMMANDS.poll();
+        }
+        MEDIA_COMMANDS.offer(cmd);
+        return MEDIA_CMD_QUEUED;
+    }
+
+    public String pollMediaCommandInstance() {
+        String cmd = MEDIA_COMMANDS.poll();
+        return cmd != null ? cmd : "";
+    }
+
+    public static String pollMediaCommand() {
+        String cmd = MEDIA_COMMANDS.poll();
+        return cmd != null ? cmd : "";
     }
 
     // =========================================================================
@@ -789,6 +929,26 @@ public class MainActivity extends NativeActivity {
                 @JavascriptInterface
                 public boolean isViewportVisible() {
                     return ytViewportVisible;
+                }
+
+                @JavascriptInterface
+                public void onPlayerReady() {
+                    ytPlayerReady = true;
+                    final String vid = ytCurrentVideoId;
+                    if (vid != null && !vid.isEmpty()) {
+                        runOnUiThread(() -> {
+                            if (ytPlayerView != null && vid.equals(ytCurrentVideoId)) {
+                                boolean playNow = ytViewportVisible;
+                                if (playNow) {
+                                    ytPendingPlayWhenVisible = false;
+                                }
+                                ytPlayerView.evaluateJavascript(
+                                        "if(typeof nmpLoadVideo==='function'){nmpLoadVideo('"
+                                                + vid + "'," + (playNow ? "true" : "false") + ");}",
+                                        null);
+                            }
+                        });
+                    }
                 }
 
                 @JavascriptInterface
@@ -888,56 +1048,189 @@ public class MainActivity extends NativeActivity {
         Log.d(TAG, "YouTube embedded player paused (" + reason + ")");
     }
 
-    public void ytPlayVideoInstance(String videoId) {
-        if (videoId == null || videoId.isEmpty()) return;
+    private static boolean isValidYouTubeVideoId(String videoId) {
+        if (videoId == null || videoId.isEmpty() || videoId.length() > 32) {
+            return false;
+        }
         for (int i = 0; i < videoId.length(); i++) {
             char c = videoId.charAt(i);
             if (!Character.isLetterOrDigit(c) && c != '-' && c != '_') {
-                return;
+                return false;
             }
         }
+        return true;
+    }
+
+    private void resetYtPlayerShellInternal() {
+        ytIsPlaying = false;
+        ytViewportVisible = false;
+        ytPendingPlayWhenVisible = false;
+        ytCurrentVideoId = "";
+        ytPositionMs = 0L;
+        ytDurationMs = 0L;
+        ytStateJson = "";
+        ytShellLoaded = false;
+        ytPlayerReady = false;
+        if (ytOverlayHost != null) {
+            ytOverlayHost.setVisibility(View.GONE);
+        }
+        if (ytPlayerView != null) {
+            try {
+                ytPlayerView.evaluateJavascript("nmpStop();", null);
+                ytPlayerView.loadUrl("about:blank");
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Builds the persistent warm official YouTube IFrame Player shell:
+     * - Resource hints (preconnect/dns-prefetch) eliminate TLS handshake latency
+     * - Base URL & origin bound to https://ch.zerolog.musicplayer
+     * - strict-origin-when-cross-origin referrer policy
+     * - controls:1, autoplay:0 + runtime visibility gate via NmpBridge.isViewportVisible()
+     * - nmpLoadVideo(id, shouldPlay) switches tracks via loadVideoById / cueVideoById
+     *   inside the warm YT.Player without reloading the DOM or iframe_api
+     * - Active-only telemetry timer (zero idle JS timer when paused or prewarmed)
+     */
+    private String buildYtPlayerShellHtml(String initialVideoId, boolean initialShouldPlay) {
+        String safeVid = (initialVideoId != null && isValidYouTubeVideoId(initialVideoId))
+                ? initialVideoId
+                : "";
+        return "<!doctype html><html><head>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<meta name='referrer' content='strict-origin-when-cross-origin'>"
+                + "<link rel='preconnect' href='https://www.youtube.com'>"
+                + "<link rel='preconnect' href='https://www.youtube-nocookie.com'>"
+                + "<link rel='preconnect' href='https://s.ytimg.com'>"
+                + "<link rel='preconnect' href='https://i.ytimg.com'>"
+                + "<link rel='dns-prefetch' href='https://googlevideo.com'>"
+                + "<style>html,body,#p{margin:0;padding:0;width:100%;height:100%;background:#030303;overflow:hidden;}</style>"
+                + "</head><body><div id='p'></div><script>"
+                + "var player=null,ytReady=false,pendingVideoId='" + safeVid + "',pendingShouldPlay="
+                + (initialShouldPlay ? "true" : "false")
+                + ",loadedVideoId='',reportTimer=null;"
+                + "function isVis(){try{return typeof NmpBridge!=='undefined'&&NmpBridge.isViewportVisible();}catch(_){return false;}}"
+                + "function ensureReportTimer(active){"
+                + "if(active&&!reportTimer){reportTimer=setInterval(report,400);}"
+                + "else if(!active&&reportTimer){clearInterval(reportTimer);reportTimer=null;}}"
+                + "function report(){if(!player||!ytReady||!player.getPlayerState)return;"
+                + "var st=player.getPlayerState();"
+                + "var playing=(st===1||st===3);"
+                + "if(playing&&!isVis()){try{player.pauseVideo();}catch(_){}playing=false;ensureReportTimer(false);}"
+                + "var pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);"
+                + "var dur=Math.floor((player.getDuration?player.getDuration():0)*1000);"
+                + "try{NmpBridge.onState(playing,pos,dur);}catch(_){}}"
+                + "function nmpLoadVideo(id,shouldPlay){"
+                + "pendingVideoId=id||'';pendingShouldPlay=!!shouldPlay;"
+                + "if(!player||!ytReady)return;"
+                + "try{"
+                + "if(!pendingVideoId){loadedVideoId='';ensureReportTimer(false);player.stopVideo();report();return;}"
+                + "if(loadedVideoId===pendingVideoId){"
+                + "if(pendingShouldPlay&&isVis()){player.playVideo();ensureReportTimer(true);}"
+                + "else if(!pendingShouldPlay){player.pauseVideo();ensureReportTimer(false);}"
+                + "report();return;}"
+                + "loadedVideoId=pendingVideoId;"
+                + "if(pendingShouldPlay&&isVis()){player.loadVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(true);}"
+                + "else{player.cueVideoById({videoId:pendingVideoId,startSeconds:0});ensureReportTimer(false);}"
+                + "report();"
+                + "}catch(_){}}"
+                + "function nmpSetPlay(p){"
+                + "pendingShouldPlay=!!p;"
+                + "if(!player||!ytReady)return;"
+                + "try{"
+                + "if(p){"
+                + "if(!isVis())return;"
+                + "if(pendingVideoId&&loadedVideoId!==pendingVideoId){loadedVideoId=pendingVideoId;player.loadVideoById({videoId:pendingVideoId,startSeconds:0});}"
+                + "else{player.playVideo();}"
+                + "ensureReportTimer(true);"
+                + "}else{player.pauseVideo();ensureReportTimer(false);}"
+                + "report();"
+                + "}catch(_){}}"
+                + "function nmpSeekMs(ms){if(!player||!ytReady)return;try{player.seekTo(ms/1000.0,true);report();}catch(_){}}"
+                + "function nmpStop(){pendingVideoId='';pendingShouldPlay=false;loadedVideoId='';ensureReportTimer(false);if(!player||!ytReady)return;try{player.stopVideo();report();}catch(_){}}"
+                + "function onYouTubeIframeAPIReady(){"
+                + "var opts={width:'100%',height:'100%',"
+                + "playerVars:{autoplay:0,playsinline:1,controls:1,rel:0,enablejsapi:1,origin:'" + YT_APP_ORIGIN + "'},"
+                + "events:{"
+                + "onReady:function(e){ytReady=true;try{if(typeof NmpBridge!=='undefined')NmpBridge.onPlayerReady();}catch(_){}"
+                + "if(pendingVideoId){"
+                + "if(loadedVideoId===pendingVideoId){if(pendingShouldPlay&&isVis()){try{e.target.playVideo();ensureReportTimer(true);}catch(_){}}}"
+                + "else{nmpLoadVideo(pendingVideoId,pendingShouldPlay);}"
+                + "}},"
+                + "onStateChange:function(e){"
+                + "var active=(e.data===1||e.data===3);"
+                + "if(active&&!isVis()){try{e.target.pauseVideo();}catch(_){}active=false;}"
+                + "ensureReportTimer(active);report();"
+                + "}}};"
+                + "if(pendingVideoId){opts.videoId=pendingVideoId;loadedVideoId=pendingVideoId;}"
+                + "player=new YT.Player('p',opts);"
+                + "}"
+                + "var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.appendChild(tag);"
+                + "</script></body></html>";
+    }
+
+    /**
+     * Lazily prewarms the official YouTube IFrame API shell when the user enters the YouTube tab.
+     * Strictly zero audio/playback (`autoplay:0`, empty videoId, hidden host) until a user selects
+     * a track while the viewport is visible (>= 220x220 dp).
+     */
+    public void ytPrewarmPlayerInstance() {
+        runOnUiThread(() -> {
+            if (ytShellLoaded && ytPlayerView != null) {
+                return;
+            }
+            try {
+                ensureYtPlayerHost();
+                if (ytPlayerView == null) return;
+                if (ytOverlayHost != null && !ytViewportVisible) {
+                    ytOverlayHost.setVisibility(View.GONE);
+                }
+                ytPendingPlayWhenVisible = false;
+                ytIsPlaying = false;
+                ytShellLoaded = true;
+                ytPlayerReady = false;
+                String html = buildYtPlayerShellHtml("", false);
+                ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
+            } catch (Throwable t) {
+                ytShellLoaded = false;
+                Log.w(TAG, "ytPrewarmPlayer skipped: " + t.getMessage());
+            }
+        });
+    }
+
+    public static void ytPrewarmPlayer() {
+        MainActivity act = activeInstance;
+        if (act != null) act.ytPrewarmPlayerInstance();
+    }
+
+    public void ytPlayVideoInstance(String videoId) {
+        if (!isValidYouTubeVideoId(videoId)) return;
         runOnUiThread(() -> {
             try {
+                // HARD COMPLIANCE GUARD: Explicitly stop MediaPlaybackService BEFORE YouTube playback!
+                stopMediaServiceInternal();
                 requestMediaAudioFocus();
                 ensureYtPlayerHost();
                 if (ytPlayerView == null) return;
                 ytCurrentVideoId = videoId;
                 ytIsPlaying = false;
-                ytPendingPlayWhenVisible = true;
                 ytPositionMs = 0L;
                 ytDurationMs = 0L;
-                // Official YouTube IFrame Player API:
-                // - Base URL & origin bound to https://ch.zerolog.musicplayer
-                // - strict-origin-when-cross-origin referrer policy
-                // - autoplay:0 + runtime visibility gate via NmpBridge.isViewportVisible()
-                //   eliminating any hidden-autoplay race while the iframe loads asynchronously.
-                String html = "<!doctype html><html><head>"
-                        + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                        + "<meta name='referrer' content='strict-origin-when-cross-origin'>"
-                        + "<style>html,body,#p{margin:0;padding:0;width:100%;height:100%;background:#030303;overflow:hidden;}</style>"
-                        + "</head><body><div id='p'></div><script>"
-                        + "var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.appendChild(tag);"
-                        + "var player=null;"
-                        + "function isVis(){try{return typeof NmpBridge!=='undefined'&&NmpBridge.isViewportVisible();}catch(_){return false;}}"
-                        + "function onYouTubeIframeAPIReady(){"
-                        + "player=new YT.Player('p',{width:'100%',height:'100%',videoId:'" + videoId + "',"
-                        + "playerVars:{autoplay:0,playsinline:1,controls:1,rel:0,enablejsapi:1,origin:'" + YT_APP_ORIGIN + "'},"
-                        + "events:{onReady:function(e){try{if(isVis()){e.target.playVideo();}}catch(_){}},"
-                        + "onStateChange:function(e){try{if((e.data===1||e.data===3)&&!isVis()){e.target.pauseVideo();}}catch(_){}report();}}});"
-                        + "setInterval(report, 400);"
-                        + "}"
-                        + "function report(){if(!player||!player.getPlayerState)return;"
-                        + "var st=player.getPlayerState();"
-                        + "var playing=(st===1||st===3);"
-                        + "if(playing&&!isVis()){try{player.pauseVideo();}catch(_){}playing=false;}"
-                        + "var pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);"
-                        + "var dur=Math.floor((player.getDuration?player.getDuration():0)*1000);"
-                        + "try{NmpBridge.onState(playing,pos,dur);}catch(_){}}"
-                        + "function nmpSetPlay(p){if(!player)return;try{if(p){if(!isVis())return;player.playVideo();}else{player.pauseVideo();}report();}catch(_){}}"
-                        + "function nmpSeekMs(ms){if(!player)return;try{player.seekTo(ms/1000.0,true);report();}catch(_){}}"
-                        + "function nmpStop(){if(!player)return;try{player.stopVideo();report();}catch(_){}}"
-                        + "</script></body></html>";
-                ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
+                boolean vis = ytViewportVisible;
+                ytPendingPlayWhenVisible = !vis;
+                if (!ytShellLoaded) {
+                    ytShellLoaded = true;
+                    ytPlayerReady = false;
+                    String html = buildYtPlayerShellHtml(videoId, vis);
+                    ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
+                } else {
+                    // Warm persistent YT.Player fast path: switch video inside existing iframe without reloading!
+                    ytPlayerView.evaluateJavascript(
+                            "if(typeof nmpLoadVideo==='function'){nmpLoadVideo('"
+                                    + videoId + "'," + (vis ? "true" : "false") + ");}",
+                            null);
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "ytPlayVideo failed", t);
             }
@@ -987,8 +1280,9 @@ public class MainActivity extends NativeActivity {
             }
             if (ytPlayerView != null) {
                 try {
+                    // Preserve warm YT.Player instance for instant next track start;
+                    // full `about:blank` reset is reserved for Disconnect / onDestroy.
                     ytPlayerView.evaluateJavascript("nmpStop();", null);
-                    ytPlayerView.loadUrl("about:blank");
                 } catch (Throwable ignored) {
                 }
             }
