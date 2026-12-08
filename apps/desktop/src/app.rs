@@ -34,7 +34,7 @@ use nmp_audio::{
     AudioEngine, AudioFormat, AudioOutputBackend, NullAudioOutput, PlaybackPolicyContext,
     TenBandEq, EQ_BAND_COUNT,
 };
-#[cfg(not(feature = "os-keyring"))]
+#[cfg(any(not(feature = "os-keyring"), test))]
 use nmp_auth::MemoryTokenStore;
 #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use nmp_auth::SecretString;
@@ -44,7 +44,7 @@ use nmp_core::{
     RepeatMode, Track, TrackRef,
 };
 use nmp_gpu::{GpuPreference, RepaintDecision, RepaintPolicy};
-use nmp_platform::{open_external_https_url, SingleInstanceGuard};
+use nmp_platform::SingleInstanceGuard;
 use nmp_storage::Storage;
 use nmp_ui::next_repeat_mode;
 use parking_lot::Mutex;
@@ -87,6 +87,25 @@ const COMPILED_YOUTUBE_CLIENT_ID: Option<&str> = option_env!("NMP_YOUTUBE_CLIENT
 
 #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 const PENDING_OAUTH_TTL: Duration = Duration::from_secs(300);
+
+/// Deterministic default loopback port for official desktop OAuth 2.0 PKCE callbacks
+/// (`http://127.0.0.1:43821/callback`). Falls back to ephemeral port `0` in `LocalBridge::start`
+/// if already occupied, or may be overridden via `NMP_OAUTH_PORT`.
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+pub const DEFAULT_OAUTH_LOOPBACK_PORT: u16 = 43821;
+
+/// Keyring account namespace for user-configured personal Developer/Test OAuth Client IDs.
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+const OAUTH_CLIENT_ID_ACCOUNT: &str = "oauth-client-id";
+
+/// Resolves the preferred loopback OAuth port (`NMP_OAUTH_PORT` if valid > 0, else `43821`).
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+pub fn resolve_oauth_loopback_port(env_port: Option<&str>) -> u16 {
+    env_port
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_OAUTH_LOOPBACK_PORT)
+}
 
 /// Local-only 10-band EQ presets (strictly blocked for commercial providers).
 pub const EQ_PRESET_FLAT: [f32; EQ_BAND_COUNT] = [0.0; EQ_BAND_COUNT];
@@ -639,7 +658,7 @@ impl PagedLocalLibrary {
 enum DesktopTokenStore {
     #[cfg(feature = "os-keyring")]
     Keyring(nmp_auth::OsKeyringTokenStore),
-    #[cfg(not(feature = "os-keyring"))]
+    #[cfg(any(not(feature = "os-keyring"), test))]
     Memory(MemoryTokenStore),
 }
 
@@ -655,6 +674,12 @@ impl DesktopTokenStore {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn in_memory() -> Self {
+        Self::Memory(MemoryTokenStore::new())
+    }
+
     #[allow(dead_code)]
     fn save(
         &self,
@@ -665,7 +690,7 @@ impl DesktopTokenStore {
         match self {
             #[cfg(feature = "os-keyring")]
             Self::Keyring(k) => k.save(provider, account, tokens),
-            #[cfg(not(feature = "os-keyring"))]
+            #[cfg(any(not(feature = "os-keyring"), test))]
             Self::Memory(m) => m.save(provider, account, tokens),
         }
     }
@@ -679,7 +704,7 @@ impl DesktopTokenStore {
         match self {
             #[cfg(feature = "os-keyring")]
             Self::Keyring(k) => k.load(provider, account),
-            #[cfg(not(feature = "os-keyring"))]
+            #[cfg(any(not(feature = "os-keyring"), test))]
             Self::Memory(m) => m.load(provider, account),
         }
     }
@@ -693,9 +718,41 @@ impl DesktopTokenStore {
         match self {
             #[cfg(feature = "os-keyring")]
             Self::Keyring(k) => k.delete(provider, account),
-            #[cfg(not(feature = "os-keyring"))]
+            #[cfg(any(not(feature = "os-keyring"), test))]
             Self::Memory(m) => m.delete(provider, account),
         }
+    }
+
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    fn save_oauth_client_id(
+        &self,
+        provider: ProviderId,
+        client_id: &str,
+    ) -> std::result::Result<(), nmp_auth::AuthError> {
+        let record = OAuthTokenSet {
+            access_token: SecretString::new(client_id.to_string()),
+            refresh_token: None,
+            expires_at_epoch_s: 0,
+            scopes: Vec::new(),
+        };
+        self.save(provider, &AccountId::new(OAUTH_CLIENT_ID_ACCOUNT), &record)
+    }
+
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    fn load_oauth_client_id(&self, provider: ProviderId) -> Option<String> {
+        self.load(provider, &AccountId::new(OAUTH_CLIENT_ID_ACCOUNT))
+            .ok()
+            .flatten()
+            .map(|ts| ts.access_token.expose_secret().trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    fn delete_oauth_client_id(
+        &self,
+        provider: ProviderId,
+    ) -> std::result::Result<(), nmp_auth::AuthError> {
+        self.delete(provider, &AccountId::new(OAUTH_CLIENT_ID_ACCOUNT))
     }
 }
 
@@ -1089,6 +1146,10 @@ enum AsyncEvent {
         spotify: Option<OAuthTokenSet>,
         #[cfg(feature = "provider-youtube")]
         youtube: Option<OAuthTokenSet>,
+        #[cfg(feature = "provider-spotify-live")]
+        spotify_client_id: Option<String>,
+        #[cfg(feature = "provider-youtube")]
+        youtube_client_id: Option<String>,
     },
 }
 
@@ -1135,6 +1196,12 @@ pub struct NativeMusicPlayerApp {
     pub search_query: String,
     pub focus_search_requested: bool,
     pub local_music_dir_input: String,
+    #[cfg(feature = "provider-youtube")]
+    pub youtube_client_id_input: String,
+    #[cfg(feature = "provider-spotify-live")]
+    pub spotify_client_id_input: String,
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    pub oauth_setup_highlight: bool,
 
     // Strictly isolated per-provider namespaces (Arc-backed for small libraries;
     // SQLite-backed sliding-window `PagedLocalLibrary` for large 2k..100k+ libraries!)
@@ -1248,6 +1315,15 @@ pub struct NativeMusicPlayerApp {
     pending_oauth: Option<PendingOAuth>,
     #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     keyring_restore_pending: bool,
+    #[cfg(feature = "provider-youtube")]
+    youtube_client_id_saved: bool,
+    #[cfg(feature = "provider-spotify-live")]
+    spotify_client_id_saved: bool,
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    client_id_keyring_checked: bool,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    last_opened_external_url: Option<String>,
 
     audio_tx: Option<mpsc::Sender<AudioCmd>>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
@@ -1375,6 +1451,20 @@ impl NativeMusicPlayerApp {
             search_query: String::new(),
             focus_search_requested: false,
             local_music_dir_input: dir_input,
+            #[cfg(feature = "provider-youtube")]
+            youtube_client_id_input: COMPILED_YOUTUBE_CLIENT_ID
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string(),
+            #[cfg(feature = "provider-spotify-live")]
+            spotify_client_id_input: COMPILED_SPOTIFY_CLIENT_ID
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string(),
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+            oauth_setup_highlight: false,
             local_tracks: Arc::new(Vec::new()),
             local_index: TrackSearchIndex::default(),
             paged_local: None,
@@ -1479,6 +1569,14 @@ impl NativeMusicPlayerApp {
             pending_oauth: None,
             #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
             keyring_restore_pending: prefs.has_saved_session,
+            #[cfg(feature = "provider-youtube")]
+            youtube_client_id_saved: false,
+            #[cfg(feature = "provider-spotify-live")]
+            spotify_client_id_saved: false,
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+            client_id_keyring_checked: false,
+            #[cfg(test)]
+            last_opened_external_url: None,
             audio_tx: None,
             telemetry,
             audio_stop,
@@ -1578,10 +1676,8 @@ impl NativeMusicPlayerApp {
     #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     fn ensure_bridge(&mut self) -> Option<&LocalBridge> {
         if self.bridge.is_none() {
-            let configured_port = std::env::var("NMP_OAUTH_PORT")
-                .ok()
-                .and_then(|s| s.parse::<u16>().ok())
-                .filter(|&p| p > 0);
+            let env_port = std::env::var("NMP_OAUTH_PORT").ok();
+            let configured_port = Some(resolve_oauth_loopback_port(env_port.as_deref()));
             self.bridge = LocalBridge::start(
                 self.bridge_tx.clone(),
                 self.egui_ctx.clone(),
@@ -1591,12 +1687,184 @@ impl NativeMusicPlayerApp {
         self.bridge.as_ref()
     }
 
+    /// Returns the active loopback bridge callback URI if started, or the deterministic
+    /// default callback URI (`http://127.0.0.1:43821/callback`, or `NMP_OAUTH_PORT`).
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    pub fn oauth_redirect_uri_display(&self) -> String {
+        if let Some(b) = &self.bridge {
+            return b.oauth_redirect_uri();
+        }
+        let env_port = std::env::var("NMP_OAUTH_PORT").ok();
+        let port = resolve_oauth_loopback_port(env_port.as_deref());
+        format!("http://127.0.0.1:{port}/callback")
+    }
+
+    /// Lazily loads any saved Developer Test OAuth Client IDs from the OS keyring once
+    /// when Settings opens or before OAuth starts (keeps cold-start at 0 keyring IPC).
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    pub fn hydrate_oauth_client_ids_from_keyring(&mut self) {
+        if self.client_id_keyring_checked {
+            return;
+        }
+        self.client_id_keyring_checked = true;
+        #[cfg(feature = "provider-youtube")]
+        self.hydrate_youtube_client_id_from_keyring();
+        #[cfg(feature = "provider-spotify-live")]
+        self.hydrate_spotify_client_id_from_keyring();
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    fn hydrate_youtube_client_id_from_keyring(&mut self) {
+        if let Some(cid) = self
+            .token_store
+            .load_oauth_client_id(ProviderId::YouTubeMusic)
+        {
+            if self.youtube_client_id_input.trim().is_empty()
+                || COMPILED_YOUTUBE_CLIENT_ID
+                    .map(str::trim)
+                    .is_some_and(|c| c == self.youtube_client_id_input.trim())
+            {
+                self.youtube_client_id_input = cid;
+            }
+            self.youtube_client_id_saved = true;
+        }
+    }
+
+    #[cfg(feature = "provider-spotify-live")]
+    fn hydrate_spotify_client_id_from_keyring(&mut self) {
+        if let Some(cid) = self.token_store.load_oauth_client_id(ProviderId::Spotify) {
+            if self.spotify_client_id_input.trim().is_empty()
+                || COMPILED_SPOTIFY_CLIENT_ID
+                    .map(str::trim)
+                    .is_some_and(|c| c == self.spotify_client_id_input.trim())
+            {
+                self.spotify_client_id_input = cid;
+            }
+            self.spotify_client_id_saved = true;
+        }
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    pub fn effective_youtube_client_id(&self) -> Option<String> {
+        let typed = self.youtube_client_id_input.trim();
+        if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some(typed.to_string());
+        }
+        COMPILED_YOUTUBE_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    pub fn save_youtube_client_id(&mut self) -> bool {
+        let trimmed = self.youtube_client_id_input.trim().to_string();
+        self.youtube_client_id_input = trimmed.clone();
+        if trimmed.is_empty() {
+            let _ = self
+                .token_store
+                .delete_oauth_client_id(ProviderId::YouTubeMusic);
+            self.youtube_client_id_saved = false;
+            self.persist_prefs();
+            self.notify("YouTube OAuth Client ID geleert.");
+            return false;
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            self.notify("Ungültige OAuth Client ID (keine Leer- oder Steuerzeichen erlaubt).");
+            return false;
+        }
+        match self
+            .token_store
+            .save_oauth_client_id(ProviderId::YouTubeMusic, &trimmed)
+        {
+            Ok(()) => {
+                self.youtube_client_id_saved = true;
+                self.client_id_keyring_checked = true;
+                self.persist_prefs();
+                self.notify("YouTube OAuth Client ID sicher im OS-Schlüsselbund gespeichert.");
+            }
+            Err(_) => {
+                self.notify(
+                    "OS-Schlüsselbund nicht verfügbar — Client ID nur im RAM für diese Sitzung aktiv (kein Klartext gespeichert).",
+                );
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    pub fn clear_youtube_client_id(&mut self) {
+        self.youtube_client_id_input.clear();
+        self.youtube_client_id_saved = false;
+        let _ = self
+            .token_store
+            .delete_oauth_client_id(ProviderId::YouTubeMusic);
+        self.persist_prefs();
+        self.notify("YouTube OAuth Client ID aus dem OS-Schlüsselbund entfernt.");
+    }
+
+    #[cfg(feature = "provider-spotify-live")]
+    pub fn effective_spotify_client_id(&self) -> Option<String> {
+        let typed = self.spotify_client_id_input.trim();
+        if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some(typed.to_string());
+        }
+        COMPILED_SPOTIFY_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    #[cfg(feature = "provider-spotify-live")]
+    pub fn save_spotify_client_id(&mut self) -> bool {
+        let trimmed = self.spotify_client_id_input.trim().to_string();
+        self.spotify_client_id_input = trimmed.clone();
+        if trimmed.is_empty() {
+            let _ = self.token_store.delete_oauth_client_id(ProviderId::Spotify);
+            self.spotify_client_id_saved = false;
+            self.persist_prefs();
+            self.notify("Spotify OAuth Client ID geleert.");
+            return false;
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            self.notify("Ungültige OAuth Client ID (keine Leer- oder Steuerzeichen erlaubt).");
+            return false;
+        }
+        match self
+            .token_store
+            .save_oauth_client_id(ProviderId::Spotify, &trimmed)
+        {
+            Ok(()) => {
+                self.spotify_client_id_saved = true;
+                self.client_id_keyring_checked = true;
+                self.persist_prefs();
+                self.notify("Spotify OAuth Client ID sicher im OS-Schlüsselbund gespeichert.");
+            }
+            Err(_) => {
+                self.notify(
+                    "OS-Schlüsselbund nicht verfügbar — Client ID nur im RAM für diese Sitzung aktiv (kein Klartext gespeichert).",
+                );
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "provider-spotify-live")]
+    pub fn clear_spotify_client_id(&mut self) {
+        self.spotify_client_id_input.clear();
+        self.spotify_client_id_saved = false;
+        let _ = self.token_store.delete_oauth_client_id(ProviderId::Spotify);
+        self.persist_prefs();
+        self.notify("Spotify OAuth Client ID aus dem OS-Schlüsselbund entfernt.");
+    }
+
     #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     fn start_deferred_keyring_restore(&mut self) {
         if !self.keyring_restore_pending {
             return;
         }
         self.keyring_restore_pending = false;
+        self.client_id_keyring_checked = true;
         let store = Arc::clone(&self.token_store);
         let tx = self.async_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -1608,11 +1876,19 @@ impl NativeMusicPlayerApp {
                 let spotify = store.load(ProviderId::Spotify, &acc).ok().flatten();
                 #[cfg(feature = "provider-youtube")]
                 let youtube = store.load(ProviderId::YouTubeMusic, &acc).ok().flatten();
+                #[cfg(feature = "provider-spotify-live")]
+                let spotify_client_id = store.load_oauth_client_id(ProviderId::Spotify);
+                #[cfg(feature = "provider-youtube")]
+                let youtube_client_id = store.load_oauth_client_id(ProviderId::YouTubeMusic);
                 let _ = tx.send(AsyncEvent::KeyringRestored {
                     #[cfg(feature = "provider-spotify-live")]
                     spotify,
                     #[cfg(feature = "provider-youtube")]
                     youtube,
+                    #[cfg(feature = "provider-spotify-live")]
+                    spotify_client_id,
+                    #[cfg(feature = "provider-youtube")]
+                    youtube_client_id,
                 });
                 if let Some(c) = ctx {
                     c.request_repaint();
@@ -1621,7 +1897,12 @@ impl NativeMusicPlayerApp {
     }
 
     pub fn open_external_url(&mut self, url: &str) {
-        if let Err(err) = open_external_https_url(url) {
+        #[cfg(test)]
+        {
+            self.last_opened_external_url = Some(url.to_string());
+        }
+        #[cfg(not(test))]
+        if let Err(err) = nmp_platform::open_external_https_url(url) {
             self.notify(format!("Externer Link abgelehnt: {err}"));
         }
     }
@@ -1636,6 +1917,20 @@ impl NativeMusicPlayerApp {
         #[cfg(feature = "provider-youtube")]
         {
             any |= self.youtube_token.is_some();
+        }
+        any
+    }
+
+    fn has_any_saved_oauth_client_id(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut any = false;
+        #[cfg(feature = "provider-spotify-live")]
+        {
+            any |= self.spotify_client_id_saved;
+        }
+        #[cfg(feature = "provider-youtube")]
+        {
+            any |= self.youtube_client_id_saved;
         }
         any
     }
@@ -1664,7 +1959,8 @@ impl NativeMusicPlayerApp {
                 perf_hud_enabled: self.perf_hud.is_enabled(),
                 close_to_background: self.close_to_background,
                 music_dir,
-                has_saved_session: self.has_any_connected_provider(),
+                has_saved_session: self.has_any_connected_provider()
+                    || self.has_any_saved_oauth_client_id(),
             },
         );
     }
@@ -2445,14 +2741,18 @@ impl NativeMusicPlayerApp {
         self.workspace = ActiveWorkspace::YouTube;
         self.persist_prefs();
 
-        if let Some(cid) = COMPILED_YOUTUBE_CLIENT_ID.filter(|s| !s.trim().is_empty()) {
+        if self.effective_youtube_client_id().is_none() {
+            self.hydrate_youtube_client_id_from_keyring();
+        }
+
+        if let Some(cid) = self.effective_youtube_client_id() {
             if let Some(bridge) = self.ensure_bridge() {
                 let redirect_uri = bridge.oauth_redirect_uri();
                 let pkce = PkceChallenge::generate();
                 if let Ok(mut url) = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
                 {
                     url.query_pairs_mut()
-                        .append_pair("client_id", cid)
+                        .append_pair("client_id", &cid)
                         .append_pair("response_type", "code")
                         .append_pair("redirect_uri", &redirect_uri)
                         .append_pair("code_challenge_method", "S256")
@@ -2464,25 +2764,32 @@ impl NativeMusicPlayerApp {
                         );
                     self.pending_oauth = Some(PendingOAuth {
                         provider: ProviderId::YouTubeMusic,
-                        client_id: cid.to_string(),
+                        client_id: cid,
                         token_url: "https://oauth2.googleapis.com/token".to_string(),
                         redirect_uri,
                         pkce,
                         created_at: Instant::now(),
                     });
+                    self.settings_modal_open = false;
+                    self.oauth_setup_highlight = false;
                     self.open_external_url(url.as_str());
-                    self.notify("Google OAuth im System-Browser geöffnet…");
+                    self.notify("Google OAuth (PKCE S256) im System-Browser geöffnet…");
                     return;
                 }
             }
         }
 
-        self.youtube_state = ConnectionState::Unavailable(
-            "Öffentliche Google OAuth-Freigabe ausstehend — offizielles YouTube Music im Browser geöffnet."
-                .to_string(),
-        );
-        self.open_external_url("https://music.youtube.com/");
-        self.notify("Offizielles YouTube Music im Browser geöffnet (OAuth-Freigabe ausstehend).");
+        // `provider-youtube` enabled, but no Client ID configured yet:
+        // DO NOT redirect to music.youtube.com automatically — open Settings on Developer OAuth setup.
+        let redirect_uri = self.oauth_redirect_uri_display();
+        self.settings_modal_open = true;
+        self.oauth_setup_highlight = true;
+        self.youtube_state = ConnectionState::Unavailable(format!(
+            "Google OAuth Client ID fehlt — bitte in den Einstellungen eintragen & Redirect URI {redirect_uri} in der Google Cloud Console registrieren."
+        ));
+        self.notify(format!(
+            "Bitte Google OAuth Client ID in den Einstellungen eintragen & {redirect_uri} registrieren."
+        ));
     }
 
     #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
@@ -2494,14 +2801,17 @@ impl NativeMusicPlayerApp {
 
         #[cfg(feature = "provider-spotify-live")]
         {
-            if let Some(cid) = COMPILED_SPOTIFY_CLIENT_ID.filter(|s| !s.trim().is_empty()) {
+            if self.effective_spotify_client_id().is_none() {
+                self.hydrate_spotify_client_id_from_keyring();
+            }
+            if let Some(cid) = self.effective_spotify_client_id() {
                 if let Some(bridge) = self.ensure_bridge() {
                     let redirect_uri = bridge.oauth_redirect_uri();
                     let pkce = PkceChallenge::generate();
                     let scopes = "playlist-read-private user-library-read user-read-playback-state user-modify-playback-state";
                     if let Ok(mut url) = url::Url::parse("https://accounts.spotify.com/authorize") {
                         url.query_pairs_mut()
-                            .append_pair("client_id", cid)
+                            .append_pair("client_id", &cid)
                             .append_pair("response_type", "code")
                             .append_pair("redirect_uri", &redirect_uri)
                             .append_pair("code_challenge_method", "S256")
@@ -2510,27 +2820,45 @@ impl NativeMusicPlayerApp {
                             .append_pair("scope", scopes);
                         self.pending_oauth = Some(PendingOAuth {
                             provider: ProviderId::Spotify,
-                            client_id: cid.to_string(),
+                            client_id: cid,
                             token_url: "https://accounts.spotify.com/api/token".to_string(),
                             redirect_uri,
                             pkce,
                             created_at: Instant::now(),
                         });
+                        self.settings_modal_open = false;
+                        self.oauth_setup_highlight = false;
                         self.open_external_url(url.as_str());
-                        self.notify("Spotify OAuth im System-Browser geöffnet…");
+                        self.notify("Spotify OAuth (PKCE S256) im System-Browser geöffnet…");
                         return;
                     }
                 }
             }
+
+            // `provider-spotify-live` enabled, but no Client ID configured yet:
+            // DO NOT redirect to open.spotify.com automatically — open Settings on Developer OAuth setup.
+            let redirect_uri = self.oauth_redirect_uri_display();
+            self.settings_modal_open = true;
+            self.oauth_setup_highlight = true;
+            self.spotify_state = ConnectionState::Unavailable(format!(
+                "Spotify Developer Client ID fehlt — bitte in den Einstellungen eintragen & Redirect URI {redirect_uri} im Spotify Developer Dashboard registrieren."
+            ));
+            self.notify(format!(
+                "Bitte Spotify Developer Client ID in den Einstellungen eintragen & {redirect_uri} registrieren."
+            ));
         }
 
-        // Default `edition-multi-gated` (or unconfigured client ID): truthful Policy III.5 handoff!
-        self.spotify_state = ConnectionState::Unavailable(
-            "Approval Pending (Spotify Policy III.5) — offizieller Spotify Web-Handoff geöffnet."
-                .to_string(),
-        );
-        self.open_external_url("https://open.spotify.com/");
-        self.notify("Approval Pending — offizielles Spotify im Browser geöffnet.");
+        // Default `edition-multi-gated` (`not(feature = "provider-spotify-live")`):
+        // truthful Policy III.5 handoff!
+        #[cfg(not(feature = "provider-spotify-live"))]
+        {
+            self.spotify_state = ConnectionState::Unavailable(
+                "Approval Pending (Spotify Policy III.5) — offizieller Spotify Web-Handoff geöffnet."
+                    .to_string(),
+            );
+            self.open_external_url("https://open.spotify.com/");
+            self.notify("Approval Pending — offizielles Spotify im Browser geöffnet.");
+        }
     }
 
     #[cfg(feature = "provider-youtube")]
@@ -3348,7 +3676,7 @@ impl NativeMusicPlayerApp {
                                     }
                                     Err(e) => {
                                         let _ = tx.send(AsyncEvent::Toast(e.to_string()));
-                                        let _ = open_external_https_url(&ext);
+                                        let _ = nmp_platform::open_external_https_url(&ext);
                                     }
                                 }
                                 if let Some(c) = ctx {
@@ -3930,20 +4258,48 @@ impl NativeMusicPlayerApp {
                     spotify,
                     #[cfg(feature = "provider-youtube")]
                     youtube,
+                    #[cfg(feature = "provider-spotify-live")]
+                    spotify_client_id,
+                    #[cfg(feature = "provider-youtube")]
+                    youtube_client_id,
                 } => {
                     #[cfg(feature = "provider-spotify-live")]
-                    if let Some(ts) = spotify {
-                        self.spotify_token = Some(ts.access_token);
-                        self.spotify_state = ConnectionState::Connected;
-                        self.dismiss_welcome = true;
-                        self.sync_spotify_library();
+                    {
+                        if let Some(cid) = spotify_client_id {
+                            if self.spotify_client_id_input.trim().is_empty()
+                                || COMPILED_SPOTIFY_CLIENT_ID
+                                    .map(str::trim)
+                                    .is_some_and(|c| c == self.spotify_client_id_input.trim())
+                            {
+                                self.spotify_client_id_input = cid;
+                            }
+                            self.spotify_client_id_saved = true;
+                        }
+                        if let Some(ts) = spotify {
+                            self.spotify_token = Some(ts.access_token);
+                            self.spotify_state = ConnectionState::Connected;
+                            self.dismiss_welcome = true;
+                            self.sync_spotify_library();
+                        }
                     }
                     #[cfg(feature = "provider-youtube")]
-                    if let Some(ts) = youtube {
-                        self.youtube_token = Some(ts.access_token);
-                        self.youtube_state = ConnectionState::Connected;
-                        self.dismiss_welcome = true;
-                        self.sync_youtube_library();
+                    {
+                        if let Some(cid) = youtube_client_id {
+                            if self.youtube_client_id_input.trim().is_empty()
+                                || COMPILED_YOUTUBE_CLIENT_ID
+                                    .map(str::trim)
+                                    .is_some_and(|c| c == self.youtube_client_id_input.trim())
+                            {
+                                self.youtube_client_id_input = cid;
+                            }
+                            self.youtube_client_id_saved = true;
+                        }
+                        if let Some(ts) = youtube {
+                            self.youtube_token = Some(ts.access_token);
+                            self.youtube_state = ConnectionState::Connected;
+                            self.dismiss_welcome = true;
+                            self.sync_youtube_library();
+                        }
                     }
                 }
             }
@@ -5194,6 +5550,188 @@ mod tests {
         let vault_path = app.ensure_offline_ui().vault_dir().join("obj.zlof");
         assert!(NativeMusicPlayerApp::validate_transfer_path_not_vault(&vault_path).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+    #[test]
+    fn default_oauth_loopback_port_is_43821_with_env_override() {
+        assert_eq!(DEFAULT_OAUTH_LOOPBACK_PORT, 43821);
+        assert_eq!(resolve_oauth_loopback_port(None), 43821);
+        assert_eq!(resolve_oauth_loopback_port(Some("")), 43821);
+        assert_eq!(resolve_oauth_loopback_port(Some("0")), 43821);
+        assert_eq!(resolve_oauth_loopback_port(Some("invalid")), 43821);
+        assert_eq!(resolve_oauth_loopback_port(Some(" 49123 ")), 49123);
+
+        let dir = test_temp_dir("oauth-port");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        if std::env::var("NMP_OAUTH_PORT").is_err() {
+            assert_eq!(
+                app.oauth_redirect_uri_display(),
+                "http://127.0.0.1:43821/callback"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    #[test]
+    fn desktop_youtube_dev_oauth_client_id_keyring_and_settings_redirect() {
+        let dir = test_temp_dir("yt-dev-oauth");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let store = Arc::new(DesktopTokenStore::in_memory());
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        app.token_store = Arc::clone(&store);
+        app.youtube_client_id_input.clear();
+
+        // When no Client ID is configured, clicking Connect opens Settings instead of launching music.youtube.com
+        if COMPILED_YOUTUBE_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert!(app.effective_youtube_client_id().is_none());
+            app.start_youtube_one_click_login();
+            assert!(app.settings_modal_open);
+            assert!(app.oauth_setup_highlight);
+            assert!(app.pending_oauth.is_none());
+            assert!(
+                app.last_opened_external_url.is_none(),
+                "missing Client ID MUST NOT auto-redirect to external browser"
+            );
+        }
+
+        // Reject whitespace-corrupted Client IDs
+        app.youtube_client_id_input = "bad client id".to_string();
+        assert!(!app.save_youtube_client_id());
+
+        // Save valid personal Developer OAuth Client ID into token_store (NEVER desktop_prefs.json!)
+        let test_cid = "1234567890-devtest.apps.googleusercontent.com";
+        app.youtube_client_id_input = format!("  {test_cid}  ");
+        assert!(app.save_youtube_client_id());
+        assert_eq!(app.effective_youtube_client_id().as_deref(), Some(test_cid));
+        assert_eq!(
+            store.load_oauth_client_id(ProviderId::YouTubeMusic).as_deref(),
+            Some(test_cid)
+        );
+
+        let prefs_raw =
+            std::fs::read_to_string(dir.join("desktop_prefs.json")).expect("prefs written");
+        assert!(!prefs_raw.contains("youtube_client_id"));
+        assert!(!prefs_raw.contains(test_cid));
+
+        // Verify a second app instance hydrates the Client ID from token_store
+        let storage2 = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app2 = NativeMusicPlayerApp::new_headless_in_dir(storage2, None, None, dir.clone());
+        app2.token_store = Arc::clone(&store);
+        app2.youtube_client_id_input.clear();
+        app2.hydrate_oauth_client_ids_from_keyring();
+        assert_eq!(app2.effective_youtube_client_id().as_deref(), Some(test_cid));
+
+        // Launching login with configured Client ID starts official PKCE S256 OAuth (no client_secret)
+        app2.start_youtube_one_click_login();
+        assert!(app2.pending_oauth.is_some());
+        assert!(!app2.settings_modal_open);
+        let opened = app2
+            .last_opened_external_url
+            .as_deref()
+            .expect("PKCE authorize URL opened");
+        assert!(opened.starts_with("https://accounts.google.com/o/oauth2/v2/auth"));
+        assert!(opened.contains("code_challenge_method=S256"));
+        assert!(opened.contains(test_cid));
+        assert!(!opened.contains("client_secret"));
+
+        // Clear removes entry from token_store
+        app2.clear_youtube_client_id();
+        assert!(store.load_oauth_client_id(ProviderId::YouTubeMusic).is_none());
+        assert!(app2.youtube_client_id_input.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "provider-spotify-live")]
+    #[test]
+    fn desktop_spotify_dev_oauth_client_id_keyring_and_settings_redirect() {
+        let dir = test_temp_dir("sp-dev-oauth");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let store = Arc::new(DesktopTokenStore::in_memory());
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        app.token_store = Arc::clone(&store);
+        app.spotify_client_id_input.clear();
+
+        // When no Client ID is configured, clicking Connect opens Settings instead of launching open.spotify.com
+        if COMPILED_SPOTIFY_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert!(app.effective_spotify_client_id().is_none());
+            app.start_spotify_one_click_login();
+            assert!(app.settings_modal_open);
+            assert!(app.oauth_setup_highlight);
+            assert!(app.pending_oauth.is_none());
+            assert!(
+                app.last_opened_external_url.is_none(),
+                "missing Client ID MUST NOT auto-redirect to external browser"
+            );
+        }
+
+        // Save valid personal Developer Client ID into token_store (NEVER desktop_prefs.json!)
+        let test_cid = "0123456789abcdef0123456789abcdef";
+        app.spotify_client_id_input = format!("  {test_cid}  ");
+        assert!(app.save_spotify_client_id());
+        assert_eq!(app.effective_spotify_client_id().as_deref(), Some(test_cid));
+        assert_eq!(
+            store.load_oauth_client_id(ProviderId::Spotify).as_deref(),
+            Some(test_cid)
+        );
+
+        let prefs_raw =
+            std::fs::read_to_string(dir.join("desktop_prefs.json")).expect("prefs written");
+        assert!(!prefs_raw.contains("spotify_client_id"));
+        assert!(!prefs_raw.contains(test_cid));
+
+        // Verify hydration + PKCE S256 authorize URL
+        let storage2 = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app2 = NativeMusicPlayerApp::new_headless_in_dir(storage2, None, None, dir.clone());
+        app2.token_store = Arc::clone(&store);
+        app2.spotify_client_id_input.clear();
+        app2.hydrate_oauth_client_ids_from_keyring();
+        assert_eq!(app2.effective_spotify_client_id().as_deref(), Some(test_cid));
+
+        app2.start_spotify_one_click_login();
+        assert!(app2.pending_oauth.is_some());
+        assert!(!app2.settings_modal_open);
+        let opened = app2
+            .last_opened_external_url
+            .as_deref()
+            .expect("PKCE authorize URL opened");
+        assert!(opened.starts_with("https://accounts.spotify.com/authorize"));
+        assert!(opened.contains("code_challenge_method=S256"));
+        assert!(opened.contains(test_cid));
+        assert!(!opened.contains("client_secret"));
+
+        // Clear removes entry from token_store
+        app2.clear_spotify_client_id();
+        assert!(store.load_oauth_client_id(ProviderId::Spotify).is_none());
+        assert!(app2.spotify_client_id_input.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "provider-spotify-gated", not(feature = "provider-spotify-live")))]
+    #[test]
+    fn desktop_spotify_gated_edition_preserves_policy_handoff() {
+        let dir = test_temp_dir("sp-gated-handoff");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        app.start_spotify_one_click_login();
+        assert_eq!(
+            app.last_opened_external_url.as_deref(),
+            Some("https://open.spotify.com/")
+        );
+        assert!(matches!(app.spotify_state, ConnectionState::Unavailable(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

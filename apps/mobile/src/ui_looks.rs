@@ -17,7 +17,8 @@ use nmp_ui::format_duration_ms;
 
 use crate::artwork::ArtworkPipeline;
 use crate::connectors::{
-    ActiveWorkspace, ConnectionState, PlaybackDomain, SPOTIFY_LIVE_API_ENABLED,
+    ActiveWorkspace, ConnectionState, PlaybackDomain, MOBILE_OAUTH_REDIRECT_URI,
+    SPOTIFY_LIVE_API_ENABLED,
 };
 use crate::theme::{
     blend_color, mode_accent, palette_for, sfont_bold, sfont_medium, sfont_mono, sfont_mono_medium,
@@ -1355,16 +1356,17 @@ fn render_provider_status_or_connect(
                     "Deine Spotify-Sitzung ist abgelaufen (HTTP 401). Lokale Tokens & Metadaten wurden gelöscht — bitte erneut anmelden.",
                     "Neu anmelden",
                 ),
-                ConnectionState::Unavailable(m) => (
-                    "Freigabe ausstehend",
-                    p.warning,
-                    m.as_str(),
-                    if SPOTIFY_LIVE_API_ENABLED {
-                        "Connect Spotify"
+                ConnectionState::Unavailable(m) => {
+                    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+                    let (badge, cta) = if app.effective_spotify_client_id().is_some() {
+                        ("Bereit", "Connect Spotify")
                     } else {
-                        "In Spotify öffnen"
-                    },
-                ),
+                        ("Client ID fehlt", "OAuth Client ID einrichten")
+                    };
+                    #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+                    let (badge, cta) = ("Freigabe ausstehend", "In Spotify öffnen");
+                    (badge, p.warning, m.as_str(), cta)
+                }
                 ConnectionState::Denied(m) => ("Zugriff verweigert", p.danger, m.as_str(), "Erneut versuchen"),
                 ConnectionState::Cancelled => (
                     "Abgebrochen",
@@ -1471,7 +1473,16 @@ fn render_provider_status_or_connect(
                     "Neu anmelden",
                 ),
                 ConnectionState::Unavailable(m) => {
-                    ("Freigabe ausstehend", p.warning, m.as_str(), "Connect YouTube Music")
+                    if app.effective_youtube_client_id().is_some() {
+                        ("Bereit", p.warning, m.as_str(), "Connect YouTube Music")
+                    } else {
+                        (
+                            "Client ID fehlt",
+                            p.warning,
+                            m.as_str(),
+                            "OAuth Client ID einrichten",
+                        )
+                    }
                 }
                 ConnectionState::Denied(m) => ("Zugriff verweigert", p.danger, m.as_str(), "Erneut versuchen"),
                 ConnectionState::Cancelled => (
@@ -4022,7 +4033,7 @@ fn render_profile_sheet(
                 p,
                 scale,
                 Icon::Settings,
-                "Einstellungen (Design, Schriftgröße, Cache)",
+                "Einstellungen (OAuth Client ID, Design, Cache)",
             ) {
                 app.profile_sheet_open = false;
                 app.settings_sheet_open = true;
@@ -4113,6 +4124,14 @@ fn render_settings_sheet(
     insets: SafeInsets,
 ) {
     let mut open = app.settings_sheet_open;
+    let mut save_and_connect_youtube = false;
+    let mut clear_youtube_client_id = false;
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    let mut save_and_connect_spotify = false;
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    let mut clear_spotify_client_id = false;
+    let mut copied_redirect_uri = false;
+
     render_modal_sheet(
         ctx,
         p,
@@ -4121,8 +4140,8 @@ fn render_settings_sheet(
         insets,
         "settings",
         "Einstellungen",
-        0.76,
-        580.0,
+        0.82,
+        640.0,
         &mut open,
         |ui, w| {
             let content_w = (w - 40.0).max(200.0);
@@ -4130,6 +4149,203 @@ fn render_settings_sheet(
                 ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
                 ui.vertical(|ui| {
                     ui.set_width(content_w);
+
+                    // 0. Developer / Internal Test OAuth (PKCE S256) — Android Keystore only
+                    let card_stroke = if app.oauth_setup_highlight {
+                        Stroke::new(2.0_f32, p.accent)
+                    } else {
+                        p.border_stroke()
+                    };
+                    egui::Frame::new()
+                        .fill(p.surface_2)
+                        .stroke(card_stroke)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 12))
+                        .show(ui, |ui| {
+                            let card_w = (content_w - 24.0).max(160.0);
+                            ui.set_width(card_w);
+                            ui.label(
+                                egui::RichText::new("Developer / Internal Test OAuth (PKCE S256)")
+                                    .font(sfont_semibold(14.0, scale))
+                                    .color(p.text_primary),
+                            );
+                            vspace(ui, 6.0);
+                            ui.label(
+                                egui::RichText::new("Redirect URI:")
+                                    .font(sfont_medium(12.0, scale))
+                                    .color(p.text_secondary),
+                            );
+                            vspace(ui, 4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                egui::Frame::new()
+                                    .fill(p.surface_1)
+                                    .stroke(p.border_stroke())
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(MOBILE_OAUTH_REDIRECT_URI)
+                                                .font(sfont_mono(12.5, scale))
+                                                .color(p.text_primary),
+                                        );
+                                    });
+                                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                if small_pill_button(
+                                    ui,
+                                    "Copy Redirect URI",
+                                    p.surface_1,
+                                    p.text_primary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(MOBILE_OAUTH_REDIRECT_URI.to_string());
+                                    copied_redirect_uri = true;
+                                }
+                            });
+
+                            vspace(ui, 12.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Google OAuth Client ID (*.apps.googleusercontent.com)",
+                                )
+                                .font(sfont_medium(12.5, scale))
+                                .color(p.text_primary),
+                            );
+                            vspace(ui, 6.0);
+                            egui::Frame::new()
+                                .fill(p.surface_1)
+                                .stroke(p.border_stroke())
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(10, 10))
+                                .show(ui, |ui| {
+                                    ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
+                                    ui.add(
+                                        TextEdit::singleline(&mut app.youtube_client_id_input)
+                                            .id_salt("mobile_youtube_client_id")
+                                            .frame(false)
+                                            .font(sfont_mono(12.5, scale))
+                                            .text_color(p.text_primary)
+                                            .hint_text("1234567890-xxxx.apps.googleusercontent.com")
+                                            .min_size(vec2(
+                                                (card_w - 24.0).max(140.0),
+                                                (MIN_TOUCH_TARGET_DP - 20.0).max(28.0),
+                                            )),
+                                    );
+                                });
+                            vspace(ui, 8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if small_pill_button(
+                                    ui,
+                                    "Save & Connect YouTube",
+                                    p.accent,
+                                    p.on_accent,
+                                    None,
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    save_and_connect_youtube = true;
+                                }
+                                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                if small_pill_button(
+                                    ui,
+                                    "Clear",
+                                    p.surface_1,
+                                    p.text_secondary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    clear_youtube_client_id = true;
+                                }
+                            });
+
+                            #[cfg(any(
+                                feature = "spotify-standalone",
+                                feature = "spotify-approved-combined"
+                            ))]
+                            {
+                                vspace(ui, 12.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Spotify Developer Client ID (32-char hex)",
+                                    )
+                                    .font(sfont_medium(12.5, scale))
+                                    .color(p.text_primary),
+                                );
+                                vspace(ui, 6.0);
+                                egui::Frame::new()
+                                    .fill(p.surface_1)
+                                    .stroke(p.border_stroke())
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(10, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
+                                        ui.add(
+                                            TextEdit::singleline(&mut app.spotify_client_id_input)
+                                                .id_salt("mobile_spotify_client_id")
+                                                .frame(false)
+                                                .font(sfont_mono(12.5, scale))
+                                                .text_color(p.text_primary)
+                                                .hint_text("32-char hex Client ID")
+                                                .min_size(vec2(
+                                                    (card_w - 24.0).max(140.0),
+                                                    (MIN_TOUCH_TARGET_DP - 20.0).max(28.0),
+                                                )),
+                                        );
+                                    });
+                                vspace(ui, 8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if small_pill_button(
+                                        ui,
+                                        "Save & Connect Spotify",
+                                        p.accent,
+                                        p.on_accent,
+                                        None,
+                                        p.focus_ring,
+                                        scale,
+                                    )
+                                    .clicked()
+                                    {
+                                        save_and_connect_spotify = true;
+                                    }
+                                    ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                    if small_pill_button(
+                                        ui,
+                                        "Clear",
+                                        p.surface_1,
+                                        p.text_secondary,
+                                        Some(p.border_stroke()),
+                                        p.focus_ring,
+                                        scale,
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_spotify_client_id = true;
+                                    }
+                                });
+                            }
+
+                            vspace(ui, 10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "Public OAuth PKCE Client ID (no client secret). Stored in Android Keystore (AES-256-GCM). Required for personal Developer Mode testing prior to public provider approval.",
+                                    )
+                                    .font(sfont_regular(11.5, scale))
+                                    .color(p.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+
+                    vspace(ui, 16.0);
 
                     // 1. Theme Mode (Dark / Light / High Contrast)
                     ui.label(
@@ -4255,6 +4471,23 @@ fn render_settings_sheet(
     );
     if !open {
         app.settings_sheet_open = false;
+        app.oauth_setup_highlight = false;
+    }
+    if copied_redirect_uri {
+        app.notify(format!("Redirect URI kopiert: {MOBILE_OAUTH_REDIRECT_URI}"));
+    }
+    if clear_youtube_client_id {
+        app.clear_youtube_client_id();
+    } else if save_and_connect_youtube && app.save_youtube_client_id() {
+        app.start_youtube_one_click_login();
+    }
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    {
+        if clear_spotify_client_id {
+            app.clear_spotify_client_id();
+        } else if save_and_connect_spotify && app.save_spotify_client_id() {
+            app.start_spotify_one_click_login();
+        }
     }
 }
 
