@@ -1,45 +1,40 @@
-//! ZeroLog Native Music Player v0.1.4 — Pure Rust Android 16 Mobile App (RedMagic 11 Pro / API 36).
+//! ZeroLog Native Music Player v0.2.0 — Pure Rust Android 16 Mobile App (RedMagic 11 Pro / 144 Hz).
 //!
-//! Fast, native, 144 Hz alternative to Spotify and YouTube Music built with `egui 0.31`
-//! + `eframe` (`wgpu` Vulkan 1.3 + GLES fallback + `android-native-activity`) and native Oboe /
-//! AAudio 48 kHz stereo PCM playback + 10-band EQ.
-//!
-//! Shares `nmp-core`, `nmp-audio`, `nmp-auth`, `nmp-storage`, `nmp-providers`, and `nmp-ui`
-//! directly with the desktop client, including instant 1-tap switching between:
-//! - **Spotify Look** (`LayoutMode::Library` — emerald `#1ED760`, rounded playlist cards & hero)
-//! - **YT Music Look** (`LayoutMode::Discovery` — crimson `#FF3B30`, search-first Quick Picks & shelf)
-//! - **VLC Classic Look** (`LayoutMode::Classic` — amber `#FF9C40`, dense numbered table & audio telemetry)
+//! Fast, native, minimalist alternative to Spotify and YouTube Music built with `egui 0.31`
+//! + `eframe` (`wgpu` Vulkan 1.3 + GLES fallback + `android-native-activity`), custom `egui::Painter`
+//! mobile UI, multi-weight Figtree + JetBrains Mono typography, async cover-art LRU pipeline,
+//! 1-click provider login (YouTube Music InnerTube + official embedded player, Spotify PKCE / Web),
+//! Android MediaStore fast scanning, and Oboe / AAudio 48 kHz stereo PCM playback + 10-band EQ.
 
+pub mod artwork;
 pub mod connectors;
+pub mod innertube;
+pub mod theme;
+pub mod ui_looks;
+pub mod widgets;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Rect};
 use futures::StreamExt;
 use nmp_audio::{
-    AudioEngine, AudioFormat, AudioOutputBackend, DecodedMetadata, NullAudioOutput,
-    PlaybackPolicyContext, TenBandEq, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB,
-    EQ_MIN_GAIN_DB,
+    AudioEngine, AudioFormat, AudioOutputBackend, NullAudioOutput, PlaybackPolicyContext,
+    TenBandEq, EQ_BAND_COUNT,
 };
 use nmp_auth::{verify_oauth_callback, PkceChallenge};
 use nmp_core::{
-    AccountId, LayoutMode, MultiServicePolicy, PlaybackBackend, PlayerActor, PlayerCommand,
-    Playlist, PolicyGate, ProviderId, RepeatMode, ThemePreference, Track, UiDensity,
+    AccountId, ArtworkRef, LayoutMode, PlaybackBackend, PlayerActor, Playlist, PolicyGate,
+    ProviderId, RepeatMode, Track, TrackRef,
 };
 use nmp_providers::local::LocalProvider;
-use nmp_providers::youtube::{
-    YouTubeMusicProvider, YouTubeOptInConfig, DEFAULT_YT_RESOLVER_BINARY,
-};
 use nmp_providers::{MusicProvider, PageRequest, ProviderRegistry};
 use nmp_storage::Storage;
-use nmp_ui::{
-    apply_theme, format_duration_ms, layout_accent_for_theme, next_repeat_mode, policy_status_label,
-};
+use nmp_ui::next_repeat_mode;
 use parking_lot::Mutex;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -49,26 +44,38 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-/// Mobile bottom navigation tabs.
+use crate::artwork::ArtworkPipeline;
+use crate::innertube::{YtmHomeFeed, YtmSession};
+use crate::theme::{apply_mobile_visuals, install_mobile_fonts};
+
+/// Optional compile-time public PKCE Client ID for 1-click Spotify Official OAuth (zero secret!).
+const COMPILED_SPOTIFY_CLIENT_ID: Option<&str> = option_env!("NMP_SPOTIFY_CLIENT_ID");
+
+/// Minimalist 3-tab mobile bottom navigation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MobileTab {
+pub enum MobileNavTab {
+    Home,
+    Search,
     Library,
-    Radio,
-    NowPlaying,
-    Sources,
-    Equalizer,
 }
 
-impl MobileTab {
-    pub fn label(self) -> &'static str {
-        match self {
-            MobileTab::Library => "Home",
-            MobileTab::Radio => "Radio",
-            MobileTab::NowPlaying => "Playing",
-            MobileTab::Sources => "Accounts",
-            MobileTab::Equalizer => "EQ",
-        }
-    }
+/// VLC Look top underline sub-tabs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VlcSubTab {
+    Tracks,
+    Playlists,
+    Radio,
+    Local,
+}
+
+/// Spotify 2×4 compact home shortcut tile.
+#[derive(Clone, Debug)]
+pub struct ShortcutTile {
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub is_liked_tile: bool,
+    pub playlist_index: Option<usize>,
+    pub track: Option<Track>,
 }
 
 /// Curated live HTTPS radio station (verified `200 audio/mpeg`, zero DRM, zero tracking).
@@ -96,7 +103,7 @@ pub fn default_radio_stations() -> Vec<RadioStation> {
         },
         RadioStation {
             name: "Radio Swiss Classic".to_string(),
-            genre: "Classical · SRG SSR (CH)".to_string(),
+            genre: "Klassik · SRG SSR (CH)".to_string(),
             bitrate: "MP3 128k".to_string(),
             url: "https://stream.srg-ssr.ch/m/rsc_de/mp3_128".to_string(),
         },
@@ -113,8 +120,8 @@ pub fn default_radio_stations() -> Vec<RadioStation> {
             url: "https://ice1.somafm.com/groovesalad-128-mp3".to_string(),
         },
         RadioStation {
-            name: "SomaFM DEF CON Radio".to_string(),
-            genre: "Electronic / Hacking".to_string(),
+            name: "SomaFM DEF CON".to_string(),
+            genre: "Electronic".to_string(),
             bitrate: "MP3 128k".to_string(),
             url: "https://ice1.somafm.com/defcon-128-mp3".to_string(),
         },
@@ -127,8 +134,16 @@ pub fn default_radio_stations() -> Vec<RadioStation> {
     ]
 }
 
+/// Extracts an HTTPS cover art URL from a [`Track`]'s [`ArtworkRef`].
+pub fn track_artwork_url(track: &Track) -> Option<String> {
+    match &track.artwork {
+        ArtworkRef::RemoteHttps(u) if u.starts_with("https://") => Some(u.clone()),
+        _ => None,
+    }
+}
+
 // ============================================================================
-// Android JNI Bridge (zero-panic, instance-method invocation on MainActivity)
+// Android 16 JNI Bridge (zero-panic, instance-method invocation on MainActivity)
 // ============================================================================
 
 #[cfg(target_os = "android")]
@@ -150,56 +165,176 @@ mod android_bridge {
         });
     }
 
+    fn with_activity<F, R>(f: F) -> Option<R>
+    where
+        F: FnOnce(&mut jni::JNIEnv<'_>, &jni::objects::JObject<'_>) -> Option<R>,
+    {
+        let h = (*HANDLE.lock())?;
+        if h.vm == 0 || h.activity == 0 {
+            return None;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let vm = jni::JavaVM::from_raw(h.vm as *mut jni::sys::JavaVM).ok()?;
+            let mut env = vm.attach_current_thread().ok()?;
+            let act = jni::objects::JObject::from_raw(h.activity as jni::sys::jobject);
+            let res = f(&mut env, &act);
+            let _ = env.exception_clear();
+            std::mem::forget(act);
+            res
+        }))
+        .ok()
+        .flatten()
+    }
+
+    pub fn get_insets_and_density() -> (f32, f32, f32) {
+        with_activity(|env, act| {
+            let top = env
+                .call_method(act, "getTopInsetDpInstance", "()F", &[])
+                .ok()
+                .and_then(|v| v.f().ok())
+                .unwrap_or(34.0);
+            let bot = env
+                .call_method(act, "getBottomInsetDpInstance", "()F", &[])
+                .ok()
+                .and_then(|v| v.f().ok())
+                .unwrap_or(20.0);
+            let dens = env
+                .call_method(act, "getDensityInstance", "()F", &[])
+                .ok()
+                .and_then(|v| v.f().ok())
+                .unwrap_or(3.0);
+            Some((top, bot, dens))
+        })
+        .unwrap_or((34.0, 20.0, 3.0))
+    }
+
     pub fn open_external_url(url: &str) {
         if !url.starts_with("https://") {
             return;
         }
-        let Some(h) = *HANDLE.lock() else {
-            return;
-        };
-        if h.vm == 0 || h.activity == 0 {
-            return;
-        }
-        let _ = std::panic::catch_unwind(|| unsafe {
-            let Ok(vm) = jni::JavaVM::from_raw(h.vm as *mut jni::sys::JavaVM) else {
-                return;
-            };
-            let Ok(mut env) = vm.attach_current_thread() else {
-                return;
-            };
-            let act = jni::objects::JObject::from_raw(h.activity as jni::sys::jobject);
-            if let Ok(jurl) = env.new_string(url) {
-                let _ = env.call_method(
-                    &act,
-                    "openExternalUrlInstance",
-                    "(Ljava/lang/String;)V",
-                    &[jni::objects::JValue::Object(&jurl)],
-                );
-            }
-            let _ = env.exception_clear();
-            std::mem::forget(act);
+        with_activity(|env, act| {
+            let jurl = env.new_string(url).ok()?;
+            let _ = env.call_method(
+                act,
+                "openExternalUrlInstance",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&jurl)],
+            );
+            Some(())
+        });
+    }
+
+    pub fn open_auth_webview(provider: &str, login_url: &str, target_host: &str) {
+        with_activity(|env, act| {
+            let jp = env.new_string(provider).ok()?;
+            let ju = env.new_string(login_url).ok()?;
+            let jh = env.new_string(target_host).ok()?;
+            let _ = env.call_method(
+                act,
+                "openAuthWebViewInstance",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    jni::objects::JValue::Object(&jp),
+                    jni::objects::JValue::Object(&ju),
+                    jni::objects::JValue::Object(&jh),
+                ],
+            );
+            Some(())
+        });
+    }
+
+    pub fn clear_provider_cookies() {
+        with_activity(|env, act| {
+            let _ = env.call_method(act, "clearProviderCookiesInstance", "()V", &[]);
+            Some(())
         });
     }
 
     pub fn request_audio_permission() {
-        let Some(h) = *HANDLE.lock() else {
-            return;
-        };
-        if h.vm == 0 || h.activity == 0 {
-            return;
-        }
-        let _ = std::panic::catch_unwind(|| unsafe {
-            let Ok(vm) = jni::JavaVM::from_raw(h.vm as *mut jni::sys::JavaVM) else {
-                return;
-            };
-            let Ok(mut env) = vm.attach_current_thread() else {
-                return;
-            };
-            let act = jni::objects::JObject::from_raw(h.activity as jni::sys::jobject);
-            let _ = env.call_method(&act, "requestAudioPermissionInstance", "()V", &[]);
-            let _ = env.exception_clear();
-            std::mem::forget(act);
+        with_activity(|env, act| {
+            let _ = env.call_method(act, "requestAudioPermissionInstance", "()V", &[]);
+            Some(())
         });
+    }
+
+    pub fn scan_mediastore() {
+        with_activity(|env, act| {
+            let _ = env.call_method(act, "scanMediaStoreAudioInstance", "()V", &[]);
+            Some(())
+        });
+    }
+
+    pub fn yt_play_video(video_id: &str) {
+        with_activity(|env, act| {
+            let jid = env.new_string(video_id).ok()?;
+            let _ = env.call_method(
+                act,
+                "ytPlayVideoInstance",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&jid)],
+            );
+            Some(())
+        });
+    }
+
+    pub fn yt_set_playing(playing: bool) {
+        with_activity(|env, act| {
+            let _ = env.call_method(
+                act,
+                "ytSetPlayingInstance",
+                "(Z)V",
+                &[jni::objects::JValue::Bool(if playing { 1 } else { 0 })],
+            );
+            Some(())
+        });
+    }
+
+    pub fn yt_seek_ms(pos_ms: u64) {
+        with_activity(|env, act| {
+            let _ = env.call_method(
+                act,
+                "ytSeekMsInstance",
+                "(J)V",
+                &[jni::objects::JValue::Long(pos_ms as i64)],
+            );
+            Some(())
+        });
+    }
+
+    pub fn yt_stop() {
+        with_activity(|env, act| {
+            let _ = env.call_method(act, "ytStopInstance", "()V", &[]);
+            Some(())
+        });
+    }
+
+    pub fn yt_set_video_box(visible: bool, left: i32, top: i32, w: i32, h: i32) {
+        with_activity(|env, act| {
+            let _ = env.call_method(
+                act,
+                "ytSetVideoBoxInstance",
+                "(ZIIII)V",
+                &[
+                    jni::objects::JValue::Bool(if visible { 1 } else { 0 }),
+                    jni::objects::JValue::Int(left),
+                    jni::objects::JValue::Int(top),
+                    jni::objects::JValue::Int(w),
+                    jni::objects::JValue::Int(h),
+                ],
+            );
+            Some(())
+        });
+    }
+}
+
+fn jni_get_insets() -> (f32, f32, f32) {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::get_insets_and_density()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        (34.0, 20.0, 3.0)
     }
 }
 
@@ -210,16 +345,65 @@ fn open_external_url(url: &str) {
     let _ = url;
 }
 
+fn open_auth_webview(provider: &str, login_url: &str, target_host: &str) {
+    #[cfg(target_os = "android")]
+    android_bridge::open_auth_webview(provider, login_url, target_host);
+    #[cfg(not(target_os = "android"))]
+    let _ = (provider, login_url, target_host);
+}
+
+fn clear_provider_cookies() {
+    #[cfg(target_os = "android")]
+    android_bridge::clear_provider_cookies();
+}
+
 fn request_audio_permission() {
     #[cfg(target_os = "android")]
     android_bridge::request_audio_permission();
 }
 
+fn scan_mediastore() {
+    #[cfg(target_os = "android")]
+    android_bridge::scan_mediastore();
+}
+
+fn yt_play_video(video_id: &str) {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_play_video(video_id);
+    #[cfg(not(target_os = "android"))]
+    let _ = video_id;
+}
+
+fn yt_set_playing(playing: bool) {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_set_playing(playing);
+    #[cfg(not(target_os = "android"))]
+    let _ = playing;
+}
+
+fn yt_seek_ms(pos_ms: u64) {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_seek_ms(pos_ms);
+    #[cfg(not(target_os = "android"))]
+    let _ = pos_ms;
+}
+
+fn yt_stop() {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_stop();
+}
+
+fn yt_set_video_box(visible: bool, left: i32, top: i32, w: i32, h: i32) {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_set_video_box(visible, left, top, w, h);
+    #[cfg(not(target_os = "android"))]
+    let _ = (visible, left, top, w, h);
+}
+
 // ============================================================================
-// Audio Engine Worker (Oboe / AAudio on Android, Null fallback on host tests)
+// Audio Engine Worker (Oboe / AAudio 48 kHz Stereo + 10-Band EQ)
 // ============================================================================
 
-/// Dynamic audio output wrapper owned exclusively by the dedicated audio thread.
 pub enum MobileAudioOutput {
     #[cfg(feature = "cpal-output")]
     Cpal(nmp_audio::CpalAudioOutput),
@@ -315,13 +499,6 @@ enum AudioCmd {
         eq_enabled: bool,
         eq_gains: [f32; EQ_BAND_COUNT],
     },
-    LoadPcm {
-        meta: DecodedMetadata,
-        pcm: Vec<f32>,
-        policy: PlaybackPolicyContext,
-        eq_enabled: bool,
-        eq_gains: [f32; EQ_BAND_COUNT],
-    },
     StartStream {
         eq_enabled: bool,
         eq_gains: [f32; EQ_BAND_COUNT],
@@ -333,8 +510,6 @@ enum AudioCmd {
     SetPlaying(bool),
     Stop,
     SeekMs(u64),
-    SetVolume(f32),
-    SetMuted(bool),
     SetEq {
         dsp_allowed: bool,
         enabled: bool,
@@ -347,57 +522,7 @@ struct AudioTelemetry {
     playing: bool,
     position_ms: u64,
     duration_ms: u64,
-    backend_label: &'static str,
-    status_note: Option<String>,
-}
-
-/// Generates a warm 30-second 48 kHz stereo ambient studio chord progression so users can
-/// immediately verify RedMagic 11 Pro audio output + 10-band EQ offline without local files.
-pub fn generate_studio_check_pcm() -> (DecodedMetadata, Vec<f32>) {
-    let sample_rate = 48_000_u32;
-    let channels = 2_u16;
-    let total_frames = sample_rate as usize * 30;
-    let mut pcm = Vec::with_capacity(total_frames * usize::from(channels));
-    let chords: [[f32; 4]; 4] = [
-        [220.0, 261.63, 329.63, 392.0],
-        [174.61, 220.0, 261.63, 329.63],
-        [196.0, 246.94, 293.66, 392.0],
-        [164.81, 220.0, 261.63, 329.63],
-    ];
-    let chord_frames = sample_rate as usize * 7;
-
-    for i in 0..total_frames {
-        let t = i as f32 / sample_rate as f32;
-        let chord = chords[(i / chord_frames) % chords.len()];
-        let fade_in = (t / 0.8).min(1.0);
-        let fade_out = ((30.0 - t) / 1.2).clamp(0.0, 1.0);
-        let pulse = 0.82 + 0.18 * (2.0 * std::f32::consts::PI * 0.45 * t).sin();
-        let env = 0.17 * fade_in * fade_out * pulse;
-        let mut l = 0.0_f32;
-        let mut r = 0.0_f32;
-        for (idx, &freq) in chord.iter().enumerate() {
-            let phase = 2.0 * std::f32::consts::PI * freq * t;
-            let detune = 2.0 * std::f32::consts::PI * (freq * 1.0025) * t;
-            let tone_l = phase.sin() + 0.25 * (2.0 * phase).sin();
-            let tone_r = detune.sin() + 0.25 * (2.0 * detune).sin();
-            let pan = if idx % 2 == 0 { 0.65 } else { 0.35 };
-            l += tone_l * pan;
-            r += tone_r * (1.0 - pan);
-        }
-        pcm.push((l * env).clamp(-0.92, 0.92));
-        pcm.push((r * env).clamp(-0.92, 0.92));
-    }
-
-    let meta = DecodedMetadata {
-        sample_rate_hz: sample_rate,
-        channels,
-        duration_ms: 30_000,
-        codec: "PCM 48 kHz Stereo (ZeroLog Studio Check)".to_string(),
-        title: Some("ZeroLog Studio Check".to_string()),
-        artist: Some("ZeroLog Native Audio Engine".to_string()),
-        album: Some("RedMagic 11 Pro · 48 kHz Reference".to_string()),
-    };
-    (meta, pcm)
+    _backend_label: &'static str,
 }
 
 fn decode_stream_chunk(bytes: Vec<u8>) -> Option<(AudioFormat, Vec<f32>)> {
@@ -475,19 +600,27 @@ fn decode_stream_chunk(bytes: Vec<u8>) -> Option<(AudioFormat, Vec<f32>)> {
 }
 
 // ============================================================================
-// Async Events + Persistent Mobile Preferences
+// Async Events + Persisted Prefs + Java Bridge Payloads
 // ============================================================================
 
 enum AsyncEvent {
-    Status(String),
-    YouTubePlaylistImported(Playlist),
-    YouTubePlaylistsLoaded(Vec<Playlist>),
-    YouTubeTracksLoaded { label: String, tracks: Vec<Track> },
-    SpotifyLibraryLoaded { playlists: Vec<Playlist>, tracks: Vec<Track> },
-    SpotifyTracksLoaded { label: String, tracks: Vec<Track> },
-    OAuthTokenReady { provider: ProviderId, access_token: String },
-    ResolvedNativeStream { title: String, subtitle: String, url: String },
-    OpenExternalFallback { url: String, reason: String },
+    Snackbar(String),
+    YtmHomeLoaded(YtmHomeFeed),
+    YtmPlaylistsLoaded {
+        playlists: Vec<Playlist>,
+        covers: Vec<(String, String)>,
+    },
+    YtmLikedLoaded(Vec<Track>),
+    PlaylistTracksLoaded(Vec<Track>),
+    SearchResultsLoaded(Vec<Track>),
+    SpotifyLibraryLoaded {
+        playlists: Vec<Playlist>,
+        tracks: Vec<Track>,
+    },
+    OAuthTokenReady {
+        provider: ProviderId,
+        access_token: String,
+    },
 }
 
 #[derive(Clone)]
@@ -501,29 +634,42 @@ struct PendingOAuth {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct MobilePrefs {
     layout: LayoutMode,
-    theme: ThemePreference,
     spotify_client_id: String,
     spotify_token: String,
-    yt_client_id: String,
-    yt_api_key_or_token: String,
-    yt_piped_url: String,
+    dismiss_welcome: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct MediaStoreRow {
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    path: String,
+    mime: String,
+}
+
+#[derive(serde::Deserialize)]
+struct YtPlayerStateFile {
+    video_id: String,
+    playing: bool,
+    position_ms: u64,
+    duration_ms: u64,
 }
 
 fn load_prefs(data_dir: Option<&Path>) -> MobilePrefs {
     let Some(dir) = data_dir else {
         return MobilePrefs {
             layout: LayoutMode::Library,
-            theme: ThemePreference::Dark,
             ..Default::default()
         };
     };
-    let path = dir.join("mobile_prefs.json");
-    std::fs::read_to_string(path)
+    std::fs::read_to_string(dir.join("mobile_prefs.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| MobilePrefs {
             layout: LayoutMode::Library,
-            theme: ThemePreference::Dark,
             ..Default::default()
         })
 }
@@ -538,56 +684,78 @@ fn save_prefs(data_dir: Option<&Path>, prefs: &MobilePrefs) {
     }
 }
 
-/// Core mobile player application state and `eframe::App` implementation.
+/// Core v0.2.0 Mobile Music Player State.
 pub struct MobileMusicApp {
-    tab: MobileTab,
-    layout: LayoutMode,
-    theme: ThemePreference,
-    active_provider: ProviderId,
-    search_query: String,
-    local_tracks: Vec<Track>,
-    yt_playlists: Vec<Playlist>,
-    yt_tracks: Vec<Track>,
-    yt_active_playlist_label: Option<String>,
-    spotify_playlists: Vec<Playlist>,
-    spotify_tracks: Vec<Track>,
-    spotify_active_playlist_label: Option<String>,
-    stations: Vec<RadioStation>,
-    custom_station_url: String,
-    active_station: Option<RadioStation>,
-    active_title: Option<String>,
-    active_subtitle: Option<String>,
-    actor: PlayerActor,
+    pub layout: LayoutMode,
+    pub nav_tab: MobileNavTab,
+    pub vlc_sub_tab: VlcSubTab,
+    pub home_filter_idx: usize,
+    pub ytm_mood_idx: usize,
+    pub profile_sheet_open: bool,
+    pub eq_sheet_open: bool,
+    pub now_playing_open: bool,
+    pub yt_video_mode: bool,
+    pub show_advanced_auth: bool,
+    pub dismiss_welcome: bool,
+    pub open_playlist_index: Option<usize>,
+    pub active_playlist_tracks: Vec<Track>,
+
+    pub search_query: String,
+    pub search_results: Vec<Track>,
+
+    pub local_tracks: Vec<Track>,
+    pub ytm_session: Option<YtmSession>,
+    pub ytm_home: YtmHomeFeed,
+    pub yt_playlists: Vec<Playlist>,
+    pub yt_tracks: Vec<Track>,
+    pub spotify_client_id: String,
+    pub spotify_token: String,
+    pub spotify_playlists: Vec<Playlist>,
+    pub spotify_tracks: Vec<Track>,
+    pub playlist_covers: HashMap<String, String>,
+    pub stations: Vec<RadioStation>,
+
+    pub active_title: Option<String>,
+    pub active_subtitle: Option<String>,
+    pub active_artwork_uri: Option<String>,
+    pub active_track_id: Option<String>,
+    pub active_yt_video_id: Option<String>,
+    pub yt_playing: bool,
+    pub yt_pos_ms: u64,
+    pub yt_dur_ms: u64,
+    pub liked_current: bool,
+
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
+    pub eq_enabled: bool,
+    pub eq_gains_db: [f32; EQ_BAND_COUNT],
+
+    pub actor: PlayerActor,
+    pub artwork: ArtworkPipeline,
+    pub rt: Option<tokio::runtime::Runtime>,
+    pub loading_busy: bool,
+    pub snackbar: Option<(String, Instant)>,
+
+    pub top_inset_dp: f32,
+    pub bottom_inset_dp: f32,
+    fonts_installed: bool,
+    last_video_box: (bool, i32, i32, i32, i32),
+    last_bridge_poll: Instant,
+
     audio_tx: mpsc::Sender<AudioCmd>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
     audio_stop: Arc<AtomicBool>,
     stream_gen: Arc<AtomicU64>,
     async_tx: mpsc::Sender<AsyncEvent>,
     async_rx: mpsc::Receiver<AsyncEvent>,
-    loading_busy: bool,
     data_dir: Option<PathBuf>,
     _storage: Option<Storage>,
-    registry: ProviderRegistry,
     local_provider: Arc<LocalProvider>,
-    youtube_provider: Arc<YouTubeMusicProvider>,
-    rt: Option<tokio::runtime::Runtime>,
-    eq_enabled: bool,
-    eq_gains_db: [f32; EQ_BAND_COUNT],
-    volume: f32,
-    muted: bool,
-    shuffle: bool,
-    youtube_risk_checked: bool,
-    youtube_resolver_binary: String,
-    yt_playlist_input: String,
-    yt_client_id: String,
-    yt_api_key_or_token: String,
-    yt_piped_url: String,
-    spotify_client_id: String,
-    spotify_token: String,
     pending_oauth: Option<PendingOAuth>,
-    show_more_providers: bool,
-    status_banner: Option<String>,
-    music_dirs: Vec<PathBuf>,
+    ytm_session_mtime: u64,
+    mediastore_mtime: u64,
 }
 
 impl Drop for MobileMusicApp {
@@ -595,11 +763,11 @@ impl Drop for MobileMusicApp {
         self.audio_stop.store(true, Ordering::Relaxed);
         self.stream_gen.fetch_add(1, Ordering::Relaxed);
         let _ = self.audio_tx.send(AudioCmd::Stop);
+        yt_stop();
     }
 }
 
 impl MobileMusicApp {
-    /// Initializes the mobile player cleanly with zero `.expect()` calls and zero startup I/O blocking.
     pub fn new(data_dir: Option<PathBuf>) -> Self {
         let prefs = load_prefs(data_dir.as_deref());
         let storage = data_dir
@@ -614,955 +782,709 @@ impl MobileMusicApp {
         let local_provider = Arc::new(LocalProvider::new_default());
         registry.register(Arc::clone(&local_provider) as Arc<dyn MusicProvider>);
 
-        let youtube_provider = Arc::new(YouTubeMusicProvider::new_default());
-        registry.register(Arc::clone(&youtube_provider) as Arc<dyn MusicProvider>);
-
-        let mut actor = PlayerActor::new();
-        let local_gate = registry
-            .policy_gate(ProviderId::Local)
-            .unwrap_or_else(|| PolicyGate::default_for(ProviderId::Local));
-        let _ = actor.apply_command(
-            PlayerCommand::SwitchProvider {
-                provider: ProviderId::Local,
-                account: AccountId::local_default(),
-            },
-            &local_gate,
-        );
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .ok()
-            .or_else(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-            });
-
-        let mut music_dirs = vec![
-            PathBuf::from("/storage/emulated/0/Music"),
-            PathBuf::from("/sdcard/Music"),
-            PathBuf::from("/storage/emulated/0/Download"),
-            PathBuf::from("/storage/emulated/0/Audio"),
-            PathBuf::from("/storage/emulated/0/Podcasts"),
-            PathBuf::from("/storage/emulated/0/Recordings"),
-        ];
-        if let Some(ref dir) = data_dir {
-            music_dirs.push(dir.join("Music"));
-        }
-
         let (audio_tx, audio_rx) = mpsc::channel::<AudioCmd>();
-        let (async_tx, async_rx) = mpsc::channel::<AsyncEvent>();
+        let audio_stop = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(Mutex::new(AudioTelemetry {
             mode: AudioMode::Idle,
             playing: false,
             position_ms: 0,
             duration_ms: 0,
-            backend_label: "Oboe / AAudio",
-            status_note: None,
+            _backend_label: "Oboe / AAudio (48 kHz)",
         }));
-        let audio_stop = Arc::new(AtomicBool::new(false));
+        spawn_audio_worker(audio_rx, Arc::clone(&telemetry), Arc::clone(&audio_stop));
 
-        let worker_tel = Arc::clone(&telemetry);
-        let worker_stop = Arc::clone(&audio_stop);
+        let (async_tx, async_rx) = mpsc::channel::<AsyncEvent>();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .ok();
 
-        // Dedicated audio worker thread: owns MobileAudioOutput (Oboe/CPAL is !Send on Android)
-        let _ = std::thread::Builder::new()
-            .name("nmp-mobile-audio".to_string())
-            .spawn(move || {
-                let output = MobileAudioOutput::new_best_effort();
-                let backend_label = output.backend_name();
-                worker_tel.lock().backend_label = backend_label;
+        let (top_inset_dp, bottom_inset_dp, _) = jni_get_insets();
 
-                let mut engine = AudioEngine::new(output);
-                engine.set_volume(0.85);
-                let mut mode = AudioMode::Idle;
-                let mut playing = false;
-                let mut volume = 0.85_f32;
-                let mut muted = false;
-                let mut dsp_allowed = true;
-                let mut eq_enabled = false;
-                let mut eq_gains = [0.0_f32; EQ_BAND_COUNT];
-                let mut stream_pcm: VecDeque<f32> = VecDeque::with_capacity(48_000 * 8);
-                let mut stream_format = AudioFormat {
-                    sample_rate_hz: 44_100,
-                    channels: 2,
-                };
-                let mut stream_eq = TenBandEq::new(44_100);
-                let mut scratch = vec![0.0_f32; 2048];
-
-                while !worker_stop.load(Ordering::Relaxed) {
-                    while let Ok(cmd) = audio_rx.try_recv() {
-                        match cmd {
-                            AudioCmd::LoadFile {
-                                path,
-                                policy,
-                                dsp_allowed: dsp,
-                                eq_enabled: eq_on,
-                                eq_gains: gains,
-                            } => {
-                                stream_pcm.clear();
-                                dsp_allowed = dsp;
-                                eq_enabled = eq_on;
-                                eq_gains = gains;
-                                engine.eq_mut().enabled = dsp && eq_on;
-                                engine.eq_mut().set_gains(gains);
-                                match engine.load_file(&path, policy) {
-                                    Ok(_) => {
-                                        mode = AudioMode::LocalEngine;
-                                        playing = true;
-                                    }
-                                    Err(err) => {
-                                        mode = AudioMode::Idle;
-                                        playing = false;
-                                        worker_tel.lock().status_note =
-                                            Some(format!("Decode error: {err}"));
-                                    }
-                                }
-                            }
-                            AudioCmd::LoadPcm {
-                                meta,
-                                pcm,
-                                policy,
-                                eq_enabled: eq_on,
-                                eq_gains: gains,
-                            } => {
-                                stream_pcm.clear();
-                                dsp_allowed = true;
-                                eq_enabled = eq_on;
-                                eq_gains = gains;
-                                engine.eq_mut().enabled = eq_on;
-                                engine.eq_mut().set_gains(gains);
-                                if engine.load_pcm(meta, pcm, policy).is_ok() {
-                                    mode = AudioMode::LocalEngine;
-                                    playing = true;
-                                }
-                            }
-                            AudioCmd::StartStream {
-                                eq_enabled: eq_on,
-                                eq_gains: gains,
-                            } => {
-                                stream_pcm.clear();
-                                let _ = engine.unload();
-                                mode = AudioMode::LiveStream;
-                                playing = true;
-                                dsp_allowed = true;
-                                eq_enabled = eq_on;
-                                eq_gains = gains;
-                                stream_eq.set_gains(gains);
-                            }
-                            AudioCmd::PushStreamPcm { format, samples } => {
-                                if mode == AudioMode::LiveStream {
-                                    if stream_format != format {
-                                        stream_format = format;
-                                        stream_eq = TenBandEq::new(format.sample_rate_hz);
-                                        stream_eq.set_gains(eq_gains);
-                                    }
-                                    let max_samples = format.sample_rate_hz as usize * 2 * 12;
-                                    while stream_pcm.len() + samples.len() > max_samples {
-                                        stream_pcm.pop_front();
-                                    }
-                                    stream_pcm.extend(samples);
-                                }
-                            }
-                            AudioCmd::SetPlaying(p) => {
-                                playing = p;
-                            }
-                            AudioCmd::Stop => {
-                                playing = false;
-                                mode = AudioMode::Idle;
-                                stream_pcm.clear();
-                                let _ = engine.unload();
-                            }
-                            AudioCmd::SeekMs(ms) => {
-                                let _ = engine.seek_ms(ms);
-                            }
-                            AudioCmd::SetVolume(v) => {
-                                volume = v.clamp(0.0, 1.0);
-                                engine.set_volume(volume);
-                            }
-                            AudioCmd::SetMuted(m) => {
-                                muted = m;
-                                engine.set_muted(muted);
-                            }
-                            AudioCmd::SetEq {
-                                dsp_allowed: dsp,
-                                enabled,
-                                gains,
-                            } => {
-                                dsp_allowed = dsp;
-                                eq_enabled = enabled;
-                                eq_gains = gains;
-                                engine.eq_mut().enabled = dsp && enabled;
-                                engine.eq_mut().set_gains(gains);
-                                stream_eq.set_gains(gains);
-                            }
-                        }
-                    }
-
-                    let mut did_work = false;
-                    if playing {
-                        match mode {
-                            AudioMode::Idle => {}
-                            AudioMode::LocalEngine => {
-                                let _ = engine.render_frames(1024);
-                                if engine.is_track_ended() {
-                                    playing = false;
-                                }
-                                did_work = true;
-                            }
-                            AudioMode::LiveStream => {
-                                let avail = stream_pcm.len();
-                                if avail >= 512 {
-                                    let take = avail.min(scratch.len());
-                                    for slot in scratch.iter_mut().take(take) {
-                                        *slot = stream_pcm.pop_front().unwrap_or(0.0);
-                                    }
-                                    if dsp_allowed && eq_enabled {
-                                        stream_eq.enabled = true;
-                                        stream_eq.process_interleaved(
-                                            &mut scratch[..take],
-                                            usize::from(stream_format.channels.max(1)),
-                                        );
-                                    }
-                                    let gain = if muted { 0.0 } else { volume };
-                                    for s in scratch.iter_mut().take(take) {
-                                        *s = (*s * gain).clamp(-0.98, 0.98);
-                                    }
-                                    if engine.current_format() != stream_format {
-                                        let _ = engine.output_mut().set_format(stream_format);
-                                    }
-                                    let _ = engine.output_mut().write_samples(&scratch[..take]);
-                                    did_work = true;
-                                }
-                            }
-                        }
-                    }
-
-                    {
-                        let mut tel = worker_tel.lock();
-                        tel.mode = mode;
-                        tel.playing = playing;
-                        tel.position_ms = engine.position_ms();
-                        tel.duration_ms = engine.duration_ms();
-                    }
-
-                    std::thread::sleep(Duration::from_millis(if did_work { 10 } else { 25 }));
-                }
-            });
-
-        #[allow(unused_mut)]
         let mut app = Self {
-            tab: MobileTab::Library,
             layout: prefs.layout,
-            theme: prefs.theme,
-            active_provider: ProviderId::Local,
+            nav_tab: MobileNavTab::Home,
+            vlc_sub_tab: VlcSubTab::Tracks,
+            home_filter_idx: 0,
+            ytm_mood_idx: 0,
+            profile_sheet_open: false,
+            eq_sheet_open: false,
+            now_playing_open: false,
+            yt_video_mode: false,
+            show_advanced_auth: false,
+            dismiss_welcome: prefs.dismiss_welcome,
+            open_playlist_index: None,
+            active_playlist_tracks: Vec::new(),
             search_query: String::new(),
+            search_results: Vec::new(),
             local_tracks: Vec::new(),
+            ytm_session: None,
+            ytm_home: YtmHomeFeed::default(),
             yt_playlists: Vec::new(),
             yt_tracks: Vec::new(),
-            yt_active_playlist_label: None,
+            spotify_client_id: if !prefs.spotify_client_id.is_empty() {
+                prefs.spotify_client_id
+            } else {
+                COMPILED_SPOTIFY_CLIENT_ID.unwrap_or_default().to_string()
+            },
+            spotify_token: prefs.spotify_token,
             spotify_playlists: Vec::new(),
             spotify_tracks: Vec::new(),
-            spotify_active_playlist_label: None,
+            playlist_covers: HashMap::new(),
             stations: default_radio_stations(),
-            custom_station_url: String::new(),
-            active_station: None,
             active_title: None,
             active_subtitle: None,
-            actor,
+            active_artwork_uri: None,
+            active_track_id: None,
+            active_yt_video_id: None,
+            yt_playing: false,
+            yt_pos_ms: 0,
+            yt_dur_ms: 0,
+            liked_current: false,
+            queue: Vec::new(),
+            queue_index: 0,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            eq_enabled: false,
+            eq_gains_db: [0.0; EQ_BAND_COUNT],
+            actor: PlayerActor::new(),
+            artwork: ArtworkPipeline::new(),
+            rt,
+            loading_busy: false,
+            snackbar: None,
+            top_inset_dp,
+            bottom_inset_dp,
+            fonts_installed: false,
+            last_video_box: (false, 0, 0, 0, 0),
+            last_bridge_poll: Instant::now() - Duration::from_secs(5),
             audio_tx,
             telemetry,
             audio_stop,
             stream_gen: Arc::new(AtomicU64::new(0)),
             async_tx,
             async_rx,
-            loading_busy: false,
             data_dir,
             _storage: storage,
-            registry,
             local_provider,
-            youtube_provider,
-            rt,
-            eq_enabled: false,
-            eq_gains_db: [0.0; EQ_BAND_COUNT],
-            volume: 0.85,
-            muted: false,
-            shuffle: false,
-            youtube_risk_checked: false,
-            youtube_resolver_binary: DEFAULT_YT_RESOLVER_BINARY.to_string(),
-            yt_playlist_input: String::new(),
-            yt_client_id: prefs.yt_client_id,
-            yt_api_key_or_token: prefs.yt_api_key_or_token,
-            yt_piped_url: prefs.yt_piped_url,
-            spotify_client_id: prefs.spotify_client_id,
-            spotify_token: prefs.spotify_token,
             pending_oauth: None,
-            show_more_providers: false,
-            status_banner: Some(
-                "ZeroLog Music v0.1.4 · Switch Spotify / YT Music / VLC looks anytime.".to_string(),
-            ),
-            music_dirs,
+            ytm_session_mtime: 0,
+            mediastore_mtime: 0,
         };
 
-        #[cfg(not(target_os = "android"))]
-        app.scan_local_music();
-
+        // Restore existing YouTube Music session / Spotify token / MediaStore cache automatically on cold start
+        app.poll_java_bridge_files();
+        if !app.spotify_token.trim().is_empty() {
+            app.sync_spotify_library();
+        }
         app
     }
 
-    fn persist_prefs(&self) {
-        let prefs = MobilePrefs {
-            layout: self.layout,
-            theme: self.theme,
-            spotify_client_id: self.spotify_client_id.clone(),
-            spotify_token: self.spotify_token.clone(),
-            yt_client_id: self.yt_client_id.clone(),
-            yt_api_key_or_token: self.yt_api_key_or_token.clone(),
-            yt_piped_url: self.yt_piped_url.clone(),
-        };
-        save_prefs(self.data_dir.as_deref(), &prefs);
-    }
-
-    /// Switches UI look preset (`Spotify`, `YT Music`, `VLC`) without touching playback or playlists.
-    pub fn switch_layout(&mut self, layout: LayoutMode) {
-        if self.layout != layout {
-            self.layout = layout;
-            self.persist_prefs();
-        }
-    }
-
-    pub fn scan_local_music(&mut self) {
-        request_audio_permission();
-        let mut total_scanned = 0usize;
-        for dir in &self.music_dirs {
-            if dir.is_dir() {
-                if let Ok(count) = self.local_provider.scan_directory(dir) {
-                    total_scanned = total_scanned.saturating_add(count);
-                }
-            }
-        }
-        self.reload_local_tracks();
-        let backend = self.telemetry.lock().backend_label;
-        if total_scanned > 0 {
-            self.status_banner = Some(format!(
-                "Indexed {total_scanned} local tracks · Audio: {backend}"
-            ));
-        } else {
-            self.status_banner = Some(format!(
-                "Audio: {backend} · No local files found yet (grant Music & Audio permission, or use Spotify / YT Music / Radio)."
-            ));
-        }
-    }
-
-    pub fn scan_directory(&mut self, dir: &Path) -> usize {
-        match self.local_provider.scan_directory(dir) {
-            Ok(count) => {
-                self.reload_local_tracks();
-                count
-            }
-            Err(_) => 0,
-        }
-    }
-
-    fn reload_local_tracks(&mut self) {
-        let Some(rt) = self.rt.as_ref() else {
-            self.local_tracks.clear();
-            return;
-        };
-        let page = PageRequest::new(500);
-        match rt.block_on(self.local_provider.library_tracks(page)) {
-            Ok(p) => self.local_tracks = p.items,
-            Err(_) => self.local_tracks.clear(),
-        }
-    }
-
-    fn active_gate(&self) -> PolicyGate {
-        self.registry
-            .policy_gate(self.active_provider)
-            .unwrap_or_else(|| PolicyGate::default_for(self.active_provider))
-    }
-
-    fn active_backend(&self) -> PlaybackBackend {
-        self.registry
-            .get(self.active_provider)
-            .map(|p| p.capabilities().playback_backend)
-            .unwrap_or(PlaybackBackend::Unavailable)
-    }
-
-    fn is_dsp_allowed(&self) -> bool {
-        let gate = self.active_gate();
-        MultiServicePolicy::can_apply_dsp(&gate, self.active_backend())
-    }
-
-    pub fn switch_provider(&mut self, provider: ProviderId) {
-        if self.active_provider == provider {
-            return;
-        }
-        self.active_provider = provider;
-        let dsp = self.is_dsp_allowed();
-        if !dsp {
-            self.eq_enabled = false;
-            let _ = self.audio_tx.send(AudioCmd::SetEq {
-                dsp_allowed: false,
-                enabled: false,
-                gains: self.eq_gains_db,
-            });
-        }
-        let gate = self.active_gate();
-        let _ = self.actor.apply_command(
-            PlayerCommand::SwitchProvider {
-                provider,
-                account: AccountId::local_default(),
+    pub fn persist_prefs(&self) {
+        save_prefs(
+            self.data_dir.as_deref(),
+            &MobilePrefs {
+                layout: self.layout,
+                spotify_client_id: self.spotify_client_id.clone(),
+                spotify_token: self.spotify_token.clone(),
+                dismiss_welcome: self.dismiss_welcome,
             },
-            &gate,
         );
     }
 
-    pub fn toggle_youtube_opt_in(&mut self, enable: bool) {
-        if enable {
-            let cfg = YouTubeOptInConfig {
-                enabled: true,
-                risk_acknowledged: self.youtube_risk_checked,
-                resolver_binary: self.youtube_resolver_binary.trim().to_string(),
-            };
-            match self.youtube_provider.enable_at_own_risk(cfg) {
-                Ok(()) => {
-                    self.status_banner = Some(
-                        "YouTube Music connected · Import any playlist URL, sign in with Google, or search below."
-                            .to_string(),
-                    );
-                }
-                Err(err) => {
-                    self.status_banner = Some(format!("YouTube Music opt-in rejected: {err}"));
-                }
-            }
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        self.snackbar = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn should_show_welcome(&self) -> bool {
+        !self.dismiss_welcome
+            && self.ytm_session.is_none()
+            && self.spotify_token.trim().is_empty()
+            && self.local_tracks.is_empty()
+    }
+
+    pub fn has_any_cloud_account(&self) -> bool {
+        self.ytm_session.is_some() || !self.spotify_token.trim().is_empty()
+    }
+
+    pub fn avatar_initial(&self) -> &'static str {
+        if self.ytm_session.is_some() {
+            "Y"
+        } else if !self.spotify_token.trim().is_empty() {
+            "S"
         } else {
-            self.youtube_provider.disable_at_own_risk();
-            self.youtube_risk_checked = false;
-            self.status_banner = Some(
-                "YouTube Music disconnected — restored ADR-002 default posture.".to_string(),
-            );
+            "Z"
+        }
+    }
+
+    pub fn switch_layout(&mut self, layout: LayoutMode) {
+        self.layout = layout;
+        self.persist_prefs();
+    }
+
+    pub fn playlist_cover_url(&self, playlist_id: &str) -> Option<String> {
+        self.playlist_covers.get(playlist_id).cloned()
+    }
+
+    pub fn ambient_dominant_color(&self) -> Color32 {
+        if let Some(c) = self.artwork.dominant_for(self.active_artwork_uri.as_deref()) {
+            return c;
+        }
+        if let Some(first_sd) = self.ytm_home.speed_dial.first() {
+            if let Some(c) = self.artwork.dominant_for(track_artwork_url(first_sd).as_deref()) {
+                return c;
+            }
+        }
+        if let Some(first_qp) = self.ytm_home.quick_picks.first() {
+            if let Some(c) = self.artwork.dominant_for(track_artwork_url(first_qp).as_deref()) {
+                return c;
+            }
+        }
+        match self.layout {
+            LayoutMode::Library => Color32::from_rgb(0x1D, 0x52, 0x35),
+            LayoutMode::Discovery => Color32::from_rgb(0x5E, 0x1A, 0x2C),
+            LayoutMode::Classic => Color32::from_rgb(0x5C, 0x34, 0x10),
+        }
+    }
+
+    pub fn is_track_active(&self, track: &Track) -> bool {
+        self.active_track_id.as_deref() == Some(track.id.opaque_id.as_str())
+    }
+
+    pub fn playback_progress(&self) -> (bool, u64, u64) {
+        if self.active_yt_video_id.is_some() {
+            return (self.yt_playing, self.yt_pos_ms, self.yt_dur_ms);
+        }
+        let t = self.telemetry.lock();
+        (t.playing, t.position_ms, t.duration_ms)
+    }
+
+    pub fn sync_yt_video_surface(&mut self, visible: bool, rect_dp: Rect, ppp: f32) {
+        let box_px = if visible && rect_dp.width() > 10.0 && rect_dp.height() > 10.0 {
+            (
+                true,
+                (rect_dp.left() * ppp).round() as i32,
+                (rect_dp.top() * ppp).round() as i32,
+                (rect_dp.width() * ppp).round() as i32,
+                (rect_dp.height() * ppp).round() as i32,
+            )
+        } else {
+            (false, 0, 0, 0, 0)
+        };
+        if box_px != self.last_video_box {
+            self.last_video_box = box_px;
+            yt_set_video_box(box_px.0, box_px.1, box_px.2, box_px.3, box_px.4);
         }
     }
 
     // ========================================================================
-    // Async Actions: YouTube Music, Spotify, OAuth PKCE & Native HTTP Streams
+    // 1-Click Provider Logins (Zero API keys / Zero URL pasting)
     // ========================================================================
 
-    fn poll_async_events(&mut self) {
-        if let (Some(dir), Some(pending)) = (self.data_dir.as_ref(), self.pending_oauth.clone()) {
-            let cb_file = dir.join("oauth_callback.txt");
-            if let Ok(raw_uri) = std::fs::read_to_string(&cb_file) {
-                let _ = std::fs::remove_file(&cb_file);
-                let trimmed = raw_uri.trim().to_string();
-                if !trimmed.is_empty() {
-                    self.pending_oauth = None;
-                    match verify_oauth_callback(&pending.pkce.state, &trimmed) {
-                        Ok(code) => {
-                            self.loading_busy = true;
-                            self.status_banner = Some(format!(
-                                "Completing {} sign-in...",
-                                pending.provider.display_name()
-                            ));
-                            let tx = self.async_tx.clone();
-                            let verifier = pending.pkce.verifier.expose_secret().to_string();
-                            if let Some(rt) = self.rt.as_ref() {
-                                rt.spawn(async move {
-                                    match connectors::exchange_oauth_pkce_token(
-                                        &pending.token_url,
-                                        &pending.client_id,
-                                        &code,
-                                        &verifier,
-                                        connectors::MOBILE_OAUTH_REDIRECT_URI,
-                                    )
-                                    .await
-                                    {
-                                        Ok(token) => {
-                                            let _ = tx.send(AsyncEvent::OAuthTokenReady {
-                                                provider: pending.provider,
-                                                access_token: token,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(AsyncEvent::Status(format!(
-                                                "OAuth sign-in failed: {e}"
-                                            )));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            self.status_banner = Some(format!("OAuth callback rejected: {e}"));
-                        }
-                    }
-                }
+    pub fn start_youtube_one_click_login(&mut self) {
+        self.dismiss_welcome = true;
+        self.profile_sheet_open = false;
+        self.persist_prefs();
+        open_auth_webview(
+            "youtube_music",
+            "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F",
+            "music.youtube.com",
+        );
+        self.notify("YouTube Music Anmeldung geöffnet…");
+    }
+
+    pub fn start_spotify_one_click_login(&mut self) {
+        self.dismiss_welcome = true;
+        self.profile_sheet_open = false;
+        self.persist_prefs();
+
+        let cid = self.spotify_client_id.trim().to_string();
+        if !cid.is_empty() {
+            let pkce = PkceChallenge::generate();
+            let scopes = "playlist-read-private playlist-read-collaborative user-library-read user-read-playback-state user-modify-playback-state";
+            if let Ok(mut url) = url::Url::parse("https://accounts.spotify.com/authorize") {
+                url.query_pairs_mut()
+                    .append_pair("client_id", &cid)
+                    .append_pair("response_type", "code")
+                    .append_pair("redirect_uri", connectors::MOBILE_OAUTH_REDIRECT_URI)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("code_challenge", &pkce.challenge)
+                    .append_pair("state", &pkce.state)
+                    .append_pair("scope", scopes);
+                self.pending_oauth = Some(PendingOAuth {
+                    provider: ProviderId::Spotify,
+                    client_id: cid,
+                    token_url: "https://accounts.spotify.com/api/token".to_string(),
+                    pkce,
+                });
+                open_external_url(url.as_str());
+                self.notify("Spotify Anmeldung im Browser geöffnet…");
+                return;
             }
         }
 
-        while let Ok(ev) = self.async_rx.try_recv() {
-            self.loading_busy = false;
-            match ev {
-                AsyncEvent::Status(msg) => self.status_banner = Some(msg),
-                AsyncEvent::YouTubePlaylistImported(pl) => {
-                    let count = pl.tracks.len();
-                    let name = pl.name.clone();
-                    self.yt_tracks = pl.tracks.clone();
-                    self.yt_active_playlist_label = Some(name.clone());
-                    if let Some(existing) = self.yt_playlists.iter_mut().find(|p| p.id == pl.id) {
-                        *existing = pl;
-                    } else {
-                        self.yt_playlists.insert(0, pl);
-                    }
-                    self.active_provider = ProviderId::YouTubeMusic;
-                    self.tab = MobileTab::Library;
-                    self.status_banner =
-                        Some(format!("Loaded YouTube Music playlist '{name}' ({count} tracks)"));
-                }
-                AsyncEvent::YouTubePlaylistsLoaded(playlists) => {
-                    let count = playlists.len();
-                    self.yt_playlists = playlists;
-                    self.active_provider = ProviderId::YouTubeMusic;
-                    self.tab = MobileTab::Library;
-                    self.status_banner = Some(format!(
-                        "Loaded {count} YouTube Music playlists — tap any playlist to view tracks."
-                    ));
-                }
-                AsyncEvent::YouTubeTracksLoaded { label, tracks } => {
-                    let count = tracks.len();
-                    self.yt_tracks = tracks;
-                    self.yt_active_playlist_label = Some(label.clone());
-                    self.active_provider = ProviderId::YouTubeMusic;
-                    self.tab = MobileTab::Library;
-                    self.status_banner = Some(format!("YouTube Music: {count} tracks ({label})"));
-                }
-                AsyncEvent::SpotifyLibraryLoaded { playlists, tracks } => {
-                    let pl_count = playlists.len();
-                    let tr_count = tracks.len();
-                    self.spotify_playlists = playlists;
-                    self.spotify_tracks = tracks;
-                    self.spotify_active_playlist_label = Some("Liked Songs".to_string());
-                    self.active_provider = ProviderId::Spotify;
-                    self.tab = MobileTab::Library;
-                    self.status_banner = Some(format!(
-                        "Spotify synced: {pl_count} playlists & {tr_count} Liked Songs"
-                    ));
-                }
-                AsyncEvent::SpotifyTracksLoaded { label, tracks } => {
-                    let count = tracks.len();
-                    self.spotify_tracks = tracks;
-                    self.spotify_active_playlist_label = Some(label.clone());
-                    self.active_provider = ProviderId::Spotify;
-                    self.tab = MobileTab::Library;
-                    self.status_banner = Some(format!("Spotify: {count} tracks ({label})"));
-                }
-                AsyncEvent::OAuthTokenReady {
-                    provider,
-                    access_token,
-                } => match provider {
-                    ProviderId::Spotify => {
-                        self.spotify_token = access_token;
-                        self.persist_prefs();
-                        self.trigger_spotify_sync();
-                    }
-                    ProviderId::YouTubeMusic => {
-                        self.yt_api_key_or_token = access_token;
-                        self.persist_prefs();
-                        self.trigger_youtube_my_playlists();
-                    }
-                    _ => {}
-                },
-                AsyncEvent::ResolvedNativeStream {
-                    title,
-                    subtitle,
-                    url,
-                } => {
-                    self.start_http_audio_stream(title, subtitle, url);
-                }
-                AsyncEvent::OpenExternalFallback { url, reason } => {
-                    self.status_banner = Some(reason);
-                    open_external_url(&url);
-                }
-            }
-        }
+        // Open Spotify 1-click sign-in page directly when no custom OAuth Client ID is baked in yet
+        open_auth_webview(
+            "spotify",
+            "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+            "open.spotify.com",
+        );
+        self.notify("Spotify Anmeldung geöffnet…");
     }
 
-    fn start_spotify_oauth(&mut self) {
-        let client_id = self.spotify_client_id.trim().to_string();
-        if client_id.is_empty() {
-            self.status_banner = Some(
-                "Enter your Spotify App Client ID (redirect URI: zerologmusic://callback) or paste an access token."
-                    .to_string(),
-            );
-            return;
+    pub fn disconnect_youtube_music(&mut self) {
+        self.ytm_session = None;
+        self.ytm_home = YtmHomeFeed::default();
+        self.yt_playlists.clear();
+        self.yt_tracks.clear();
+        self.ytm_session_mtime = 0;
+        if let Some(dir) = &self.data_dir {
+            let _ = std::fs::remove_file(dir.join("ytm_session.json"));
+        }
+        clear_provider_cookies();
+        yt_stop();
+        self.notify("YouTube Music abgemeldet.");
+    }
+
+    pub fn disconnect_spotify(&mut self) {
+        self.spotify_token.clear();
+        self.spotify_playlists.clear();
+        self.spotify_tracks.clear();
+        if let Some(dir) = &self.data_dir {
+            let _ = std::fs::remove_file(dir.join("spotify_web_session.json"));
         }
         self.persist_prefs();
-        let pkce = PkceChallenge::generate();
-        let mut url = match url::Url::parse("https://accounts.spotify.com/authorize") {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-        url.query_pairs_mut()
-            .append_pair("client_id", &client_id)
-            .append_pair("response_type", "code")
-            .append_pair("redirect_uri", connectors::MOBILE_OAUTH_REDIRECT_URI)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("code_challenge", &pkce.challenge)
-            .append_pair("state", &pkce.state)
-            .append_pair(
-                "scope",
-                "playlist-read-private user-library-read user-read-playback-state user-modify-playback-state",
-            );
-        self.pending_oauth = Some(PendingOAuth {
-            provider: ProviderId::Spotify,
-            client_id,
-            token_url: "https://accounts.spotify.com/api/token".to_string(),
-            pkce,
-        });
-        self.status_banner = Some("Opening Spotify sign-in in browser...".to_string());
-        open_external_url(url.as_str());
+        self.notify("Spotify abgemeldet.");
     }
 
-    fn start_google_yt_oauth(&mut self) {
-        let client_id = self.yt_client_id.trim().to_string();
-        if client_id.is_empty() {
-            self.status_banner = Some(
-                "Enter your Google OAuth Client ID (redirect URI: zerologmusic://callback), or import any public YT Music playlist URL directly."
-                    .to_string(),
-            );
-            return;
-        }
+    pub fn request_and_scan_local(&mut self) {
+        self.dismiss_welcome = true;
+        self.profile_sheet_open = false;
         self.persist_prefs();
-        let pkce = PkceChallenge::generate();
-        let mut url = match url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-        url.query_pairs_mut()
-            .append_pair("client_id", &client_id)
-            .append_pair("response_type", "code")
-            .append_pair("redirect_uri", connectors::MOBILE_OAUTH_REDIRECT_URI)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("code_challenge", &pkce.challenge)
-            .append_pair("state", &pkce.state)
-            .append_pair("scope", "https://www.googleapis.com/auth/youtube.readonly")
-            .append_pair("access_type", "offline");
-        self.pending_oauth = Some(PendingOAuth {
-            provider: ProviderId::YouTubeMusic,
-            client_id,
-            token_url: "https://oauth2.googleapis.com/token".to_string(),
-            pkce,
-        });
-        self.status_banner = Some("Opening Google / YouTube Music sign-in...".to_string());
-        open_external_url(url.as_str());
+        request_audio_permission();
+        scan_mediastore();
+        // Also scan standard directories via LocalProvider in background as fallback
+        let provider = Arc::clone(&self.local_provider);
+        if let Some(rt) = &self.rt {
+            let tx = self.async_tx.clone();
+            rt.spawn(async move {
+                let _ = provider.library_tracks(PageRequest::default()).await;
+                let _ = tx.send(AsyncEvent::Snackbar("Gerätemusik wird gescannt…".to_string()));
+            });
+        }
     }
 
-    fn trigger_youtube_playlist_import(&mut self) {
-        let Some(pl_id) = connectors::extract_youtube_playlist_id(&self.yt_playlist_input) else {
-            self.status_banner = Some(
-                "Paste a YouTube / YT Music playlist URL (e.g. https://music.youtube.com/playlist?list=PL...)."
-                    .to_string(),
-            );
+    // ========================================================================
+    // Full Cloud Sync (YouTube Music InnerTube + Spotify Web API)
+    // ========================================================================
+
+    pub fn sync_ytm_everything(&mut self) {
+        let Some(session) = self.ytm_session.clone() else {
             return;
         };
-        let Some(rt) = self.rt.as_ref() else {
+        let Some(rt) = &self.rt else {
             return;
         };
         self.loading_busy = true;
-        self.status_banner = Some(format!("Loading YouTube Music playlist {pl_id}..."));
         let tx = self.async_tx.clone();
-        let cred = self.yt_api_key_or_token.clone();
         rt.spawn(async move {
-            let res = if cred.trim().is_empty() {
-                connectors::fetch_youtube_public_playlist(&pl_id).await
-            } else {
-                match connectors::fetch_youtube_api_playlist_tracks(&pl_id, &cred).await {
-                    Ok(tracks) if !tracks.is_empty() => Ok(Playlist {
-                        id: nmp_core::TrackRef::new(
-                            ProviderId::YouTubeMusic,
-                            AccountId::new("yt-api"),
-                            pl_id.clone(),
-                        ),
-                        name: format!("YouTube Playlist ({})", &pl_id[..pl_id.len().min(12)]),
-                        description: None,
-                        owner: Some("YouTube Music".to_string()),
-                        track_count: tracks.len() as u32,
-                        tracks,
-                        editable: false,
-                    }),
-                    _ => connectors::fetch_youtube_public_playlist(&pl_id).await,
+            let s1 = session.clone();
+            let s2 = session.clone();
+            let s3 = session;
+            let (home_res, pl_res, liked_res) = tokio::join!(
+                innertube::fetch_ytm_home(&s1, None),
+                innertube::fetch_ytm_playlists(&s2),
+                innertube::fetch_ytm_liked_songs(&s3),
+            );
+            match home_res {
+                Ok(home) => {
+                    let _ = tx.send(AsyncEvent::YtmHomeLoaded(home));
                 }
-            };
-            match res {
-                Ok(pl) => {
-                    let _ = tx.send(AsyncEvent::YouTubePlaylistImported(pl));
+                Err(e) => {
+                    let _ = tx.send(AsyncEvent::Snackbar(e));
                 }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
-                }
+            }
+            if let Ok((playlists, covers)) = pl_res {
+                let _ = tx.send(AsyncEvent::YtmPlaylistsLoaded { playlists, covers });
+            }
+            if let Ok(liked) = liked_res {
+                let _ = tx.send(AsyncEvent::YtmLikedLoaded(liked));
             }
         });
     }
 
-    fn trigger_youtube_my_playlists(&mut self) {
-        let Some(rt) = self.rt.as_ref() else {
+    pub fn fetch_ytm_home_with_params(&mut self, params: Option<String>) {
+        let Some(session) = self.ytm_session.clone() else {
             return;
         };
-        self.persist_prefs();
+        let Some(rt) = &self.rt else {
+            return;
+        };
         self.loading_busy = true;
-        self.status_banner = Some("Loading your YouTube Music playlists...".to_string());
         let tx = self.async_tx.clone();
-        let token = self.yt_api_key_or_token.clone();
         rt.spawn(async move {
-            match connectors::fetch_youtube_my_playlists(&token).await {
-                Ok(playlists) => {
-                    let _ = tx.send(AsyncEvent::YouTubePlaylistsLoaded(playlists));
+            match innertube::fetch_ytm_home(&session, params.as_deref()).await {
+                Ok(home) => {
+                    let _ = tx.send(AsyncEvent::YtmHomeLoaded(home));
                 }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
+                Err(e) => {
+                    let _ = tx.send(AsyncEvent::Snackbar(e));
                 }
             }
         });
     }
 
-    fn trigger_youtube_search(&mut self) {
-        let q = self.search_query.trim().to_string();
-        if q.is_empty() {
+    pub fn sync_spotify_library(&mut self) {
+        let token = self.spotify_token.trim().to_string();
+        if token.is_empty() {
             return;
         }
-        let Some(rt) = self.rt.as_ref() else {
-            return;
-        };
-        self.persist_prefs();
-        self.loading_busy = true;
-        self.status_banner = Some(format!("Searching YouTube Music for '{q}'..."));
-        let tx = self.async_tx.clone();
-        let piped = self.yt_piped_url.trim().to_string();
-        let cred = self.yt_api_key_or_token.trim().to_string();
-        rt.spawn(async move {
-            let res = if !piped.is_empty() {
-                connectors::fetch_piped_search(&piped, &q).await
-            } else {
-                connectors::fetch_youtube_api_search(&q, &cred).await
-            };
-            match res {
-                Ok(tracks) => {
-                    let _ = tx.send(AsyncEvent::YouTubeTracksLoaded {
-                        label: format!("Search: {q}"),
-                        tracks,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
-                }
-            }
-        });
-    }
-
-    fn trigger_open_youtube_playlist(&mut self, pl: &Playlist) {
-        if !pl.tracks.is_empty() {
-            self.yt_tracks = pl.tracks.clone();
-            self.yt_active_playlist_label = Some(pl.name.clone());
-            self.status_banner = Some(format!("Playlist '{}' ({} tracks)", pl.name, pl.tracks.len()));
-            return;
-        }
-        let Some(rt) = self.rt.as_ref() else {
+        let Some(rt) = &self.rt else {
             return;
         };
         self.loading_busy = true;
         let tx = self.async_tx.clone();
-        let pl_id = pl.id.opaque_id.clone();
-        let name = pl.name.clone();
-        let cred = self.yt_api_key_or_token.clone();
-        self.status_banner = Some(format!("Loading tracks for '{name}'..."));
-        rt.spawn(async move {
-            match connectors::fetch_youtube_api_playlist_tracks(&pl_id, &cred).await {
-                Ok(tracks) => {
-                    let _ = tx.send(AsyncEvent::YouTubeTracksLoaded { label: name, tracks });
-                }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
-                }
-            }
-        });
-    }
-
-    fn trigger_spotify_sync(&mut self) {
-        let Some(rt) = self.rt.as_ref() else {
-            return;
-        };
-        self.persist_prefs();
-        self.loading_busy = true;
-        self.status_banner = Some("Syncing Spotify playlists & Liked Songs...".to_string());
-        let tx = self.async_tx.clone();
-        let token = self.spotify_token.clone();
         rt.spawn(async move {
             match connectors::fetch_spotify_library(&token).await {
                 Ok((playlists, tracks)) => {
                     let _ = tx.send(AsyncEvent::SpotifyLibraryLoaded { playlists, tracks });
                 }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
+                Err(e) => {
+                    let _ = tx.send(AsyncEvent::Snackbar(e));
                 }
             }
         });
     }
 
-    fn trigger_open_spotify_playlist(&mut self, pl: &Playlist) {
-        let Some(rt) = self.rt.as_ref() else {
-            return;
-        };
-        self.loading_busy = true;
-        let tx = self.async_tx.clone();
-        let token = self.spotify_token.clone();
-        let pl_id = pl.id.opaque_id.clone();
-        let name = pl.name.clone();
-        self.status_banner = Some(format!("Loading Spotify playlist '{name}'..."));
-        rt.spawn(async move {
-            match connectors::fetch_spotify_playlist_tracks(&token, &pl_id).await {
-                Ok(tracks) => {
-                    let _ = tx.send(AsyncEvent::SpotifyTracksLoaded { label: name, tracks });
-                }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
-                }
-            }
-        });
-    }
-
-    fn trigger_spotify_search(&mut self) {
+    pub fn run_unified_search(&mut self) {
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
+            self.search_results.clear();
             return;
         }
-        let Some(rt) = self.rt.as_ref() else {
+        let Some(rt) = &self.rt else {
             return;
         };
-        self.loading_busy = true;
-        self.status_banner = Some(format!("Searching Spotify for '{q}'..."));
         let tx = self.async_tx.clone();
-        let token = self.spotify_token.clone();
-        rt.spawn(async move {
-            match connectors::fetch_spotify_search(&token, &q).await {
-                Ok(tracks) => {
-                    let _ = tx.send(AsyncEvent::SpotifyTracksLoaded {
-                        label: format!("Search: {q}"),
-                        tracks,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(AsyncEvent::Status(err));
-                }
-            }
-        });
-    }
+        let ytm = self.ytm_session.clone();
+        let sp = self.spotify_token.trim().to_string();
 
-    /// Plays the built-in 48 kHz Stereo Studio Check track (works 100% offline!).
-    pub fn play_studio_check(&mut self) {
-        self.stream_gen.fetch_add(1, Ordering::Relaxed);
-        self.active_station = None;
-        self.active_provider = ProviderId::Local;
-        let (meta, pcm) = generate_studio_check_pcm();
-        let gate = PolicyGate::default_for(ProviderId::Local);
-        let policy = PlaybackPolicyContext::new(gate, PlaybackBackend::NativeAuthorized);
-
-        let _ = self.audio_tx.send(AudioCmd::LoadPcm {
-            meta,
-            pcm,
-            policy,
-            eq_enabled: self.eq_enabled,
-            eq_gains: self.eq_gains_db,
-        });
-        {
-            let mut tel = self.telemetry.lock();
-            tel.mode = AudioMode::LocalEngine;
-            tel.playing = true;
-            tel.position_ms = 0;
-            tel.duration_ms = 30_000;
-        }
-        self.active_title = Some("ZeroLog Studio Check".to_string());
-        self.active_subtitle = Some("48 kHz Stereo · Native Oboe / AAudio".to_string());
-        self.tab = MobileTab::NowPlaying;
-        self.status_banner = Some("Playing 48 kHz Stereo Studio Check (offline).".to_string());
-    }
-
-    fn start_http_audio_stream(&mut self, title: String, subtitle: String, url: String) {
-        if !url.starts_with("https://") {
-            self.status_banner = Some("Only HTTPS streams are permitted.".to_string());
+        if ytm.is_none() && sp.is_empty() {
+            // Instant local + radio search when offline
+            let q_low = q.to_lowercase();
+            self.search_results = self
+                .local_tracks
+                .iter()
+                .filter(|t| {
+                    t.title.to_lowercase().contains(&q_low)
+                        || t.artist.to_lowercase().contains(&q_low)
+                })
+                .cloned()
+                .collect();
             return;
         }
+
+        self.loading_busy = true;
+        rt.spawn(async move {
+            let mut combined = Vec::new();
+            if let Some(sess) = ytm {
+                if let Ok(mut yt_res) = innertube::fetch_ytm_search(&sess, &q).await {
+                    combined.append(&mut yt_res);
+                }
+            }
+            if !sp.is_empty() {
+                if let Ok(mut sp_res) = connectors::fetch_spotify_search(&sp, &q).await {
+                    combined.append(&mut sp_res);
+                }
+            }
+            let _ = tx.send(AsyncEvent::SearchResultsLoaded(combined));
+        });
+    }
+
+    // ========================================================================
+    // Unified Data Views for the 3 Authentic Looks
+    // ========================================================================
+
+    pub fn all_playlists_cloned(&self) -> Vec<Playlist> {
+        let mut out = Vec::with_capacity(self.yt_playlists.len() + self.spotify_playlists.len());
+        out.extend(self.yt_playlists.iter().cloned());
+        out.extend(self.spotify_playlists.iter().cloned());
+        out
+    }
+
+    pub fn all_tracks_cloned(&self) -> Vec<Track> {
+        let mut out = Vec::new();
+        out.extend(self.ytm_home.quick_picks.iter().cloned());
+        for t in &self.yt_tracks {
+            if !out.iter().any(|e| e.id.opaque_id == t.id.opaque_id) {
+                out.push(t.clone());
+            }
+        }
+        out.extend(self.spotify_tracks.iter().cloned());
+        out.extend(self.local_tracks.iter().cloned());
+        out
+    }
+
+    pub fn filtered_home_tracks(&self) -> Vec<Track> {
+        match self.home_filter_idx {
+            3 => self.local_tracks.clone(),
+            _ => self.all_tracks_cloned(),
+        }
+    }
+
+    pub fn filtered_search_tracks(&self) -> Vec<Track> {
+        if !self.search_results.is_empty() {
+            return self.search_results.clone();
+        }
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.all_tracks_cloned()
+            .into_iter()
+            .filter(|t| {
+                t.title.to_lowercase().contains(&q)
+                    || t.artist.to_lowercase().contains(&q)
+                    || t.album.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn build_spotify_shortcuts(&self) -> Vec<ShortcutTile> {
+        let mut tiles = Vec::new();
+        let all_t = self.all_tracks_cloned();
+        if !all_t.is_empty() {
+            tiles.push(ShortcutTile {
+                title: "Lieblingssongs".to_string(),
+                cover_url: None,
+                is_liked_tile: true,
+                playlist_index: None,
+                track: all_t.first().cloned(),
+            });
+        }
+        let playlists = self.all_playlists_cloned();
+        for (idx, pl) in playlists.iter().enumerate().take(6) {
+            tiles.push(ShortcutTile {
+                title: pl.name.clone(),
+                cover_url: self.playlist_cover_url(&pl.id.opaque_id),
+                is_liked_tile: false,
+                playlist_index: Some(idx),
+                track: None,
+            });
+        }
+        // Fill remaining slots up to 6 with recent tracks or radio if few playlists
+        for t in all_t.iter().take(6) {
+            if tiles.len() >= 6 {
+                break;
+            }
+            if !tiles.iter().any(|x| x.title == t.title) {
+                tiles.push(ShortcutTile {
+                    title: t.title.clone(),
+                    cover_url: track_artwork_url(t),
+                    is_liked_tile: false,
+                    playlist_index: None,
+                    track: Some(t.clone()),
+                });
+            }
+        }
+        tiles.truncate(8);
+        tiles
+    }
+
+    pub fn activate_shortcut(&mut self, tile: &ShortcutTile) {
+        if let Some(pl_idx) = tile.playlist_index {
+            self.open_playlist_by_index(pl_idx);
+        } else if let Some(t) = &tile.track {
+            let ctx = self.all_tracks_cloned();
+            self.play_any_track(t.clone(), ctx);
+        }
+    }
+
+    pub fn build_ytm_speed_dial(&self) -> Vec<Track> {
+        if !self.ytm_home.speed_dial.is_empty() {
+            return self.ytm_home.speed_dial.clone();
+        }
+        self.all_tracks_cloned().into_iter().take(9).collect()
+    }
+
+    pub fn build_ytm_quick_picks(&self) -> Vec<Track> {
+        if !self.ytm_home.quick_picks.is_empty() {
+            return self.ytm_home.quick_picks.clone();
+        }
+        self.all_tracks_cloned().into_iter().take(16).collect()
+    }
+
+    pub fn open_playlist_by_index(&mut self, idx: usize) {
+        let playlists = self.all_playlists_cloned();
+        let Some(pl) = playlists.get(idx).cloned() else {
+            return;
+        };
+        self.open_playlist_index = Some(idx);
+        self.active_playlist_tracks = pl.tracks.clone();
+
+        let Some(rt) = &self.rt else {
+            return;
+        };
+        let tx = self.async_tx.clone();
+        let pl_id = pl.id.opaque_id.clone();
+
+        match pl.id.provider {
+            ProviderId::YouTubeMusic => {
+                if let Some(sess) = self.ytm_session.clone() {
+                    self.loading_busy = true;
+                    rt.spawn(async move {
+                        match innertube::fetch_ytm_browse_tracks(&sess, &pl_id).await {
+                            Ok(tracks) => {
+                                let _ = tx.send(AsyncEvent::PlaylistTracksLoaded(tracks));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncEvent::Snackbar(e));
+                            }
+                        }
+                    });
+                }
+            }
+            ProviderId::Spotify => {
+                let tok = self.spotify_token.trim().to_string();
+                if !tok.is_empty() {
+                    self.loading_busy = true;
+                    rt.spawn(async move {
+                        match connectors::fetch_spotify_playlist_tracks(&tok, &pl_id).await {
+                            Ok(tracks) => {
+                                let _ = tx.send(AsyncEvent::PlaylistTracksLoaded(tracks));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncEvent::Snackbar(e));
+                            }
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ========================================================================
+    // Unified Playback Controller (Local Symphonia/Oboe, Live Radio, YouTube Player, Spotify Connect)
+    // ========================================================================
+
+    pub fn play_any_track(&mut self, track: Track, context_queue: Vec<Track>) {
+        if !context_queue.is_empty() {
+            self.queue_index = context_queue
+                .iter()
+                .position(|t| t.id.opaque_id == track.id.opaque_id)
+                .unwrap_or(0);
+            self.queue = context_queue;
+        }
+        self.active_title = Some(track.title.clone());
+        self.active_subtitle = Some(track.artist.clone());
+        self.active_artwork_uri = track_artwork_url(&track);
+        self.active_track_id = Some(track.id.opaque_id.clone());
+
+        match track.id.provider {
+            ProviderId::YouTubeMusic => {
+                // Stop native Oboe stream & start official embedded YouTube IFrame Player
+                self.stream_gen.fetch_add(1, Ordering::Relaxed);
+                let _ = self.audio_tx.send(AudioCmd::Stop);
+                let vid = track.id.opaque_id.clone();
+                self.active_yt_video_id = Some(vid.clone());
+                self.yt_playing = true;
+                self.yt_pos_ms = 0;
+                self.yt_dur_ms = track.duration_ms;
+                yt_play_video(&vid);
+            }
+            ProviderId::Spotify => {
+                yt_stop();
+                self.active_yt_video_id = None;
+                let token = self.spotify_token.trim().to_string();
+                let tid = track.id.opaque_id.clone();
+                let ext = track.external_url.clone();
+                if !token.is_empty() {
+                    if let Some(rt) = &self.rt {
+                        let tx = self.async_tx.clone();
+                        rt.spawn(async move {
+                            if let Err(err) = connectors::spotify_connect_play(&token, &tid).await {
+                                let _ = tx.send(AsyncEvent::Snackbar(format!("Spotify Connect: {err}")));
+                                if let Some(u) = ext {
+                                    open_external_url(&u);
+                                }
+                            }
+                        });
+                    }
+                } else if let Some(u) = ext {
+                    open_external_url(&u);
+                }
+            }
+            ProviderId::Local => {
+                yt_stop();
+                self.active_yt_video_id = None;
+                self.stream_gen.fetch_add(1, Ordering::Relaxed);
+                let path = PathBuf::from(&track.id.opaque_id);
+                let _ = self.audio_tx.send(AudioCmd::LoadFile {
+                    path,
+                    policy: PlaybackPolicyContext::new(
+                        PolicyGate::default_for(ProviderId::Local),
+                        PlaybackBackend::NativeAuthorized,
+                    ),
+                    dsp_allowed: true,
+                    eq_enabled: self.eq_enabled,
+                    eq_gains: self.eq_gains_db,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn play_radio_station(&mut self, station: RadioStation) {
+        yt_stop();
+        self.active_yt_video_id = None;
+        self.active_title = Some(station.name.clone());
+        self.active_subtitle = Some(format!("{} · {}", station.genre, station.bitrate));
+        self.active_artwork_uri = None;
+        self.active_track_id = Some(station.url.clone());
+
         let gen = self.stream_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.audio_tx.send(AudioCmd::StartStream {
             eq_enabled: self.eq_enabled,
             eq_gains: self.eq_gains_db,
         });
-        {
-            let mut tel = self.telemetry.lock();
-            tel.mode = AudioMode::LiveStream;
-            tel.playing = true;
-            tel.position_ms = 0;
-            tel.duration_ms = 0;
-        }
-        self.active_title = Some(title.clone());
-        self.active_subtitle = Some(subtitle);
-        self.tab = MobileTab::NowPlaying;
-        self.status_banner = Some(format!("Streaming {title}..."));
 
-        let Some(rt) = self.rt.as_ref() else {
-            self.status_banner = Some("Async streaming runtime unavailable.".to_string());
+        let Some(rt) = &self.rt else {
             return;
         };
-        let tx = self.audio_tx.clone();
-        let tel = Arc::clone(&self.telemetry);
-        let gen_flag = Arc::clone(&self.stream_gen);
-
+        let audio_tx = self.audio_tx.clone();
+        let stream_gen = Arc::clone(&self.stream_gen);
+        let async_tx = self.async_tx.clone();
+        let url = station.url;
         rt.spawn(async move {
-            let client = match reqwest::Client::builder()
-                .user_agent("ZeroLogNativeMusicPlayer/0.1.4")
-                .timeout(Duration::from_secs(20))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tel.lock().status_note = Some(format!("HTTP error: {e}"));
-                    return;
-                }
+            let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(20)).build() else {
+                return;
             };
             let resp = match client.get(&url).send().await {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
-                    tel.lock().status_note = Some(format!("Stream HTTP {}", r.status()));
+                    let _ = async_tx.send(AsyncEvent::Snackbar(format!("Radio HTTP {}", r.status())));
                     return;
                 }
                 Err(e) => {
-                    tel.lock().status_note = Some(format!("Stream failed: {e}"));
+                    let _ = async_tx.send(AsyncEvent::Snackbar(format!("Stream Fehler: {e}")));
                     return;
                 }
             };
-
-            let mut byte_stream = resp.bytes_stream();
-            let mut raw_buf: Vec<u8> = Vec::with_capacity(48_000);
-            while let Some(chunk) = byte_stream.next().await {
-                if gen_flag.load(Ordering::Relaxed) != gen {
+            let mut stream = resp.bytes_stream();
+            let mut buf = Vec::with_capacity(48 * 1024);
+            while let Some(chunk) = stream.next().await {
+                if stream_gen.load(Ordering::Relaxed) != gen {
                     break;
                 }
-                match chunk {
-                    Ok(b) => raw_buf.extend_from_slice(&b),
-                    Err(e) => {
-                        tel.lock().status_note = Some(format!("Stream ended: {e}"));
-                        break;
-                    }
-                }
-                if raw_buf.len() >= 24_576 {
-                    let to_decode = std::mem::take(&mut raw_buf);
-                    if let Some((fmt, pcm)) = decode_stream_chunk(to_decode) {
-                        if gen_flag.load(Ordering::Relaxed) != gen {
-                            break;
-                        }
-                        let _ = tx.send(AudioCmd::PushStreamPcm {
+                let Ok(bytes) = chunk else {
+                    break;
+                };
+                buf.extend_from_slice(&bytes);
+                if buf.len() >= 24 * 1024 {
+                    let batch = std::mem::take(&mut buf);
+                    if let Some((fmt, pcm)) = decode_stream_chunk(batch) {
+                        let _ = audio_tx.send(AudioCmd::PushStreamPcm {
                             format: fmt,
                             samples: pcm,
                         });
@@ -1572,1450 +1494,453 @@ impl MobileMusicApp {
         });
     }
 
-    pub fn play_radio_station(&mut self, station: RadioStation) {
-        self.active_station = Some(station.clone());
-        self.start_http_audio_stream(
-            station.name.clone(),
-            format!("{} · {}", station.genre, station.bitrate),
-            station.url.clone(),
-        );
-    }
-
-    pub fn play_track(&mut self, track: Track) {
-        match track.id.provider {
-            ProviderId::Local => {
-                let gate = self.active_gate();
-                let backend = self.active_backend();
-                self.stream_gen.fetch_add(1, Ordering::Relaxed);
-                self.active_station = None;
-                let path = PathBuf::from(&track.id.opaque_id);
-                let dsp_allowed = MultiServicePolicy::can_apply_dsp(&gate, backend);
-                let policy = PlaybackPolicyContext::new(gate, backend);
-                let _ = self.audio_tx.send(AudioCmd::LoadFile {
-                    path,
-                    policy,
-                    dsp_allowed,
-                    eq_enabled: self.eq_enabled,
-                    eq_gains: self.eq_gains_db,
-                });
-                self.active_title = Some(track.title.clone());
-                self.active_subtitle = Some(format!("{} · {}", track.artist, track.album));
-                self.tab = MobileTab::NowPlaying;
-                self.status_banner = Some(format!("Playing: {}", track.title));
+    pub fn play_shuffle_all(&mut self) {
+        let mut tracks = self.all_tracks_cloned();
+        if tracks.is_empty() {
+            if let Some(st) = self.stations.first().cloned() {
+                self.play_radio_station(st);
             }
-            ProviderId::YouTubeMusic => {
-                let piped = self.yt_piped_url.trim().to_string();
-                let fallback_url = track.external_url.clone().unwrap_or_else(|| {
-                    format!("https://music.youtube.com/watch?v={}", track.id.opaque_id)
-                });
-                if !piped.is_empty() {
-                    if let Some(rt) = self.rt.as_ref() {
-                        self.loading_busy = true;
-                        self.status_banner =
-                            Some(format!("Resolving audio stream for '{}'...", track.title));
-                        let tx = self.async_tx.clone();
-                        let vid = track.id.opaque_id.clone();
-                        let title = track.title.clone();
-                        let subtitle = format!("{} · YouTube Music", track.artist);
-                        rt.spawn(async move {
-                            match connectors::resolve_piped_audio_stream(&piped, &vid).await {
-                                Ok(url) => {
-                                    let _ = tx.send(AsyncEvent::ResolvedNativeStream {
-                                        title,
-                                        subtitle,
-                                        url,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(AsyncEvent::OpenExternalFallback {
-                                        url: fallback_url,
-                                        reason: format!(
-                                            "Stream unavailable ({e}) — opening in YouTube Music"
-                                        ),
-                                    });
-                                }
-                            }
-                        });
-                        return;
-                    }
-                }
-                self.active_title = Some(track.title.clone());
-                self.active_subtitle = Some(format!("{} · YouTube Music", track.artist));
-                self.status_banner = Some(format!("Opening '{}' in YouTube Music...", track.title));
-                open_external_url(&fallback_url);
-            }
-            ProviderId::Spotify => {
-                let fallback_url = track.external_url.clone().unwrap_or_else(|| {
-                    format!("https://open.spotify.com/track/{}", track.id.opaque_id)
-                });
-                let token = self.spotify_token.trim().to_string();
-                if !token.is_empty() {
-                    if let Some(rt) = self.rt.as_ref() {
-                        self.loading_busy = true;
-                        let tx = self.async_tx.clone();
-                        let tid = track.id.opaque_id.clone();
-                        let title = track.title.clone();
-                        self.active_title = Some(title.clone());
-                        self.active_subtitle = Some(format!("{} · Spotify Connect", track.artist));
-                        rt.spawn(async move {
-                            match connectors::spotify_connect_play(&token, &tid).await {
-                                Ok(()) => {
-                                    let _ = tx.send(AsyncEvent::Status(format!(
-                                        "Playing '{}' on your active Spotify Connect device",
-                                        title
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(AsyncEvent::OpenExternalFallback {
-                                        url: fallback_url,
-                                        reason: format!("{e} — opening in Spotify"),
-                                    });
-                                }
-                            }
-                        });
-                        return;
-                    }
-                }
-                self.active_title = Some(track.title.clone());
-                self.active_subtitle = Some(format!("{} · Spotify", track.artist));
-                self.status_banner = Some(format!("Opening '{}' in Spotify...", track.title));
-                open_external_url(&fallback_url);
-            }
-            _ => {
-                if let Some(url) = track.external_url {
-                    open_external_url(&url);
-                }
-            }
+            return;
         }
+        // Deterministic quick shuffle based on subsec nanos
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as usize;
+        let start = seed % tracks.len();
+        tracks.rotate_left(start);
+        self.shuffle = true;
+        let first = tracks[0].clone();
+        self.play_any_track(first, tracks);
     }
 
     pub fn toggle_play_pause(&mut self) {
-        let (mode, playing) = {
-            let tel = self.telemetry.lock();
-            (tel.mode, tel.playing)
-        };
-        if mode == AudioMode::Idle {
-            if let Some(first) = self.local_tracks.first().cloned() {
-                self.play_track(first);
-            } else {
-                self.play_studio_check();
-            }
+        if self.active_yt_video_id.is_some() {
+            self.yt_playing = !self.yt_playing;
+            yt_set_playing(self.yt_playing);
             return;
         }
-        let next = !playing;
-        self.telemetry.lock().playing = next;
-        let _ = self.audio_tx.send(AudioCmd::SetPlaying(next));
+        let now_playing = !self.telemetry.lock().playing;
+        let _ = self.audio_tx.send(AudioCmd::SetPlaying(now_playing));
     }
 
-    fn apply_eq_preset(&mut self, gains: [f32; EQ_BAND_COUNT]) {
+    pub fn seek_to_ms(&mut self, pos_ms: u64) {
+        if self.active_yt_video_id.is_some() {
+            self.yt_pos_ms = pos_ms;
+            yt_seek_ms(pos_ms);
+            return;
+        }
+        let _ = self.audio_tx.send(AudioCmd::SeekMs(pos_ms));
+    }
+
+    pub fn next_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.queue_index = (self.queue_index + 1) % self.queue.len();
+        let next = self.queue[self.queue_index].clone();
+        let q = self.queue.clone();
+        self.play_any_track(next, q);
+    }
+
+    pub fn prev_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.queue_index = if self.queue_index == 0 {
+            self.queue.len() - 1
+        } else {
+            self.queue_index - 1
+        };
+        let prev = self.queue[self.queue_index].clone();
+        let q = self.queue.clone();
+        self.play_any_track(prev, q);
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        self.repeat_mode = next_repeat_mode(self.repeat_mode);
+    }
+
+    pub fn apply_eq_preset(&mut self, gains: [f32; EQ_BAND_COUNT]) {
         self.eq_gains_db = gains;
-        self.eq_enabled = true;
+        self.eq_enabled = gains.iter().any(|g| g.abs() > 0.05);
+        self.push_eq_to_audio();
+    }
+
+    pub fn push_eq_to_audio(&self) {
         let _ = self.audio_tx.send(AudioCmd::SetEq {
-            dsp_allowed: self.is_dsp_allowed() || self.active_station.is_some(),
-            enabled: true,
-            gains,
+            dsp_allowed: true,
+            enabled: self.eq_enabled,
+            gains: self.eq_gains_db,
         });
     }
 
-    fn current_source_tracks(&self) -> &[Track] {
-        match self.active_provider {
-            ProviderId::YouTubeMusic => &self.yt_tracks,
-            ProviderId::Spotify => &self.spotify_tracks,
-            _ => &self.local_tracks,
-        }
-    }
-
-    fn current_source_playlists(&self) -> &[Playlist] {
-        match self.active_provider {
-            ProviderId::YouTubeMusic => &self.yt_playlists,
-            ProviderId::Spotify => &self.spotify_playlists,
-            _ => &[],
-        }
-    }
-
-    fn filtered_tracks(&self) -> Vec<Track> {
-        let tracks = self.current_source_tracks();
-        let q = self.search_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return tracks.to_vec();
-        }
-        tracks
-            .iter()
-            .filter(|t| {
-                t.title.to_ascii_lowercase().contains(&q)
-                    || t.artist.to_ascii_lowercase().contains(&q)
-                    || t.album.to_ascii_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect()
-    }
-
     // ========================================================================
-    // Main UI Rendering (Desktop-Parity Spotify / YT Music / VLC Look Switcher)
+    // Event & Android Bridge Polling (Zero blocking on render thread!)
     // ========================================================================
+
+    fn poll_async_events(&mut self) {
+        while let Ok(ev) = self.async_rx.try_recv() {
+            match ev {
+                AsyncEvent::Snackbar(msg) => {
+                    self.loading_busy = false;
+                    self.notify(msg);
+                }
+                AsyncEvent::YtmHomeLoaded(home) => {
+                    self.loading_busy = false;
+                    self.ytm_home = home;
+                }
+                AsyncEvent::YtmPlaylistsLoaded { playlists, covers } => {
+                    self.loading_busy = false;
+                    for (id, url) in covers {
+                        self.playlist_covers.insert(id, url);
+                    }
+                    self.yt_playlists = playlists;
+                }
+                AsyncEvent::YtmLikedLoaded(tracks) => {
+                    self.loading_busy = false;
+                    self.yt_tracks = tracks;
+                }
+                AsyncEvent::PlaylistTracksLoaded(tracks) => {
+                    self.loading_busy = false;
+                    self.active_playlist_tracks = tracks;
+                }
+                AsyncEvent::SearchResultsLoaded(tracks) => {
+                    self.loading_busy = false;
+                    self.search_results = tracks;
+                }
+                AsyncEvent::SpotifyLibraryLoaded { playlists, tracks } => {
+                    self.loading_busy = false;
+                    self.spotify_playlists = playlists;
+                    self.spotify_tracks = tracks;
+                    self.notify("Spotify synchronisiert.");
+                }
+                AsyncEvent::OAuthTokenReady { provider, access_token } => {
+                    self.loading_busy = false;
+                    if provider == ProviderId::Spotify {
+                        self.spotify_token = access_token;
+                        self.persist_prefs();
+                        self.sync_spotify_library();
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_java_bridge_files(&mut self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+
+        // 1. YouTube Music 1-click WebView session (`ytm_session.json`)
+        let ytm_file = dir.join("ytm_session.json");
+        if let Ok(meta) = std::fs::metadata(&ytm_file) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(1);
+            if mtime != self.ytm_session_mtime {
+                if let Ok(raw) = std::fs::read_to_string(&ytm_file) {
+                    if let Ok(sess) = serde_json::from_str::<YtmSession>(&raw) {
+                        self.ytm_session_mtime = mtime;
+                        self.ytm_session = Some(sess);
+                        self.dismiss_welcome = true;
+                        self.notify("YouTube Music verbunden — lade Mediathek…");
+                        self.sync_ytm_everything();
+                    }
+                }
+            }
+        }
+
+        // 2. MediaStore fast scan output (`mediastore_tracks.json`)
+        let ms_file = dir.join("mediastore_tracks.json");
+        if let Ok(meta) = std::fs::metadata(&ms_file) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(1);
+            if mtime != self.mediastore_mtime {
+                if let Ok(raw) = std::fs::read_to_string(&ms_file) {
+                    if let Ok(rows) = serde_json::from_str::<Vec<MediaStoreRow>>(&raw) {
+                        self.mediastore_mtime = mtime;
+                        self.local_tracks = rows
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, r)| {
+                                let codec = r
+                                    .mime
+                                    .split('/')
+                                    .nth(1)
+                                    .unwrap_or("AUDIO")
+                                    .to_uppercase();
+                                Track {
+                                    id: TrackRef::new(
+                                        ProviderId::Local,
+                                        AccountId::new("local"),
+                                        r.path,
+                                    ),
+                                    title: r.title,
+                                    artist: r.artist,
+                                    album: r.album,
+                                    album_artist: None,
+                                    track_number: Some((idx + 1) as u32),
+                                    disc_number: None,
+                                    duration_ms: r.duration_ms,
+                                    year: None,
+                                    genre: None,
+                                    artwork: ArtworkRef::None,
+                                    codec: Some(codec),
+                                    sample_rate_hz: Some(48_000),
+                                    bitrate_kbps: None,
+                                    external_url: Some(r.id),
+                                    attribution: None,
+                                    replay_gain_db: None,
+                                }
+                            })
+                            .collect();
+                        if !self.local_tracks.is_empty() {
+                            self.dismiss_welcome = true;
+                            self.notify(format!("{} lokale Titel gefunden.", self.local_tracks.len()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Official Embedded YouTube IFrame Player live playback telemetry
+        if self.active_yt_video_id.is_some() {
+            let yt_state_path = dir.join("yt_player_state.json");
+            if let Ok(raw) = std::fs::read_to_string(&yt_state_path) {
+                if let Ok(st) = serde_json::from_str::<YtPlayerStateFile>(&raw) {
+                    if self.active_yt_video_id.as_deref() == Some(st.video_id.as_str()) {
+                        self.yt_playing = st.playing;
+                        self.yt_pos_ms = st.position_ms;
+                        if st.duration_ms > 0 {
+                            self.yt_dur_ms = st.duration_ms;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. OAuth 2.0 PKCE Deep-Link Callback (`zerologmusic://callback`)
+        let cb_path = dir.join("oauth_callback.txt");
+        if let Ok(callback_url) = std::fs::read_to_string(&cb_path) {
+            let _ = std::fs::remove_file(&cb_path);
+            if let Some(pending) = self.pending_oauth.take() {
+                if let Ok(code) = verify_oauth_callback(&callback_url, &pending.pkce.state) {
+                    if let Some(rt) = &self.rt {
+                        let tx = self.async_tx.clone();
+                        self.loading_busy = true;
+                        rt.spawn(async move {
+                            match connectors::exchange_oauth_pkce_token(
+                                &pending.token_url,
+                                &pending.client_id,
+                                &code,
+                                pending.pkce.verifier.expose_secret(),
+                                connectors::MOBILE_OAUTH_REDIRECT_URI,
+                            )
+                            .await
+                            {
+                                Ok(access_token) => {
+                                    let _ = tx.send(AsyncEvent::OAuthTokenReady {
+                                        provider: pending.provider,
+                                        access_token,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(AsyncEvent::Snackbar(format!("OAuth Fehler: {e}")));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        if !self.fonts_installed {
+            install_mobile_fonts(ctx);
+            self.fonts_installed = true;
+            // In egui 0.31, `set_fonts` takes effect at the start of the NEXT frame when called
+            // mid-frame. Returning cleanly on a mid-frame install prevents a frame-0 panic if
+            // fonts were not pre-installed via `CreationContext`.
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("bold".into()))) {
+                ctx.request_repaint();
+                return;
+            }
+        }
+        apply_mobile_visuals(ctx, self.layout);
+
         self.poll_async_events();
-
-        let density = match self.layout {
-            LayoutMode::Classic => UiDensity::Compact,
-            _ => UiDensity::Comfortable,
-        };
-        apply_theme(ctx, self.theme, self.layout, density, 1.12);
-
-        let dark_mode = ctx.style().visuals.dark_mode;
-        let accent = layout_accent_for_theme(self.layout, dark_mode);
-
-        let (is_playing, audio_mode, pos_ms, dur_ms, backend_label, note) = {
-            let mut tel = self.telemetry.lock();
-            let note = tel.status_note.take();
-            (
-                tel.playing,
-                tel.mode,
-                tel.position_ms,
-                tel.duration_ms,
-                tel.backend_label,
-                note,
-            )
-        };
-        if let Some(msg) = note {
-            self.status_banner = Some(msg);
+        if self.last_bridge_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_bridge_poll = Instant::now();
+            self.poll_java_bridge_files();
+            let (t, b, _) = jni_get_insets();
+            self.top_inset_dp = t;
+            self.bottom_inset_dp = b;
         }
 
-        // Top Bar: Title + Scan/Theme + Instant Look Switcher (Spotify / YT Music / VLC)
-        egui::TopBottomPanel::top("mobile_top_bar").show(ctx, |ui| {
-            #[cfg(target_os = "android")]
-            ui.add_space(40.0);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let look_badge = match self.layout {
-                    LayoutMode::Library => "ZeroLog · Spotify",
-                    LayoutMode::Discovery => "ZeroLog · YT Music",
-                    LayoutMode::Classic => "ZeroLog · VLC",
-                };
-                ui.heading(egui::RichText::new(look_badge).color(accent).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let theme_lbl = match self.theme {
-                        ThemePreference::Dark => "Light",
-                        _ => "Dark",
-                    };
-                    if ui
-                        .add_sized([58.0, 34.0], egui::Button::new(theme_lbl))
-                        .clicked()
-                    {
-                        self.theme = match self.theme {
-                            ThemePreference::Dark => ThemePreference::Light,
-                            _ => ThemePreference::Dark,
-                        };
-                        self.persist_prefs();
-                    }
-                    if ui
-                        .add_sized([58.0, 34.0], egui::Button::new("Scan"))
-                        .clicked()
-                    {
-                        self.scan_local_music();
-                    }
-                });
-            });
+        let art_animating = self.artwork.poll_uploads(ctx);
+        ui_looks::render_mobile_shell(self, ctx);
 
-            ui.add_space(6.0);
-            let pill_w = ((ui.available_width() - 16.0) / 3.0).max(88.0);
-            ui.horizontal(|ui| {
-                for (mode, label) in [
-                    (LayoutMode::Library, "Spotify Look"),
-                    (LayoutMode::Discovery, "YT Music"),
-                    (LayoutMode::Classic, "VLC Classic"),
-                ] {
-                    let selected = self.layout == mode;
-                    let mode_accent = layout_accent_for_theme(mode, dark_mode);
-                    let text = if selected {
-                        egui::RichText::new(label).strong()
-                    } else {
-                        egui::RichText::new(label).color(mode_accent)
-                    };
-                    if ui
-                        .add_sized([pill_w, 34.0], egui::SelectableLabel::new(selected, text))
-                        .clicked()
-                    {
-                        self.switch_layout(mode);
-                    }
-                }
-            });
-            ui.add_space(4.0);
-        });
-
-        // Bottom touch navigation bar + mini-player + Android 16 gesture safe-area
-        egui::TopBottomPanel::bottom("mobile_bottom_nav").show(ctx, |ui| {
-            if let Some(title) = self.active_title.clone() {
-                if self.tab != MobileTab::NowPlaying {
-                    egui::Frame::group(ui.style())
-                        .stroke(egui::Stroke::new(1.0_f32, accent))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let label = if audio_mode == AudioMode::LiveStream {
-                                    format!("LIVE · {title}")
-                                } else {
-                                    title
-                                };
-                                if ui
-                                    .add(
-                                        egui::Label::new(egui::RichText::new(label).strong())
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .clicked()
-                                {
-                                    self.tab = MobileTab::NowPlaying;
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_sized(
-                                                [72.0, 36.0],
-                                                egui::Button::new(if is_playing {
-                                                    "Pause"
-                                                } else {
-                                                    "Play"
-                                                }),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.toggle_play_pause();
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-            }
-
-            let width = ((ui.available_width() - 24.0) / 5.0).max(52.0);
-            ui.horizontal(|ui| {
-                for tab in [
-                    MobileTab::Library,
-                    MobileTab::Radio,
-                    MobileTab::NowPlaying,
-                    MobileTab::Sources,
-                    MobileTab::Equalizer,
-                ] {
-                    let selected = self.tab == tab;
-                    if ui
-                        .add_sized(
-                            [width, 44.0],
-                            egui::SelectableLabel::new(selected, tab.label()),
-                        )
-                        .clicked()
-                    {
-                        self.tab = tab;
-                    }
-                }
-            });
-            #[cfg(target_os = "android")]
-            ui.add_space(22.0);
-            ui.add_space(4.0);
-        });
-
-        // Main screen content
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(banner) = self.status_banner.clone() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(if self.loading_busy {
-                                    format!("Loading: {banner}")
-                                } else {
-                                    banner
-                                })
-                                .small(),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-            }
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    match self.tab {
-                        MobileTab::Library => self.render_home_tab(ui, accent),
-                        MobileTab::Radio => self.render_radio_tab(ui, accent),
-                        MobileTab::NowPlaying => self.render_now_playing_tab(
-                            ui,
-                            accent,
-                            is_playing,
-                            audio_mode,
-                            pos_ms,
-                            dur_ms,
-                            backend_label,
-                        ),
-                        MobileTab::Sources => self.render_accounts_tab(ui, accent),
-                        MobileTab::Equalizer => self.render_eq_tab(ui, accent),
-                    }
-                    ui.add_space(28.0);
-                });
-        });
-
-        if is_playing || self.loading_busy || self.pending_oauth.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-    }
-
-    fn render_home_tab(&mut self, ui: &mut egui::Ui, accent: egui::Color32) {
-        let src_w = ((ui.available_width() - 16.0) / 3.0).max(88.0);
-        ui.horizontal(|ui| {
-            for (prov, label) in [
-                (ProviderId::Spotify, "Spotify"),
-                (ProviderId::YouTubeMusic, "YT Music"),
-                (ProviderId::Local, "Local"),
-            ] {
-                let selected = self.active_provider == prov;
-                if ui
-                    .add_sized([src_w, 38.0], egui::SelectableLabel::new(selected, label))
-                    .clicked()
-                {
-                    self.switch_provider(prov);
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        let mut run_remote_search = false;
-        let search_frame = match self.layout {
-            LayoutMode::Discovery => {
-                egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.5_f32, accent))
-            }
-            _ => egui::Frame::group(ui.style()),
-        };
-        search_frame.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let hint = match self.active_provider {
-                    ProviderId::YouTubeMusic => "Search YouTube Music songs, artists...",
-                    ProviderId::Spotify => "Search Spotify tracks or filter...",
-                    _ => "Filter local tracks, artists, albums...",
-                };
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text(hint)
-                        .desired_width((ui.available_width() - 88.0).max(120.0)),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    run_remote_search = true;
-                }
-                if ui
-                    .add_sized([76.0, 34.0], egui::Button::new("Search"))
-                    .clicked()
-                {
-                    run_remote_search = true;
-                }
-            });
-        });
-
-        if run_remote_search {
-            match self.active_provider {
-                ProviderId::YouTubeMusic => self.trigger_youtube_search(),
-                ProviderId::Spotify => self.trigger_spotify_search(),
-                _ => {}
-            }
-        }
-
-        ui.add_space(8.0);
-
-        match self.active_provider {
-            ProviderId::YouTubeMusic => {
-                if self.yt_playlists.is_empty() && self.yt_tracks.is_empty() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("YouTube Music — Quick Start")
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                "Paste any public/unlisted YouTube Music playlist URL below (works instantly, no API key needed) — or sign in with Google in Accounts for private playlists & live search.",
-                            )
-                            .small(),
-                        );
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.yt_playlist_input)
-                                .hint_text("https://music.youtube.com/playlist?list=PL...")
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_sized([155.0, 42.0], egui::Button::new("Import Playlist"))
-                                .clicked()
-                            {
-                                self.trigger_youtube_playlist_import();
-                            }
-                            if ui
-                                .add_sized([140.0, 42.0], egui::Button::new("Open Accounts"))
-                                .clicked()
-                            {
-                                self.tab = MobileTab::Sources;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
-            }
-            ProviderId::Spotify => {
-                if self.spotify_playlists.is_empty() && self.spotify_tracks.is_empty() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Spotify — Connect Your Library")
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                "Sign in with Spotify (OAuth PKCE) or paste a Spotify Web API token in Accounts to load your playlists, Liked Songs, Search, and Spotify Connect playback.",
-                            )
-                            .small(),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_sized([165.0, 42.0], egui::Button::new("Connect Spotify"))
-                                .clicked()
-                            {
-                                self.tab = MobileTab::Sources;
-                            }
-                            if ui
-                                .add_sized([130.0, 42.0], egui::Button::new("Open Spotify"))
-                                .clicked()
-                            {
-                                open_external_url("https://open.spotify.com/");
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
-            }
-            _ => {
-                ui.horizontal(|ui| {
-                    let half = ((ui.available_width() - 8.0) / 2.0).max(120.0);
-                    if ui
-                        .add_sized(
-                            [half, 44.0],
-                            egui::Button::new(
-                                egui::RichText::new("Studio Check (48 kHz)")
-                                    .color(accent)
-                                    .strong(),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.play_studio_check();
-                    }
-                    if ui
-                        .add_sized([half, 44.0], egui::Button::new("Scan Device Music"))
-                        .clicked()
-                    {
-                        self.scan_local_music();
-                    }
-                });
-                ui.add_space(8.0);
-            }
-        }
-
-        let playlists: Vec<Playlist> = self.current_source_playlists().to_vec();
-        if !playlists.is_empty() && self.layout != LayoutMode::Classic {
-            let shelf_title = match self.layout {
-                LayoutMode::Library => "Your Playlists",
-                LayoutMode::Discovery => "Quick Picks & Playlists",
-                LayoutMode::Classic => "Playlists",
-            };
-            ui.label(egui::RichText::new(shelf_title).strong().color(accent));
-            ui.add_space(4.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("mobile_playlist_shelf")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for pl in &playlists {
-                            let card_w = if self.layout == LayoutMode::Discovery {
-                                156.0
-                            } else {
-                                172.0
-                            };
-                            egui::Frame::group(ui.style())
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    if self.layout == LayoutMode::Discovery {
-                                        egui::Frame::new()
-                                            .fill(egui::Color32::from_rgba_unmultiplied(
-                                                accent.r(),
-                                                accent.g(),
-                                                accent.b(),
-                                                42,
-                                            ))
-                                            .corner_radius(egui::CornerRadius::same(6))
-                                            .inner_margin(egui::Margin::symmetric(8, 14))
-                                            .show(ui, |ui| {
-                                                ui.centered_and_justified(|ui| {
-                                                    let initial = pl
-                                                        .name
-                                                        .chars()
-                                                        .next()
-                                                        .unwrap_or('#')
-                                                        .to_uppercase()
-                                                        .to_string();
-                                                    ui.label(
-                                                        egui::RichText::new(initial)
-                                                            .size(22.0)
-                                                            .strong()
-                                                            .color(accent),
-                                                    );
-                                                });
-                                            });
-                                        ui.add_space(6.0);
-                                    }
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(&pl.name).strong())
-                                            .truncate(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!("{} tracks", pl.track_count))
-                                            .small()
-                                            .weak(),
-                                    );
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .add_sized([card_w - 8.0, 34.0], egui::Button::new("Open"))
-                                        .clicked()
-                                    {
-                                        match pl.id.provider {
-                                            ProviderId::YouTubeMusic => {
-                                                self.trigger_open_youtube_playlist(pl);
-                                            }
-                                            ProviderId::Spotify => {
-                                                self.trigger_open_spotify_playlist(pl);
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                });
-                        }
-                    });
-                });
-            ui.add_space(10.0);
-        } else if !playlists.is_empty() && self.layout == LayoutMode::Classic {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("Playlists:")
-                        .small()
-                        .monospace()
-                        .color(accent),
-                );
-                for pl in &playlists {
-                    if ui
-                        .small_button(format!("{} ({})", pl.name, pl.track_count))
-                        .clicked()
-                    {
-                        match pl.id.provider {
-                            ProviderId::YouTubeMusic => self.trigger_open_youtube_playlist(pl),
-                            ProviderId::Spotify => self.trigger_open_spotify_playlist(pl),
-                            _ => {}
-                        }
-                    }
-                }
-            });
-            ui.add_space(6.0);
-        }
-
-        let tracks = self.filtered_tracks();
-        let active_label = match self.active_provider {
-            ProviderId::YouTubeMusic => self
-                .yt_active_playlist_label
-                .as_deref()
-                .unwrap_or("YouTube Music Tracks"),
-            ProviderId::Spotify => self
-                .spotify_active_playlist_label
-                .as_deref()
-                .unwrap_or("Spotify Tracks"),
-            _ => "Local Library",
-        };
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(active_label).strong().color(accent));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!("{} tracks", tracks.len()))
-                        .small()
-                        .monospace()
-                        .weak(),
-                );
-            });
-        });
-        ui.add_space(4.0);
-
-        if tracks.is_empty() {
-            ui.label(
-                egui::RichText::new(match self.active_provider {
-                    ProviderId::YouTubeMusic => {
-                        "No YouTube Music tracks loaded yet — import a playlist URL above or search."
-                    }
-                    ProviderId::Spotify => {
-                        "No Spotify tracks loaded yet — connect Spotify in the Accounts tab."
-                    }
-                    _ => "No local audio files indexed yet — tap Scan or try Radio / Studio Check.",
-                })
-                .small()
-                .weak(),
-            );
-            return;
-        }
-
-        match self.layout {
-            LayoutMode::Classic => {
-                ui.separator();
-                for (idx, track) in tracks.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:>2}.", idx + 1))
-                                .small()
-                                .monospace()
-                                .color(accent),
-                        );
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&track.title).small().strong())
-                                    .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "{} · {}",
-                                        track.artist,
-                                        if track.duration_ms > 0 {
-                                            format_duration_ms(track.duration_ms)
-                                        } else {
-                                            track.codec.clone().unwrap_or_default()
-                                        }
-                                    ))
-                                    .small()
-                                    .monospace()
-                                    .weak(),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_sized([58.0, 32.0], egui::Button::new("Play"))
-                                .clicked()
-                            {
-                                self.play_track(track.clone());
-                            }
-                        });
-                    });
-                    ui.separator();
-                }
-            }
-            LayoutMode::Library | LayoutMode::Discovery => {
-                for track in tracks {
-                    egui::Frame::group(ui.style())
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if self.layout == LayoutMode::Discovery {
-                                    egui::Frame::new()
-                                        .fill(egui::Color32::from_rgba_unmultiplied(
-                                            accent.r(),
-                                            accent.g(),
-                                            accent.b(),
-                                            38,
-                                        ))
-                                        .corner_radius(egui::CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            let initial = track
-                                                .title
-                                                .chars()
-                                                .next()
-                                                .unwrap_or('#')
-                                                .to_uppercase()
-                                                .to_string();
-                                            ui.label(
-                                                egui::RichText::new(initial).strong().color(accent),
-                                            );
-                                        });
-                                }
-                                ui.vertical(|ui| {
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(&track.title).strong())
-                                            .truncate(),
-                                    );
-                                    let sub = if track.duration_ms > 0 {
-                                        format!(
-                                            "{} · {}",
-                                            track.artist,
-                                            format_duration_ms(track.duration_ms)
-                                        )
-                                    } else {
-                                        format!("{} · {}", track.artist, track.album)
-                                    };
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(sub).small().weak())
-                                            .truncate(),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let btn_txt = match track.id.provider {
-                                            ProviderId::Local => "Play",
-                                            ProviderId::Spotify
-                                                if !self.spotify_token.trim().is_empty() =>
-                                            {
-                                                "Play"
-                                            }
-                                            ProviderId::YouTubeMusic
-                                                if !self.yt_piped_url.trim().is_empty() =>
-                                            {
-                                                "Play"
-                                            }
-                                            _ => "Open",
-                                        };
-                                        if ui
-                                            .add_sized(
-                                                [68.0, 40.0],
-                                                egui::Button::new(
-                                                    egui::RichText::new(btn_txt).color(accent),
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.play_track(track.clone());
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-            }
-        }
-    }
-
-    fn render_radio_tab(&mut self, ui: &mut egui::Ui, accent: egui::Color32) {
-        ui.heading(egui::RichText::new("Live HTTPS Radio").color(accent));
-        ui.label(
-            egui::RichText::new(
-                "Direct native MP3/AAC decoding via Symphonia -> Oboe/AAudio (48 kHz).",
-            )
-            .small()
-            .weak(),
-        );
-        ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.custom_station_url)
-                    .hint_text("https://... custom MP3/AAC stream URL")
-                    .desired_width((ui.available_width() - 78.0).max(120.0)),
-            );
-            if ui
-                .add_sized([70.0, 36.0], egui::Button::new("Stream"))
-                .clicked()
-            {
-                let url = self.custom_station_url.trim().to_string();
-                if url.starts_with("https://") {
-                    self.play_radio_station(RadioStation {
-                        name: "Custom HTTPS Stream".to_string(),
-                        genre: "User URL".to_string(),
-                        bitrate: "HTTPS".to_string(),
-                        url,
-                    });
-                } else {
-                    self.status_banner = Some("Stream URL must start with https://".to_string());
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        let stations = self.stations.clone();
-        for station in stations {
-            let active = self
-                .active_station
-                .as_ref()
-                .is_some_and(|s| s.url == station.url);
-            egui::Frame::group(ui.style())
-                .stroke(if active {
-                    egui::Stroke::new(1.5_f32, accent)
-                } else {
-                    ui.style().visuals.widgets.noninteractive.bg_stroke
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&station.name).strong());
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {}",
-                                    station.genre, station.bitrate
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_sized(
-                                    [76.0, 42.0],
-                                    egui::Button::new(if active { "LIVE" } else { "Play" }),
-                                )
-                                .clicked()
-                            {
-                                self.play_radio_station(station);
-                            }
-                        });
-                    });
-                });
-            ui.add_space(4.0);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_now_playing_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        accent: egui::Color32,
-        is_playing: bool,
-        audio_mode: AudioMode,
-        pos_ms: u64,
-        dur_ms: u64,
-        backend_label: &str,
-    ) {
-        let title = self
-            .active_title
-            .clone()
-            .unwrap_or_else(|| "Nothing Playing".to_string());
-        let subtitle = self.active_subtitle.clone().unwrap_or_else(|| {
-            "Pick a Spotify / YT Music track, Radio station, or Studio Check".to_string()
-        });
-
-        egui::Frame::group(ui.style())
-            .stroke(egui::Stroke::new(1.5_f32, accent))
-            .corner_radius(egui::CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if self.layout == LayoutMode::Classic {
-                    ui.label(
-                        egui::RichText::new("VLC CLASSIC MONITOR")
-                            .small()
-                            .monospace()
-                            .color(accent),
-                    );
-                    ui.label(egui::RichText::new(&title).size(20.0).strong());
-                    ui.label(egui::RichText::new(&subtitle).small().monospace().weak());
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Engine: {backend_label} | Mode: {audio_mode:?} | EQ: {} | Vol: {:.0}%",
-                            if self.eq_enabled { "ON" } else { "BYPASS" },
-                            self.volume * 100.0
-                        ))
-                        .small()
-                        .monospace(),
-                    );
-                } else {
-                    let badge = match self.layout {
-                        LayoutMode::Library => "NOW PLAYING · SPOTIFY LOOK",
-                        LayoutMode::Discovery => "UP NEXT · YT MUSIC LOOK",
-                        LayoutMode::Classic => "CLASSIC",
-                    };
-                    ui.label(egui::RichText::new(badge).small().strong().color(accent));
-                    ui.add_space(10.0);
-                    ui.label(egui::RichText::new(&title).size(24.0).strong());
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&subtitle).weak());
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!("Output: {backend_label}"))
-                            .small()
-                            .color(accent),
-                    );
-                }
-            });
-
-        ui.add_space(14.0);
-        if audio_mode == AudioMode::LocalEngine && dur_ms > 0 {
-            let mut seek_val = pos_ms as f32;
-            let max_val = dur_ms.max(1) as f32;
-            if ui
-                .add(egui::Slider::new(&mut seek_val, 0.0..=max_val).show_value(false))
-                .changed()
-            {
-                let _ = self.audio_tx.send(AudioCmd::SeekMs(seek_val as u64));
-            }
-            ui.horizontal(|ui| {
-                ui.label(format_duration_ms(pos_ms));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format_duration_ms(dur_ms));
-                });
-            });
-        }
-
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            let btn_w = ((ui.available_width() - 16.0) / 3.0).max(76.0);
-            if ui
-                .add_sized([btn_w, 54.0], egui::Button::new("Prev"))
-                .clicked()
-            {
-                let gate = self.active_gate();
-                let _ = self.actor.apply_command(PlayerCommand::Previous, &gate);
-            }
-            let play_label = if is_playing { "Pause" } else { "Play" };
-            if ui
-                .add_sized(
-                    [btn_w, 54.0],
-                    egui::Button::new(egui::RichText::new(play_label).color(accent).strong()),
-                )
-                .clicked()
-            {
-                self.toggle_play_pause();
-            }
-            if ui
-                .add_sized([btn_w, 54.0], egui::Button::new("Next"))
-                .clicked()
-            {
-                let gate = self.active_gate();
-                let _ = self.actor.apply_command(PlayerCommand::Next, &gate);
-            }
-        });
-
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label("Volume");
-            if ui
-                .add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
-                .changed()
-            {
-                let _ = self.audio_tx.send(AudioCmd::SetVolume(self.volume));
-            }
-            if ui
-                .add_sized(
-                    [72.0, 36.0],
-                    egui::Button::new(if self.muted { "Unmute" } else { "Mute" }),
-                )
-                .clicked()
-            {
-                self.muted = !self.muted;
-                let _ = self.audio_tx.send(AudioCmd::SetMuted(self.muted));
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_sized(
-                    [96.0, 36.0],
-                    egui::SelectableLabel::new(self.shuffle, "Shuffle"),
-                )
-                .clicked()
-            {
-                self.shuffle = !self.shuffle;
-                let gate = self.active_gate();
-                let _ = self
-                    .actor
-                    .apply_command(PlayerCommand::SetShuffle(self.shuffle), &gate);
-            }
-            let repeat_mode = self.actor.queue().repeat_mode();
-            let repeat_label = match repeat_mode {
-                RepeatMode::Off => "Repeat: Off",
-                RepeatMode::All => "Repeat: All",
-                RepeatMode::One => "Repeat: One",
-            };
-            if ui
-                .add_sized([116.0, 36.0], egui::Button::new(repeat_label))
-                .clicked()
-            {
-                let next = next_repeat_mode(repeat_mode);
-                let gate = self.active_gate();
-                let _ = self
-                    .actor
-                    .apply_command(PlayerCommand::SetRepeat(next), &gate);
-            }
-        });
-    }
-
-    fn render_accounts_tab(&mut self, ui: &mut egui::Ui, accent: egui::Color32) {
-        ui.heading(egui::RichText::new("Spotify & YouTube Music").color(accent));
-        ui.label(
-            egui::RichText::new(
-                "Connect your Spotify & YouTube Music playlists, search, and playback. Zero hidden scraping or DRM bypass.",
-            )
-            .small()
-            .weak(),
-        );
-        ui.add_space(8.0);
-
-        // 1. SPOTIFY CARD
-        egui::Frame::group(ui.style())
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("Spotify — Playlists, Liked Songs & Connect")
-                        .strong()
-                        .color(egui::Color32::from_rgb(0x1E, 0xD7, 0x60)),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Official Spotify Web API v1 (OAuth 2.0 PKCE redirect: zerologmusic://callback) or Bearer token.",
-                    )
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Spotify App Client ID (1-tap OAuth PKCE):").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.spotify_client_id)
-                        .hint_text("Spotify Developer Client ID")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 42.0],
-                        egui::Button::new("Sign in with Spotify (OAuth PKCE)"),
-                    )
-                    .clicked()
-                {
-                    self.start_spotify_oauth();
-                }
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Or paste Spotify Web API Bearer Token:").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.spotify_token)
-                        .password(true)
-                        .hint_text("BQ... Spotify access token")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let half = ((ui.available_width() - 8.0) / 2.0).max(110.0);
-                    if ui
-                        .add_sized([half, 40.0], egui::Button::new("Load Playlists"))
-                        .clicked()
-                    {
-                        self.trigger_spotify_sync();
-                    }
-                    if ui
-                        .add_sized([half, 40.0], egui::Button::new("Open Spotify"))
-                        .clicked()
-                    {
-                        open_external_url("https://open.spotify.com/");
-                    }
-                });
-            });
-
-        ui.add_space(10.0);
-
-        // 2. YOUTUBE MUSIC CARD
-        egui::Frame::group(ui.style())
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("YouTube Music — Playlists, Search & Streams")
-                        .strong()
-                        .color(egui::Color32::from_rgb(0xFF, 0x3B, 0x30)),
-                );
-                ui.add_space(4.0);
-
-                ui.label(
-                    egui::RichText::new(
-                        "1) Import Any Public/Unlisted Playlist URL (no login needed):",
-                    )
-                    .small()
-                    .strong(),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.yt_playlist_input)
-                        .hint_text("https://music.youtube.com/playlist?list=PL...")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 40.0],
-                        egui::Button::new("Load YouTube Music Playlist"),
-                    )
-                    .clicked()
-                {
-                    self.trigger_youtube_playlist_import();
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                ui.label(
-                    egui::RichText::new(
-                        "2) Your Private Playlists & Search (Google OAuth / API v3):",
-                    )
-                    .small()
-                    .strong(),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.yt_client_id)
-                        .hint_text("Google OAuth Client ID (redirect: zerologmusic://callback)")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 40.0],
-                        egui::Button::new("Sign in with Google / YT Music (OAuth PKCE)"),
-                    )
-                    .clicked()
-                {
-                    self.start_google_yt_oauth();
-                }
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.yt_api_key_or_token)
-                        .password(true)
-                        .hint_text("YouTube Data API v3 Key or Google OAuth Token")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let half = ((ui.available_width() - 8.0) / 2.0).max(110.0);
-                    if ui
-                        .add_sized([half, 40.0], egui::Button::new("Load My Playlists"))
-                        .clicked()
-                    {
-                        self.trigger_youtube_my_playlists();
-                    }
-                    if ui
-                        .add_sized([half, 40.0], egui::Button::new("Open YT Music"))
-                        .clicked()
-                    {
-                        open_external_url("https://music.youtube.com/");
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                ui.label(
-                    egui::RichText::new(
-                        "3) Optional BYO Piped Server URL (direct native Oboe audio):",
-                    )
-                    .small()
-                    .strong(),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.yt_piped_url)
-                        .hint_text("https://pipedapi.your-server.example (optional)")
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                let opt_in = self.youtube_provider.is_opt_in_enabled();
-                if opt_in {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 38.0],
-                            egui::Button::new("Disconnect At-Your-Own-Risk Mode"),
-                        )
-                        .clicked()
-                    {
-                        self.toggle_youtube_opt_in(false);
-                    }
-                } else {
-                    ui.checkbox(
-                        &mut self.youtube_risk_checked,
-                        "Acknowledge ADR-002 ToS risk (connect at your own risk)",
-                    );
-                    if ui
-                        .add_enabled(
-                            self.youtube_risk_checked,
-                            egui::Button::new("Enable YouTube Music At-Your-Own-Risk"),
-                        )
-                        .clicked()
-                    {
-                        self.toggle_youtube_opt_in(true);
-                    }
-                }
-            });
-
-        ui.add_space(10.0);
-
-        // 3. LOCAL DEVICE MUSIC CARD
-        egui::Frame::group(ui.style())
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("Local Device Music (FLAC / MP3 / OGG / WAV)").strong(),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} tracks indexed from /sdcard/Music & /Download.",
-                        self.local_tracks.len()
-                    ))
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(6.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 40.0],
-                        egui::Button::new("Grant Permission & Scan Device Music"),
-                    )
-                    .clicked()
-                {
-                    self.scan_local_music();
-                }
-            });
-
-        ui.add_space(10.0);
-
-        // 4. COLLAPSIBLE SELF-HOSTED & OTHER PROVIDERS (clean, zero overlap!)
-        let toggle_label = if self.show_more_providers {
-            "Hide Other Providers (14-Provider Policy Matrix)"
+        let (playing, _, _) = self.playback_progress();
+        if art_animating {
+            ctx.request_repaint();
+        } else if playing || self.loading_busy {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else {
-            "More Providers (Subsonic, Jellyfin, Plex, Tidal, Bandcamp...)"
-        };
-        if ui
-            .add_sized([ui.available_width(), 40.0], egui::Button::new(toggle_label))
-            .clicked()
-        {
-            self.show_more_providers = !self.show_more_providers;
-        }
-
-        if self.show_more_providers {
-            ui.add_space(6.0);
-            for provider in ProviderId::all() {
-                let gate = self
-                    .registry
-                    .policy_gate(*provider)
-                    .unwrap_or_else(|| PolicyGate::default_for(*provider));
-                egui::Frame::group(ui.style())
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(provider.display_name()).strong());
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "· {}",
-                                    policy_status_label(gate.status)
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        });
-                    });
-                ui.add_space(4.0);
-            }
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
+}
 
-    fn render_eq_tab(&mut self, ui: &mut egui::Ui, accent: egui::Color32) {
-        let allowed = self.is_dsp_allowed() || self.active_station.is_some();
-        ui.heading(egui::RichText::new("10-Band Audio Equalizer").color(accent));
-        ui.label(
-            egui::RichText::new(if allowed {
-                "Real-time biquad peaking EQ active for Local files, Studio Check, and Live Streams."
-            } else {
-                "Policy DSP bypass active for external commercial streams (ADR-002/003)."
-            })
-            .small()
-            .weak(),
-        );
-        ui.add_space(8.0);
+fn spawn_audio_worker(
+    rx: mpsc::Receiver<AudioCmd>,
+    telemetry: Arc<Mutex<AudioTelemetry>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("nmp-mobile-audio".to_string())
+        .spawn(move || {
+            let output = MobileAudioOutput::new_best_effort();
+            let backend_label = output.backend_name();
+            let mut engine = AudioEngine::new(output);
+            let mut mode = AudioMode::Idle;
+            let mut local_playing = false;
+            let mut stream_playing = false;
+            let mut stream_queue: VecDeque<(AudioFormat, Vec<f32>)> = VecDeque::new();
+            let mut stream_eq = TenBandEq::new(48_000);
+            let mut stream_eq_enabled = false;
+            let mut stream_pos_ms: u64 = 0;
 
-        let mut eq_toggle = self.eq_enabled;
-        if ui
-            .add_enabled(
-                allowed,
-                egui::Checkbox::new(&mut eq_toggle, "Enable 10-Band EQ"),
-            )
-            .changed()
-        {
-            self.eq_enabled = eq_toggle;
-            let _ = self.audio_tx.send(AudioCmd::SetEq {
-                dsp_allowed: allowed,
-                enabled: self.eq_enabled,
-                gains: self.eq_gains_db,
-            });
-        }
+            telemetry.lock()._backend_label = backend_label;
 
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(allowed, egui::Button::new("Flat"))
-                .clicked()
-            {
-                self.apply_eq_preset([0.0; EQ_BAND_COUNT]);
-            }
-            if ui
-                .add_enabled(allowed, egui::Button::new("Bass Boost"))
-                .clicked()
-            {
-                self.apply_eq_preset([5.5, 4.5, 2.5, 1.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.0]);
-            }
-            if ui
-                .add_enabled(allowed, egui::Button::new("Vocal / Clarity"))
-                .clicked()
-            {
-                self.apply_eq_preset([-1.0, -0.5, 0.5, 1.5, 3.0, 3.5, 2.5, 1.5, 0.5, 0.0]);
-            }
-            if ui
-                .add_enabled(allowed, egui::Button::new("RedMagic Loud"))
-                .clicked()
-            {
-                self.apply_eq_preset([4.0, 3.0, 1.0, 0.0, 1.0, 2.0, 2.5, 3.0, 3.5, 2.5]);
-            }
-        });
-
-        ui.add_space(10.0);
-        ui.add_enabled_ui(allowed, |ui| {
-            for (idx, &hz) in EQ_BAND_FREQUENCIES_HZ.iter().enumerate() {
-                let lbl = if hz >= 1000.0 {
-                    format!("{:.0} kHz", hz / 1000.0)
-                } else {
-                    format!("{hz:.0} Hz")
-                };
-                ui.horizontal(|ui| {
-                    ui.add_sized([58.0, 30.0], egui::Label::new(lbl));
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut self.eq_gains_db[idx],
-                                EQ_MIN_GAIN_DB..=EQ_MAX_GAIN_DB,
-                            )
-                            .suffix(" dB"),
-                        )
-                        .changed()
-                    {
-                        let _ = self.audio_tx.send(AudioCmd::SetEq {
-                            dsp_allowed: allowed,
-                            enabled: self.eq_enabled,
-                            gains: self.eq_gains_db,
-                        });
+            while !stop_flag.load(Ordering::Relaxed) {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        AudioCmd::LoadFile {
+                            path,
+                            policy: pol,
+                            dsp_allowed,
+                            eq_enabled,
+                            eq_gains,
+                        } => {
+                            stream_queue.clear();
+                            stream_playing = false;
+                            if engine.load_file(&path, pol).is_ok() {
+                                let _ = engine.set_eq_enabled(eq_enabled && dsp_allowed);
+                                for (i, g) in eq_gains.iter().enumerate() {
+                                    let _ = engine.eq_mut().set_band_gain(i, *g);
+                                }
+                                local_playing = true;
+                                mode = AudioMode::LocalEngine;
+                            }
+                        }
+                        AudioCmd::StartStream { eq_enabled, eq_gains } => {
+                            let _ = engine.unload();
+                            local_playing = false;
+                            stream_queue.clear();
+                            stream_eq_enabled = eq_enabled;
+                            for (i, g) in eq_gains.iter().enumerate() {
+                                let _ = stream_eq.set_band_gain(i, *g);
+                            }
+                            stream_pos_ms = 0;
+                            stream_playing = true;
+                            mode = AudioMode::LiveStream;
+                        }
+                        AudioCmd::PushStreamPcm { format, samples } => {
+                            if mode == AudioMode::LiveStream && stream_queue.len() < 32 {
+                                stream_queue.push_back((format, samples));
+                            }
+                        }
+                        AudioCmd::SetPlaying(p) => match mode {
+                            AudioMode::LocalEngine => local_playing = p,
+                            AudioMode::LiveStream => stream_playing = p,
+                            AudioMode::Idle => {}
+                        },
+                        AudioCmd::Stop => {
+                            let _ = engine.unload();
+                            local_playing = false;
+                            stream_queue.clear();
+                            stream_playing = false;
+                            mode = AudioMode::Idle;
+                        }
+                        AudioCmd::SeekMs(ms) => {
+                            if mode == AudioMode::LocalEngine {
+                                let _ = engine.seek_ms(ms);
+                            }
+                        }
+                        AudioCmd::SetEq {
+                            dsp_allowed,
+                            enabled,
+                            gains,
+                        } => {
+                            stream_eq_enabled = enabled && dsp_allowed;
+                            let _ = engine.set_eq_enabled(enabled && dsp_allowed);
+                            for (i, g) in gains.iter().enumerate() {
+                                let _ = stream_eq.set_band_gain(i, *g);
+                                let _ = engine.eq_mut().set_band_gain(i, *g);
+                            }
+                        }
                     }
-                });
+                }
+
+                match mode {
+                    AudioMode::LocalEngine => {
+                        if local_playing {
+                            let _ = engine.render_frames(1024);
+                            if engine.is_track_ended() {
+                                local_playing = false;
+                            }
+                        }
+                        let mut t = telemetry.lock();
+                        t.mode = mode;
+                        t.playing = local_playing;
+                        t.position_ms = engine.position_ms();
+                        t.duration_ms = engine.duration_ms();
+                    }
+                    AudioMode::LiveStream => {
+                        if stream_playing {
+                            if let Some((fmt, mut samples)) = stream_queue.pop_front() {
+                                if stream_eq_enabled {
+                                    stream_eq.set_sample_rate(fmt.sample_rate_hz);
+                                    stream_eq.process_interleaved(&mut samples, usize::from(fmt.channels));
+                                }
+                                let _ = engine.output_mut().set_format(fmt);
+                                let _ = engine.output_mut().write_samples(&samples);
+                                let frames = samples.len() / usize::from(fmt.channels.max(1));
+                                stream_pos_ms = stream_pos_ms
+                                    .saturating_add((frames as u64 * 1000) / u64::from(fmt.sample_rate_hz.max(1)));
+                            }
+                        }
+                        let mut t = telemetry.lock();
+                        t.mode = mode;
+                        t.playing = stream_playing;
+                        t.position_ms = stream_pos_ms;
+                        t.duration_ms = 0;
+                    }
+                    AudioMode::Idle => {
+                        let mut t = telemetry.lock();
+                        t.mode = AudioMode::Idle;
+                        t.playing = false;
+                        t.position_ms = 0;
+                        t.duration_ms = 0;
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(8));
             }
         });
-    }
 }
 
 impl eframe::App for MobileMusicApp {
@@ -3046,7 +1971,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
         }
     }));
 
-    log::info!("ZeroLog Music v0.1.4 starting on Android 16 (wgpu Vulkan + GLES fallback)");
+    log::info!("ZeroLog Music v0.2.0 starting on Android 16 (wgpu Vulkan + GLES fallback)");
 
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     wgpu_setup.instance_descriptor = eframe::wgpu::InstanceDescriptor {
@@ -3084,7 +2009,10 @@ pub fn android_main(app: android_activity::AndroidApp) {
     if let Err(err) = eframe::run_native(
         "ZeroLog Music",
         options,
-        Box::new(move |_cc| Ok(Box::new(MobileMusicApp::new(data_dir)))),
+        Box::new(move |cc| {
+            theme::install_mobile_fonts(&cc.egui_ctx);
+            Ok(Box::new(MobileMusicApp::new(data_dir)))
+        }),
     ) {
         let msg = format!("eframe::run_native failed: {err}");
         log::error!("{msg}");
@@ -3100,84 +2028,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mobile_app_renders_all_three_desktop_looks_and_five_tabs() {
+    fn renders_welcome_and_all_three_authentic_looks_cleanly() {
         let mut app = MobileMusicApp::new(None);
-        assert_eq!(app.stations.len(), 7);
-
         let ctx = egui::Context::default();
+        theme::install_mobile_fonts(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(412.0, 915.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Welcome screen renders cleanly
+        assert!(app.should_show_welcome());
+        let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+
+        // 2. Dismiss welcome -> all 3 looks + 3 tabs + profile sheet + now playing + EQ sheet
+        app.dismiss_welcome = true;
+        app.active_title = Some("Nightcall".to_string());
+        app.active_subtitle = Some("Kavinsky".to_string());
+
         for layout in [LayoutMode::Library, LayoutMode::Discovery, LayoutMode::Classic] {
             app.switch_layout(layout);
-            assert_eq!(app.layout, layout);
-            for tab in [
-                MobileTab::Library,
-                MobileTab::Radio,
-                MobileTab::NowPlaying,
-                MobileTab::Sources,
-                MobileTab::Equalizer,
-            ] {
-                app.tab = tab;
-                let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                    app.render_ui(ctx);
-                });
+            for tab in [MobileNavTab::Home, MobileNavTab::Search, MobileNavTab::Library] {
+                app.nav_tab = tab;
+                let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
             }
+            app.profile_sheet_open = true;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            app.profile_sheet_open = false;
+
+            app.now_playing_open = true;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            app.eq_sheet_open = true;
+            let _ = ctx.run(raw.clone(), |ctx| app.render_ui(ctx));
+            app.eq_sheet_open = false;
+            app.now_playing_open = false;
         }
     }
 
     #[test]
-    fn studio_check_pcm_plays_through_audio_thread_and_eq() {
-        let (meta, pcm) = generate_studio_check_pcm();
-        assert_eq!(meta.sample_rate_hz, 48_000);
-        assert_eq!(meta.channels, 2);
-        assert!(pcm.iter().any(|s| s.abs() > 0.1));
-
-        let mut app = MobileMusicApp::new(None);
-        app.play_studio_check();
-        assert_eq!(app.tab, MobileTab::NowPlaying);
-        assert_eq!(app.active_title.as_deref(), Some("ZeroLog Studio Check"));
-        assert!(app.telemetry.lock().playing);
-
-        app.apply_eq_preset([3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
-        assert!(app.eq_enabled);
-    }
-
-    #[test]
-    fn mobile_youtube_opt_in_fails_closed_without_risk_ack() {
-        let mut app = MobileMusicApp::new(None);
-        app.switch_provider(ProviderId::YouTubeMusic);
-        assert!(!app.is_dsp_allowed());
-
-        app.youtube_risk_checked = false;
-        app.toggle_youtube_opt_in(true);
-        assert!(!app.youtube_provider.is_opt_in_enabled());
-
-        app.youtube_risk_checked = true;
-        app.toggle_youtube_opt_in(true);
-        assert!(app.youtube_provider.is_opt_in_enabled());
-        assert!(!app.is_dsp_allowed());
-
-        app.toggle_youtube_opt_in(false);
-        assert!(!app.youtube_provider.is_opt_in_enabled());
-    }
-
-    #[test]
-    fn youtube_atom_playlist_and_spotify_json_parsers_work() {
+    fn innertube_sha1_and_sapisidhash_match_rfc3174() {
+        // RFC 3174 standard test vector: SHA1("abc")
         assert_eq!(
-            connectors::extract_youtube_playlist_id(
-                "https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i"
-            )
-            .as_deref(),
-            Some("PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i")
+            innertube::sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
+        let header = innertube::build_sapisidhash("test_sapisid_value", 1700000000);
+        assert!(header.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(header.len(), "SAPISIDHASH 1700000000_".len() + 40);
+    }
 
-        let xml = r#"<feed><title>Synthwave Mix</title><author><name>ZeroLog</name></author>
-            <entry><yt:videoId>dQw4w9WgXcQ</yt:videoId><title>Nightcall &amp; Drive</title>
-            <author><name>Kavinsky</name></author></entry></feed>"#;
-        let pl = connectors::parse_youtube_atom_playlist("PL1234567890", xml);
-        assert_eq!(pl.name, "Synthwave Mix");
-        assert_eq!(pl.tracks.len(), 1);
-        assert_eq!(pl.tracks[0].title, "Nightcall & Drive");
-        assert_eq!(pl.tracks[0].artist, "Kavinsky");
+    #[test]
+    fn innertube_parsers_extract_home_quick_picks_and_playlists() {
+        let sample_home = serde_json::json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "header": {
+                                        "chipCloudRenderer": {
+                                            "chips": [{
+                                                "chipCloudChipRenderer": {
+                                                    "text": { "runs": [{ "text": "Fokus" }] },
+                                                    "navigationEndpoint": { "browseEndpoint": { "params": "ggMPOg1uX1JOQWZFeDByc2Jm" } }
+                                                }
+                                            }]
+                                        }
+                                    },
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Quick Picks" }] }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "MV_3Dpw-BRY" },
+                                                    "thumbnail": {
+                                                        "musicThumbnailRenderer": {
+                                                            "thumbnail": {
+                                                                "thumbnails": [{ "url": "https://lh3.googleusercontent.com/cover=w226-h226", "width": 226 }]
+                                                            }
+                                                        }
+                                                    },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nightcall" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Kavinsky • OutRun • 4:18" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let feed = innertube::parse_ytm_home_json(&sample_home);
+        assert_eq!(feed.mood_chips.len(), 1);
+        assert_eq!(feed.mood_chips[0].0, "Fokus");
+        assert_eq!(feed.quick_picks.len(), 1);
+        assert_eq!(feed.quick_picks[0].title, "Nightcall");
+        assert_eq!(feed.quick_picks[0].artist, "Kavinsky");
+        assert_eq!(feed.quick_picks[0].duration_ms, 258_000);
+        assert_eq!(
+            track_artwork_url(&feed.quick_picks[0]).as_deref(),
+            Some("https://lh3.googleusercontent.com/cover=w226-h226")
+        );
+    }
 
+    #[test]
+    fn spotify_json_parser_still_works() {
         let sp_json = serde_json::json!({
             "items": [{
                 "id": "37i9dQZF1DXcBWIGoYBM5M",

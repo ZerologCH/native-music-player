@@ -29,6 +29,7 @@ nmp-ui = { workspace = true }
 
 egui = { workspace = true }
 futures = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
