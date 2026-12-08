@@ -840,7 +840,8 @@ pub fn parse_spotify_playlists_with_covers(json: &Value) -> (Vec<Playlist>, Vec<
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let track_count = item
-            .pointer("/tracks/total")
+            .pointer("/items/total")
+            .or_else(|| item.pointer("/tracks/total"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
         if let Some(img) = item
@@ -934,7 +935,13 @@ pub fn parse_spotify_wrapped_tracks_json(json: &Value) -> Vec<Track> {
         .iter()
         .enumerate()
         .filter_map(|(i, item)| {
-            let track_obj = item.get("track").unwrap_or(item);
+            // Spotify Feb 2026 `/playlists/{id}/items` wraps tracks in `"item"`,
+            // while `/me/tracks` and legacy responses wrap tracks in `"track"`.
+            let track_obj = item
+                .get("item")
+                .filter(|v| !v.is_null())
+                .or_else(|| item.get("track").filter(|v| !v.is_null()))
+                .unwrap_or(item);
             parse_spotify_track_obj(track_obj, i)
         })
         .collect()
@@ -952,12 +959,19 @@ pub async fn fetch_spotify_library(
         ));
     }
     let client = shared_client()?;
-    let pl_resp = send_with_backoff(|| {
-        client
-            .get("https://api.spotify.com/v1/me/playlists?limit=25")
-            .bearer_auth(token)
-    })
-    .await?;
+    let (pl_res, tr_res) = tokio::join!(
+        send_with_backoff(|| {
+            client
+                .get("https://api.spotify.com/v1/me/playlists?limit=25")
+                .bearer_auth(token)
+        }),
+        send_with_backoff(|| {
+            client
+                .get("https://api.spotify.com/v1/me/tracks?limit=50")
+                .bearer_auth(token)
+        })
+    );
+    let pl_resp = pl_res?;
     if pl_resp.status().as_u16() == 401 {
         return Err(ConnectorError::Unauthorized(
             "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
@@ -982,13 +996,7 @@ pub async fn fetch_spotify_library(
     let (playlists, covers) = parse_spotify_playlists_with_covers(&pl_json);
 
     let mut tracks = Vec::new();
-    let tr_resp = send_with_backoff(|| {
-        client
-            .get("https://api.spotify.com/v1/me/tracks?limit=50")
-            .bearer_auth(token)
-    })
-    .await;
-    if let Ok(tr_resp) = tr_resp {
+    if let Ok(tr_resp) = tr_res {
         if tr_resp.status().as_u16() == 401 {
             return Err(ConnectorError::Unauthorized(
                 "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
@@ -1030,11 +1038,18 @@ pub async fn fetch_spotify_playlist_tracks(
         ));
     }
     let client = shared_client()?;
-    let url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=50");
+    // Spotify Feb 2026 Web API replaced `/playlists/{id}/tracks` with `/playlists/{id}/items`.
+    let url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/items?limit=50");
     let resp = send_with_backoff(|| client.get(&url).bearer_auth(token)).await?;
     if resp.status().as_u16() == 401 {
         return Err(ConnectorError::Unauthorized(
             "Spotify-Sitzung abgelaufen — bitte neu anmelden.".to_string(),
+        ));
+    }
+    if resp.status().as_u16() == 403 {
+        return Err(ConnectorError::Message(
+            "Spotify Dev Mode (403): Nur eigene oder kollaborative Playlists sind im Dev Mode abrufbar."
+                .to_string(),
         ));
     }
     if !resp.status().is_success() {
@@ -1081,7 +1096,7 @@ pub async fn fetch_spotify_search(
         .map_err(|e| ConnectorError::Message(format!("URL Fehler: {e}")))?;
     url.query_pairs_mut()
         .append_pair("type", "track")
-        .append_pair("limit", "25")
+        .append_pair("limit", "10")
         .append_pair("q", query.trim());
     let resp = send_with_backoff(|| client.get(url.clone()).bearer_auth(token)).await?;
     if resp.status().as_u16() == 401 {
