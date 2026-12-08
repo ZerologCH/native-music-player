@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -26,12 +26,15 @@ use std::sync::atomic::AtomicU64;
 #[cfg(feature = "provider-youtube")]
 use std::time::Instant;
 #[cfg(feature = "provider-youtube")]
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 #[cfg(feature = "provider-youtube")]
 use serde::{Deserialize, Serialize};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+#[cfg(feature = "provider-youtube")]
+const CMD_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
@@ -58,6 +61,29 @@ pub struct YtPlayerTelemetry {
     pub position_ms: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default)]
+    pub closing: bool,
+}
+
+struct AtomicCountGuard(Arc<AtomicUsize>);
+
+impl Drop for AtomicCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<AtomicCountGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(AtomicCountGuard(Arc::clone(counter))),
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 /// Validates a canonical 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
@@ -79,6 +105,10 @@ pub struct LocalBridge {
     #[cfg(feature = "provider-youtube")]
     cmd_seq: Arc<AtomicU64>,
     #[cfg(feature = "provider-youtube")]
+    cmd_notify: Arc<Condvar>,
+    #[cfg(feature = "provider-youtube")]
+    active_cmd_waiters: Arc<AtomicUsize>,
+    #[cfg(feature = "provider-youtube")]
     telemetry: Arc<Mutex<YtPlayerTelemetry>>,
     #[cfg(feature = "provider-youtube")]
     last_player_heartbeat: Arc<Mutex<Option<Instant>>>,
@@ -87,6 +117,8 @@ pub struct LocalBridge {
 impl Drop for LocalBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(feature = "provider-youtube")]
+        self.cmd_notify.notify_all();
         // Unblock OS-blocking `listener.accept()` cleanly without polling.
         let _ = TcpStream::connect_timeout(
             &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -131,14 +163,26 @@ impl LocalBridge {
         #[cfg(feature = "provider-youtube")]
         let cmd_seq = Arc::new(AtomicU64::new(0));
         #[cfg(feature = "provider-youtube")]
+        let cmd_notify = Arc::new(Condvar::new());
+        #[cfg(feature = "provider-youtube")]
+        let active_cmd_waiters = Arc::new(AtomicUsize::new(0));
+        #[cfg(feature = "provider-youtube")]
+        let close_gen_c = Arc::new(AtomicU64::new(0));
+        #[cfg(feature = "provider-youtube")]
         let telemetry = Arc::new(Mutex::new(YtPlayerTelemetry::default()));
         #[cfg(feature = "provider-youtube")]
         let last_player_heartbeat = Arc::new(Mutex::new(None));
+
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         #[cfg(feature = "provider-youtube")]
         let token_c = Arc::clone(&session_token);
         #[cfg(feature = "provider-youtube")]
         let cmd_c = Arc::clone(&cmd);
+        #[cfg(feature = "provider-youtube")]
+        let notify_c = Arc::clone(&cmd_notify);
+        #[cfg(feature = "provider-youtube")]
+        let waiters_c = Arc::clone(&active_cmd_waiters);
         #[cfg(feature = "provider-youtube")]
         let tel_c = Arc::clone(&telemetry);
         #[cfg(feature = "provider-youtube")]
@@ -153,22 +197,66 @@ impl LocalBridge {
                             if stop_c.load(Ordering::Acquire) {
                                 break;
                             }
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            handle_connection(
-                                &mut stream,
-                                port,
-                                &event_tx,
-                                egui_ctx.as_ref(),
-                                #[cfg(feature = "provider-youtube")]
-                                &token_c,
-                                #[cfg(feature = "provider-youtube")]
-                                &cmd_c,
-                                #[cfg(feature = "provider-youtube")]
-                                &tel_c,
-                                #[cfg(feature = "provider-youtube")]
-                                &hb_c,
-                            );
+                            let Some(conn_guard) =
+                                try_acquire_slot(&active_conns, MAX_CONCURRENT_CONNECTIONS)
+                            else {
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                                send_response(
+                                    &mut stream,
+                                    "503 Service Unavailable",
+                                    "text/plain; charset=utf-8",
+                                    STRICT_STATIC_CSP,
+                                    "Too many concurrent loopback connections",
+                                );
+                                continue;
+                            };
+
+                            let stop_w = Arc::clone(&stop_c);
+                            let tx_w = event_tx.clone();
+                            let ctx_w = egui_ctx.clone();
+                            #[cfg(feature = "provider-youtube")]
+                            let token_w = Arc::clone(&token_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let cmd_w = Arc::clone(&cmd_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let notify_w = Arc::clone(&notify_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let waiters_w = Arc::clone(&waiters_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let close_gen_w = Arc::clone(&close_gen_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let tel_w = Arc::clone(&tel_c);
+                            #[cfg(feature = "provider-youtube")]
+                            let hb_w = Arc::clone(&hb_c);
+
+                            let _ = std::thread::Builder::new()
+                                .name("nmp-bridge-conn".to_string())
+                                .spawn(move || {
+                                    let _guard = conn_guard;
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                    handle_connection(
+                                        &mut stream,
+                                        port,
+                                        &stop_w,
+                                        &tx_w,
+                                        ctx_w.as_ref(),
+                                        #[cfg(feature = "provider-youtube")]
+                                        &token_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &cmd_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &notify_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &waiters_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &close_gen_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &tel_w,
+                                        #[cfg(feature = "provider-youtube")]
+                                        &hb_w,
+                                    );
+                                });
                         }
                         Err(_) => {
                             if stop_c.load(Ordering::Acquire) {
@@ -188,6 +276,10 @@ impl LocalBridge {
             cmd,
             #[cfg(feature = "provider-youtube")]
             cmd_seq,
+            #[cfg(feature = "provider-youtube")]
+            cmd_notify,
+            #[cfg(feature = "provider-youtube")]
+            active_cmd_waiters,
             #[cfg(feature = "provider-youtube")]
             telemetry,
             #[cfg(feature = "provider-youtube")]
@@ -223,6 +315,9 @@ impl LocalBridge {
 
     #[cfg(feature = "provider-youtube")]
     pub fn is_player_window_alive(&self) -> bool {
+        if self.active_cmd_waiters.load(Ordering::Acquire) > 0 {
+            return true;
+        }
         self.last_player_heartbeat
             .lock()
             .map(|t| t.elapsed() < Duration::from_secs(4))
@@ -230,17 +325,28 @@ impl LocalBridge {
     }
 
     #[cfg(feature = "provider-youtube")]
+    fn set_yt_command(&self, update: impl FnOnce(&mut YtBridgeCommand, u64)) {
+        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut c = self.cmd.lock();
+            update(&mut c, seq);
+        }
+        self.cmd_notify.notify_all();
+    }
+
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_play_video(&self, video_id: &str) -> bool {
         if !is_valid_youtube_video_id(video_id) {
             return false;
         }
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.cmd.lock() = YtBridgeCommand {
-            seq,
-            video_id: video_id.to_string(),
-            playing: true,
-            seek_ms: None,
-        };
+        self.set_yt_command(|c, seq| {
+            *c = YtBridgeCommand {
+                seq,
+                video_id: video_id.to_string(),
+                playing: true,
+                seek_ms: None,
+            };
+        });
         if !self.is_player_window_alive() {
             if let Some(url) = self.player_url(video_id) {
                 open_visible_player_window(&url, self.port);
@@ -251,29 +357,29 @@ impl LocalBridge {
 
     #[cfg(feature = "provider-youtube")]
     pub fn yt_set_playing(&self, playing: bool) {
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut c = self.cmd.lock();
-        c.seq = seq;
-        c.playing = playing;
-        c.seek_ms = None;
+        self.set_yt_command(|c, seq| {
+            c.seq = seq;
+            c.playing = playing;
+            c.seek_ms = None;
+        });
     }
 
     #[cfg(feature = "provider-youtube")]
     pub fn yt_seek_ms(&self, pos_ms: u64) {
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut c = self.cmd.lock();
-        c.seq = seq;
-        c.seek_ms = Some(pos_ms);
+        self.set_yt_command(|c, seq| {
+            c.seq = seq;
+            c.seek_ms = Some(pos_ms);
+        });
     }
 
     #[cfg(feature = "provider-youtube")]
     pub fn yt_stop(&self) {
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut c = self.cmd.lock();
-        c.seq = seq;
-        c.playing = false;
-        c.video_id.clear();
-        c.seek_ms = None;
+        self.set_yt_command(|c, seq| {
+            c.seq = seq;
+            c.playing = false;
+            c.video_id.clear();
+            c.seek_ms = None;
+        });
     }
 
     #[cfg(feature = "provider-youtube")]
@@ -403,10 +509,14 @@ const STRICT_STATIC_CSP: &str =
 fn handle_connection(
     stream: &mut TcpStream,
     port: u16,
+    #[cfg_attr(not(feature = "provider-youtube"), allow(unused_variables))] stop: &Arc<AtomicBool>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     egui_ctx: Option<&egui::Context>,
     #[cfg(feature = "provider-youtube")] session_token: &str,
     #[cfg(feature = "provider-youtube")] cmd: &Arc<Mutex<YtBridgeCommand>>,
+    #[cfg(feature = "provider-youtube")] cmd_notify: &Arc<Condvar>,
+    #[cfg(feature = "provider-youtube")] active_cmd_waiters: &Arc<AtomicUsize>,
+    #[cfg(feature = "provider-youtube")] player_close_gen: &Arc<AtomicU64>,
     #[cfg(feature = "provider-youtube")] telemetry: &Arc<Mutex<YtPlayerTelemetry>>,
     #[cfg(feature = "provider-youtube")] last_hb: &Arc<Mutex<Option<Instant>>>,
 ) {
@@ -498,49 +608,107 @@ h1{{font-size:20px;margin:0 0 8px}}p{{color:#B8C0CC;font-size:14px;margin:0}}</s
                  frame-ancestors 'none'; base-uri 'none'"
             );
             // Official visible YouTube IFrame Player API:
+            // - Preconnect hints reduce TLS/DNS track-start overhead
             // - controls:1, origin in playerVars, min-width/height >= 220px
             // - auto-pauses when hidden OR window.innerWidth < 200 || window.innerHeight < 200
+            // - instant Condvar long-poll `/api/cmd?wait_seq=<lastSeq>` (< 1 ms dispatch!)
+            // - active-only telemetry timer (zero idle spam when paused!)
             // - authenticates /api/cmd and /api/state with 256-bit per-session X-ZeroLog-Token
             let html = format!(
                 r#"<!doctype html><html><head><meta charset="utf-8"><title>ZeroLog Music · YouTube Player</title>
+<link rel="preconnect" href="https://www.youtube.com">
+<link rel="preconnect" href="https://www.youtube-nocookie.com">
+<link rel="preconnect" href="https://s.ytimg.com">
+<link rel="preconnect" href="https://i.ytimg.com">
 <style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;min-width:220px;min-height:220px;background:#0E1014;overflow:hidden;}}</style></head>
 <body><div id="p"></div><script nonce="{nonce}">
 var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.appendChild(tag);
-var player=null,lastSeq=0,curVid='{init_vid}',TOKEN='{session_token}';
+var player=null,ytReady=false,lastSeq=0,curVid='{init_vid}',TOKEN='{session_token}',pendingCmd=null,stateTimer=null,closing=false,cmdAbort=null;
+var HDR={{'Content-Type':'application/json','X-ZeroLog-Token':TOKEN}};
 function isTooSmallOrHidden(){{return document.hidden||window.innerWidth<200||window.innerHeight<200;}}
-function enforceVisible(){{if(isTooSmallOrHidden()&&player&&player.pauseVideo){{try{{player.pauseVideo();}}catch(_){{}}}}}}
+function ensureStateTimer(active){{
+  if(active&&!stateTimer){{stateTimer=setInterval(function(){{reportState(false);}},500);}}
+  else if(!active&&stateTimer){{clearInterval(stateTimer);stateTimer=null;}}
+}}
+function reportState(isClosing){{
+  try{{
+    var playing=false,pos=0,dur=0;
+    if(!isClosing&&player&&ytReady&&player.getPlayerState){{
+      var st=player.getPlayerState();
+      playing=(st===1||st===3);
+      if(playing&&isTooSmallOrHidden()){{try{{player.pauseVideo();}}catch(_){{}}playing=false;ensureStateTimer(false);}}
+      pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);
+      dur=Math.floor((player.getDuration?player.getDuration():0)*1000);
+    }}
+    fetch('/api/state',{{method:'POST',headers:HDR,keepalive:!!isClosing,body:JSON.stringify({{video_id:isClosing?'':curVid,playing:playing,position_ms:pos,duration_ms:dur,closing:!!isClosing}})}}).catch(function(){{}});
+  }}catch(_){{}}
+}}
+function enforceVisible(){{
+  if(isTooSmallOrHidden()&&player&&player.pauseVideo){{
+    try{{player.pauseVideo();}}catch(_){{}}
+    ensureStateTimer(false);
+    reportState(false);
+  }}
+}}
+function applyCmd(c){{
+  if(!c||c.seq<=lastSeq)return;
+  lastSeq=c.seq;
+  if(!player||!ytReady){{pendingCmd=c;return;}}
+  try{{
+    if(!c.video_id){{player.stopVideo();curVid='';ensureStateTimer(false);reportState(false);}}
+    else if(c.video_id!==curVid){{
+      curVid=c.video_id;
+      if(!isTooSmallOrHidden()){{player.loadVideoById(curVid);ensureStateTimer(true);}}
+      else{{player.cueVideoById(curVid);ensureStateTimer(false);}}
+    }}
+    else if(typeof c.seek_ms==='number'){{player.seekTo(c.seek_ms/1000.0,true);reportState(false);}}
+    else if(c.playing&&!isTooSmallOrHidden()){{
+      var st=player.getPlayerState?player.getPlayerState():-1;
+      if(st!==1&&st!==3){{player.playVideo();}}
+      ensureStateTimer(true);
+    }}
+    else{{player.pauseVideo();ensureStateTimer(false);reportState(false);}}
+  }}catch(_){{}}
+}}
 function onYouTubeIframeAPIReady(){{
   player=new YT.Player('p',{{width:'100%',height:'100%',videoId:curVid,
     playerVars:{{autoplay:1,playsinline:1,controls:1,rel:0,origin:window.location.origin}},
-    events:{{onReady:function(e){{if(!isTooSmallOrHidden()){{try{{e.target.playVideo();}}catch(_){{}}}}}}}}}});
-  setInterval(syncLoop,350);
+    events:{{
+      onReady:function(e){{
+        ytReady=true;
+        if(pendingCmd){{var c=pendingCmd;pendingCmd=null;lastSeq=Math.max(0,c.seq-1);applyCmd(c);}}
+        else if(!isTooSmallOrHidden()){{try{{e.target.playVideo();ensureStateTimer(true);}}catch(_){{}}}}
+        reportState(false);
+      }},
+      onStateChange:function(e){{
+        var active=(e.data===1||e.data===3);
+        if(active&&isTooSmallOrHidden()){{try{{e.target.pauseVideo();}}catch(_){{}}active=false;}}
+        ensureStateTimer(active);
+        reportState(false);
+      }}
+    }}}});
+}}
+async function cmdLoop(){{
+  while(!closing){{
+    try{{
+      cmdAbort=typeof AbortController!=='undefined'?new AbortController():null;
+      var opts={{method:'POST',headers:HDR,body:'{{}}'}};
+      if(cmdAbort){{opts.signal=cmdAbort.signal;}}
+      var r=await fetch('/api/cmd?wait_seq='+lastSeq,opts);
+      if(!r.ok){{await new Promise(function(res){{setTimeout(res,250);}});continue;}}
+      var c=await r.json();
+      enforceVisible();
+      if(c&&c.seq>lastSeq){{applyCmd(c);}}
+    }}catch(_){{
+      if(closing)break;
+      await new Promise(function(res){{setTimeout(res,250);}});
+    }}
+  }}
 }}
 document.addEventListener('visibilitychange',enforceVisible);
 window.addEventListener('resize',enforceVisible);
-async function syncLoop(){{
-  try{{
-    enforceVisible();
-    var hdr={{'Content-Type':'application/json','X-ZeroLog-Token':TOKEN}};
-    if(player&&player.getPlayerState){{
-      var st=player.getPlayerState();
-      var playing=(st===1||st===3);
-      var pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);
-      var dur=Math.floor((player.getDuration?player.getDuration():0)*1000);
-      fetch('/api/state',{{method:'POST',headers:hdr,body:JSON.stringify({{video_id:curVid,playing:playing,position_ms:pos,duration_ms:dur}})}}).catch(()=>{{}});
-    }}
-    var r=await fetch('/api/cmd',{{method:'POST',headers:hdr,body:'{{}}'}});
-    if(!r.ok)return;
-    var c=await r.json();
-    if(c.seq>lastSeq&&player){{
-      lastSeq=c.seq;
-      if(!c.video_id){{player.stopVideo();curVid='';}}
-      else if(c.video_id!==curVid){{curVid=c.video_id;player.loadVideoById(curVid);}}
-      else if(typeof c.seek_ms==='number'){{player.seekTo(c.seek_ms/1000.0,true);}}
-      else if(c.playing&&!isTooSmallOrHidden()){{player.playVideo();}}
-      else{{player.pauseVideo();}}
-    }}
-  }}catch(_){{}}
-}}
+window.addEventListener('pagehide',function(){{closing=true;ensureStateTimer(false);if(cmdAbort){{try{{cmdAbort.abort();}}catch(_){{}}}}reportState(true);}});
+cmdLoop();
 </script></body></html>"#
             );
             send_response(
@@ -565,7 +733,40 @@ async function syncLoop(){{
                 return;
             }
             *last_hb.lock() = Some(Instant::now());
-            let json = serde_json::to_string(&*cmd.lock()).unwrap_or_else(|_| "{}".to_string());
+
+            let wait_seq = req.target.split_once('?').and_then(|(_, q)| {
+                q.split('&')
+                    .find_map(|pair| pair.strip_prefix("wait_seq="))
+                    .and_then(|v| v.parse::<u64>().ok())
+            });
+
+            let snapshot = if let Some(since_seq) = wait_seq {
+                active_cmd_waiters.fetch_add(1, Ordering::AcqRel);
+                let _waiter_guard = AtomicCountGuard(Arc::clone(active_cmd_waiters));
+                let init_close_gen = player_close_gen.load(Ordering::Acquire);
+                let deadline = Instant::now() + CMD_LONG_POLL_TIMEOUT;
+                let mut guard = cmd.lock();
+                while guard.seq <= since_seq
+                    && !stop.load(Ordering::Acquire)
+                    && player_close_gen.load(Ordering::Acquire) == init_close_gen
+                {
+                    if cmd_notify.wait_until(&mut guard, deadline).timed_out() {
+                        break;
+                    }
+                }
+                let snap = guard.clone();
+                drop(guard);
+                if !stop.load(Ordering::Acquire)
+                    && player_close_gen.load(Ordering::Acquire) == init_close_gen
+                {
+                    *last_hb.lock() = Some(Instant::now());
+                }
+                snap
+            } else {
+                cmd.lock().clone()
+            };
+
+            let json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
             send_response(stream, "200 OK", "application/json", STRICT_STATIC_CSP, &json);
             return;
         }
@@ -581,13 +782,21 @@ async function syncLoop(){{
                 );
                 return;
             }
-            *last_hb.lock() = Some(Instant::now());
+            let mut player_closing = false;
             if let Ok(body_str) = std::str::from_utf8(&req.body) {
                 if let Ok(t) = serde_json::from_str::<YtPlayerTelemetry>(body_str.trim()) {
+                    player_closing = t.closing;
                     if t.video_id.is_empty() || is_valid_youtube_video_id(&t.video_id) {
                         *telemetry.lock() = t;
                     }
                 }
+            }
+            if player_closing {
+                *last_hb.lock() = None;
+                player_close_gen.fetch_add(1, Ordering::AcqRel);
+                cmd_notify.notify_all();
+            } else {
+                *last_hb.lock() = Some(Instant::now());
             }
             send_response(
                 stream,
@@ -812,7 +1021,7 @@ mod tests {
         );
         assert!(bad_vid.starts_with("HTTP/1.1 400 Bad Request"), "{bad_vid}");
 
-        // Valid /player includes min-size auto-pause and origin in playerVars
+        // Valid /player includes preconnect hints, min-size auto-pause, Condvar long-poll, and origin in playerVars
         let ok_player = send_raw_request(
             port,
             &format!(
@@ -822,5 +1031,141 @@ mod tests {
         assert!(ok_player.starts_with("HTTP/1.1 200 OK"), "{ok_player}");
         assert!(ok_player.contains("window.innerWidth<200||window.innerHeight<200"));
         assert!(ok_player.contains("origin:window.location.origin"));
+        assert!(ok_player.contains(r#"<link rel="preconnect" href="https://www.youtube.com">"#));
+        assert!(ok_player.contains(r#"<link rel="preconnect" href="https://www.youtube-nocookie.com">"#));
+        assert!(ok_player.contains(r#"<link rel="preconnect" href="https://s.ytimg.com">"#));
+        assert!(ok_player.contains(r#"<link rel="preconnect" href="https://i.ytimg.com">"#));
+        assert!(ok_player.contains("/api/cmd?wait_seq="));
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    #[test]
+    fn bridge_condvar_long_poll_wakes_under_25ms_and_never_blocks_concurrent_state() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = LocalBridge::start(tx, None, None).expect("start bridge");
+        let port = bridge.port();
+        let tok = bridge.session_token().to_string();
+
+        // 1. Legacy non-blocking POST /api/cmd still returns immediately with seq 0
+        let immediate = send_raw_request(
+            port,
+            &format!(
+                "POST /api/cmd HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\
+                 Content-Type: application/json\r\n\
+                 X-ZeroLog-Token: {tok}\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        assert!(immediate.starts_with("HTTP/1.1 200 OK"), "{immediate}");
+        assert!(immediate.contains(r#""seq":0"#), "{immediate}");
+
+        // 2. Park a Condvar long-poll client on POST /api/cmd?wait_seq=0
+        let tok_lp = tok.clone();
+        let long_poll_handle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect long-poll");
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "POST /api/cmd?wait_seq=0 HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\
+                 Content-Type: application/json\r\n\
+                 X-ZeroLog-Token: {tok_lp}\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            (resp, Instant::now())
+        });
+
+        // Wait until the long-poll worker thread has registered on the Condvar
+        let wait_start = Instant::now();
+        while bridge.active_cmd_waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "long-poll waiter did not park in time"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(bridge.is_player_window_alive());
+
+        // 3. While /api/cmd?wait_seq=0 is parked, concurrent /api/state & /callback MUST NOT block!
+        let state_t0 = Instant::now();
+        let body = r#"{"video_id":"dQw4w9WgXcQ","playing":true,"position_ms":420,"duration_ms":10000}"#;
+        let state_resp = send_raw_request(
+            port,
+            &format!(
+                "POST /api/state HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\
+                 Content-Type: application/json\r\n\
+                 X-ZeroLog-Token: {tok}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let state_ms = state_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(state_resp.starts_with("HTTP/1.1 200 OK"), "{state_resp}");
+        assert!(
+            state_ms < 250.0,
+            "concurrent /api/state was blocked by long-poll: {state_ms:.2} ms"
+        );
+
+        let cb_t0 = Instant::now();
+        let cb_resp = send_raw_request(
+            port,
+            &format!(
+                "GET /callback?code=fast&state=ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        let cb_ms = cb_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
+        assert!(
+            cb_ms < 250.0,
+            "concurrent /callback was blocked by long-poll: {cb_ms:.2} ms"
+        );
+        assert!(rx.try_recv().is_ok());
+
+        // 4. Fire command via Condvar (player window is alive so zero browser spawn!) and measure wake latency
+        assert!(bridge.is_player_window_alive());
+        let fire_at = Instant::now();
+        assert!(bridge.yt_play_video("dQw4w9WgXcQ"));
+
+        let (lp_resp, received_at) = long_poll_handle.join().expect("join long-poll");
+        let wake_ms = received_at.saturating_duration_since(fire_at).as_secs_f64() * 1000.0;
+        eprintln!(
+            "MEASURED_CONDVAR_LONG_POLL_WAKE_MS={wake_ms:.3} (concurrent_state_ms={state_ms:.3}, concurrent_cb_ms={cb_ms:.3})"
+        );
+        assert!(lp_resp.starts_with("HTTP/1.1 200 OK"), "{lp_resp}");
+        assert!(lp_resp.contains(r#""seq":1"#), "{lp_resp}");
+        assert!(lp_resp.contains(r#""video_id":"dQw4w9WgXcQ""#), "{lp_resp}");
+        assert!(
+            wake_ms < 25.0,
+            "Condvar long-poll wake latency exceeded 25 ms budget: {wake_ms:.3} ms"
+        );
+
+        // 5. Closing telemetry clears liveness cleanly
+        let close_body = r#"{"video_id":"","playing":false,"position_ms":0,"duration_ms":0,"closing":true}"#;
+        let close_resp = send_raw_request(
+            port,
+            &format!(
+                "POST /api/state HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\
+                 Content-Type: application/json\r\n\
+                 X-ZeroLog-Token: {tok}\r\n\
+                 Content-Length: {}\r\n\r\n{close_body}",
+                close_body.len()
+            ),
+        );
+        assert!(close_resp.starts_with("HTTP/1.1 200 OK"), "{close_resp}");
+        assert!(!bridge.is_player_window_alive());
     }
 }

@@ -65,6 +65,7 @@ use crate::connectors::{ActiveWorkspace, PlaybackDomain};
     feature = "provider-spotify-live"
 ))]
 use crate::connectors::ConnectionState;
+use crate::offline_ui::{OfflineSection, OfflineUiState};
 use crate::theme::{
     apply_desktop_visuals, install_desktop_fonts, palette_for, ThemeMode, MAX_FONT_SCALE,
     MIN_FONT_SCALE,
@@ -135,6 +136,7 @@ pub enum DesktopNavTab {
     Home,
     Search,
     Library,
+    Downloads,
     Transfer,
 }
 
@@ -887,6 +889,10 @@ fn decode_stream_chunk(bytes: Vec<u8>) -> Option<(AudioFormat, Vec<f32>)> {
 // Non-Secret Desktop Prefs ONLY (Zero Tokens in JSON + Immediate v0.2.0 Scrub!)
 // ============================================================================
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct DesktopPrefs {
@@ -900,6 +906,8 @@ pub struct DesktopPrefs {
     pub reduced_motion: bool,
     pub performance_profile: PerformanceProfile,
     pub perf_hud_enabled: bool,
+    #[serde(default = "default_true")]
+    pub close_to_background: bool,
     pub music_dir: Option<String>,
     pub has_saved_session: bool,
 }
@@ -917,6 +925,7 @@ impl Default for DesktopPrefs {
             reduced_motion: false,
             performance_profile: PerformanceProfile::Automatic,
             perf_hud_enabled: false,
+            close_to_background: true,
             music_dir: None,
             has_saved_session: false,
         }
@@ -1108,6 +1117,8 @@ pub struct NativeMusicPlayerApp {
     pub high_contrast: bool,
     pub font_scale: f32,
     pub reduced_motion: bool,
+    pub close_to_background: bool,
+    pub force_quit: bool,
     pub workspace: ActiveWorkspace,
     pub nav_tab: DesktopNavTab,
     pub classic_sub_tab: ClassicSubTab,
@@ -1192,6 +1203,9 @@ pub struct NativeMusicPlayerApp {
 
     // Lazily initialized Native Import & Export Workbench (`None` at boot = 0 ms startup delta!)
     pub transfer_workbench: Option<Box<TransferWorkbenchState>>,
+
+    // Lazily initialized Native Downloads Workspace (`None` at boot = 0 ms startup delta & 0 Hz idle!)
+    pub offline_ui: Option<Box<OfflineUiState>>,
 
     // Adaptive performance profile, memory pressure monitor & opt-in local diagnostic HUD
     pub performance_profile: PerformanceProfile,
@@ -1344,6 +1358,8 @@ impl NativeMusicPlayerApp {
             high_contrast: prefs.high_contrast,
             font_scale: prefs.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE),
             reduced_motion: prefs.reduced_motion,
+            close_to_background: prefs.close_to_background,
+            force_quit: false,
             workspace: prefs.workspace,
             nav_tab: DesktopNavTab::Home,
             classic_sub_tab: ClassicSubTab::Tracks,
@@ -1426,6 +1442,7 @@ impl NativeMusicPlayerApp {
             last_error: None,
             toast: None,
             transfer_workbench: None,
+            offline_ui: None,
             performance_profile: prefs.performance_profile,
             system_capabilities,
             resource_budget,
@@ -1528,6 +1545,10 @@ impl NativeMusicPlayerApp {
         url: Option<&str>,
         ctx: &egui::Context,
     ) -> Option<crate::artwork::ResolvedArt> {
+        // Offline Mode suppresses optional remote artwork network fetches (`COUNCIL.md §5`).
+        if self.is_offline_mode_enabled() {
+            return None;
+        }
         let u = url?.trim();
         if u.is_empty() {
             return None;
@@ -1641,6 +1662,7 @@ impl NativeMusicPlayerApp {
                 reduced_motion: self.reduced_motion,
                 performance_profile: self.performance_profile,
                 perf_hud_enabled: self.perf_hud.is_enabled(),
+                close_to_background: self.close_to_background,
                 music_dir,
                 has_saved_session: self.has_any_connected_provider(),
             },
@@ -1755,6 +1777,85 @@ impl NativeMusicPlayerApp {
         }
     }
 
+    pub fn set_close_to_background(&mut self, enabled: bool) {
+        if self.close_to_background != enabled {
+            self.close_to_background = enabled;
+            self.persist_prefs();
+        }
+    }
+
+    /// Returns `true` ONLY when active playback belongs to Local Files, Public Non-DRM Radio,
+    /// or Self-Hosted servers (NEVER YouTube or Spotify).
+    pub fn is_background_eligible_playback(&self) -> bool {
+        if !self.active_domain.allows_background_audio() {
+            return false;
+        }
+        matches!(
+            self.active_provider,
+            ProviderId::Local
+                | ProviderId::Radio
+                | ProviderId::Subsonic
+                | ProviderId::Jellyfin
+                | ProviderId::Plex
+                | ProviderId::Bandcamp
+        )
+    }
+
+    /// Policy evaluation for window close requests:
+    /// - Returns `true` (cancel close & minimize to background) ONLY when `close_to_background`
+    ///   is enabled, `force_quit` is false, active playback is Local / Radio / Self-Hosted, and
+    ///   audio is actively playing.
+    /// - Returns `false` for YouTube, Spotify, paused/idle playback, disabled pref, or `force_quit`.
+    pub fn should_minimize_on_close(&self) -> bool {
+        if !self.close_to_background || self.force_quit {
+            return false;
+        }
+        if !self.is_background_eligible_playback() {
+            return false;
+        }
+        let (playing, _, _) = self.playback_progress();
+        playing
+    }
+
+    fn stop_youtube_for_close(&mut self) {
+        #[cfg(feature = "provider-youtube")]
+        {
+            if self.active_domain == PlaybackDomain::YouTube || self.yt_playing {
+                self.yt_playing = false;
+                if let Some(b) = &self.bridge {
+                    b.yt_set_playing(false);
+                    b.yt_stop();
+                }
+            }
+        }
+    }
+
+    /// Explicitly quits ZeroLog Music (`Ctrl+Q` or Quit button), bypassing close-to-background
+    /// and immediately halting any active YouTube playback.
+    pub fn request_force_quit(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.stop_youtube_for_close();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Handles `ctx.input(|i| i.viewport().close_requested())` strictly within compliance bounds.
+    /// Returns `true` if close was intercepted and minimized to background.
+    pub fn handle_viewport_close_request(&mut self, ctx: &egui::Context) -> bool {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if !close_requested {
+            return false;
+        }
+        if self.should_minimize_on_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.notify("Wiedergabe läuft im Hintergrund weiter — Beenden mit Ctrl+Q.");
+            return true;
+        }
+        // HARD COMPLIANCE GUARD: NEVER allow hidden YouTube background playback on close.
+        self.stop_youtube_for_close();
+        false
+    }
+
     pub fn set_performance_profile(&mut self, profile: PerformanceProfile) {
         if self.performance_profile != profile {
             self.performance_profile = profile;
@@ -1809,6 +1910,56 @@ impl NativeMusicPlayerApp {
             .get_or_insert_with(|| Box::new(TransferWorkbenchState::new(&dir)))
     }
 
+    /// Lazily allocates `OfflineUiState` ONLY when the user opens `Downloads` (0 ms startup delta!).
+    pub fn ensure_offline_ui(&mut self) -> &mut OfflineUiState {
+        let dir = self.data_dir.clone();
+        let profile = self.performance_profile;
+        self.offline_ui
+            .get_or_insert_with(|| Box::new(OfflineUiState::new(&dir, profile)))
+    }
+
+    /// Navigates cleanly to the first-class Swiss Console `Downloads` workspace.
+    pub fn open_downloads_workspace(&mut self) {
+        self.dismiss_welcome = true;
+        self.settings_modal_open = false;
+        self.profile_modal_open = false;
+        self.privacy_modal_open = false;
+        self.eq_modal_open = false;
+        self.now_playing_open = false;
+        self.open_playlist_index = None;
+        self.nav_tab = DesktopNavTab::Downloads;
+        let _ = self.ensure_offline_ui();
+    }
+
+    /// Navigates to `Downloads` and focuses a specific section (e.g., `Downloading` from top pill).
+    pub fn open_downloads_section(&mut self, section: OfflineSection) {
+        self.open_downloads_workspace();
+        self.ensure_offline_ui().active_section = section;
+    }
+
+    /// Returns `true` if the user has explicitly enabled Offline Mode inside `Downloads`.
+    #[must_use]
+    pub fn is_offline_mode_enabled(&self) -> bool {
+        self.offline_ui
+            .as_ref()
+            .is_some_and(|o| o.offline_mode_enabled)
+    }
+
+    /// Returns the count of actively downloading items (`0` when idle or uninitialized -> `0 Hz` idle!).
+    #[must_use]
+    pub fn active_offline_downloads_count(&self) -> usize {
+        self.offline_ui
+            .as_ref()
+            .map_or(0, |o| o.active_downloading_count())
+    }
+
+    /// Validates that a user-selected transfer/export/import path does not touch any protected
+    /// offline vault directory or `.zlof` container (`music_offline::vault::ensure_export_allowed`).
+    #[allow(dead_code)]
+    pub fn validate_transfer_path_not_vault(path: &Path) -> std::result::Result<(), String> {
+        music_offline::vault::ensure_export_allowed(path).map_err(|e| e.to_string())
+    }
+
     /// Navigates cleanly to the first-class `Import & Export` workbench.
     pub fn open_transfer_workbench(&mut self) {
         self.dismiss_welcome = true;
@@ -1824,12 +1975,76 @@ impl NativeMusicPlayerApp {
 
     /// Applies imported local tracks respecting safe defaults (`replace` requires prior confirmation;
     /// `deduplicate` is opt-in and preserves repeated occurrences when `false`).
+    ///
+    /// When `self.paged_local` is active and `replace == false`, newly imported tracks are
+    /// persisted directly into SQLite (`upsert_tracks`) and `self.paged_local` is refreshed
+    /// in place instead of detaching the paged library.
     pub fn apply_imported_local_tracks(
         &mut self,
         incoming: Vec<Track>,
         replace: bool,
         deduplicate: bool,
     ) -> (usize, usize) {
+        if !replace {
+            if let Some(paged_account) = self.paged_local.as_ref().map(|p| p.account.clone()) {
+                let mut seen: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut to_persist = Vec::with_capacity(incoming.len());
+                let mut applied = 0usize;
+                let mut skipped = 0usize;
+
+                for mut track in incoming {
+                    track.id.provider = ProviderId::Local;
+                    track.id.account_scope = paged_account.clone();
+                    if deduplicate {
+                        let key = (track.title.to_lowercase(), track.artist.to_lowercase());
+                        if !seen.insert(key.clone()) {
+                            skipped += 1;
+                            continue;
+                        }
+                        let exists_in_db = self
+                            .storage
+                            .search_track_window(
+                                ProviderId::Local,
+                                &paged_account,
+                                &track.title,
+                                0,
+                                64,
+                            )
+                            .map(|rows| {
+                                rows.iter().any(|existing| {
+                                    existing.title.to_lowercase() == key.0
+                                        && existing.artist.to_lowercase() == key.1
+                                })
+                            })
+                            .unwrap_or(false);
+                        if exists_in_db {
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                    to_persist.push(track);
+                    applied += 1;
+                }
+
+                if !to_persist.is_empty() {
+                    let _ = self.storage.apply_low_memory_pragmas();
+                    for chunk in to_persist.chunks(2_000) {
+                        let _ = self.storage.upsert_tracks(chunk);
+                    }
+                    let _ = self.storage.checkpoint_and_shrink();
+                }
+                let _ = self.attach_paged_local_library(paged_account);
+                return (applied, skipped);
+            }
+        }
+
+        let prev_paged_account = if replace {
+            self.paged_local.as_ref().map(|p| p.account.clone())
+        } else {
+            None
+        };
+
         let mut combined = if replace {
             Vec::with_capacity(incoming.len())
         } else {
@@ -1861,8 +2076,12 @@ impl NativeMusicPlayerApp {
 
         let count = combined.len();
         if count > PAGED_LIBRARY_AUTO_THRESHOLD {
-            let _ = self.persist_and_attach_paged_local(combined, AccountId::local_default());
+            let acc = prev_paged_account.unwrap_or_else(AccountId::local_default);
+            let _ = self.persist_and_attach_paged_local(combined, acc);
         } else {
+            if let Some(acc) = prev_paged_account {
+                let _ = self.storage.purge_provider_account(ProviderId::Local, &acc);
+            }
             self.set_local_tracks(combined);
         }
         (applied, skipped)
@@ -2316,6 +2535,20 @@ impl NativeMusicPlayerApp {
 
     #[cfg(feature = "provider-youtube")]
     pub fn disconnect_youtube(&mut self) {
+        let mut purge_accounts = std::collections::HashSet::new();
+        purge_accounts.insert(AccountId::new("default"));
+        purge_accounts.insert(AccountId::new("youtube-oauth"));
+        for t in self.yt_tracks.iter() {
+            purge_accounts.insert(t.id.account_scope.clone());
+        }
+        for pl in self.yt_playlists.iter() {
+            purge_accounts.insert(pl.id.account_scope.clone());
+        }
+        for account_id in &purge_accounts {
+            let _ = self
+                .storage
+                .purge_provider_account(ProviderId::YouTubeMusic, account_id);
+        }
         self.youtube_token = None;
         self.youtube_state = ConnectionState::Disconnected;
         self.yt_playlists = Arc::new(Vec::new());
@@ -2357,6 +2590,20 @@ impl NativeMusicPlayerApp {
 
     #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub fn disconnect_spotify(&mut self) {
+        let mut purge_accounts = std::collections::HashSet::new();
+        purge_accounts.insert(AccountId::new("default"));
+        purge_accounts.insert(AccountId::new("spotify-api"));
+        for t in self.spotify_tracks.iter() {
+            purge_accounts.insert(t.id.account_scope.clone());
+        }
+        for pl in self.spotify_playlists.iter() {
+            purge_accounts.insert(pl.id.account_scope.clone());
+        }
+        for account_id in &purge_accounts {
+            let _ = self
+                .storage
+                .purge_provider_account(ProviderId::Spotify, account_id);
+        }
         #[cfg(feature = "provider-spotify-live")]
         {
             self.spotify_token = None;
@@ -2429,6 +2676,10 @@ impl NativeMusicPlayerApp {
             let mut found = Vec::new();
             for entry in WalkDir::new(&root).max_depth(8).into_iter().flatten() {
                 if !entry.file_type().is_file() {
+                    continue;
+                }
+                // Never scan protected offline vault containers into the user local library!
+                if music_offline::vault::is_vault_path(entry.path()) {
                     continue;
                 }
                 let ext = entry
@@ -3703,28 +3954,54 @@ impl NativeMusicPlayerApp {
         let wants_kb = ctx.wants_keyboard_input();
 
         // Global shortcuts that work even when a text field is focused
-        let (esc, ctrl_f, ctrl_comma, ctrl_shift_t, layout_pick) = ctx.input(|i| {
-            let esc = i.key_pressed(egui::Key::Escape);
-            let ctrl_f = (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F);
-            let ctrl_comma =
-                (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Comma);
-            let ctrl_shift_t = (i.modifiers.ctrl || i.modifiers.command)
-                && i.modifiers.shift
-                && i.key_pressed(egui::Key::T);
-            let mod_layout = i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt;
-            let lp = if mod_layout && i.key_pressed(egui::Key::Num1) {
-                Some(LayoutMode::Library)
-            } else if mod_layout && i.key_pressed(egui::Key::Num2) {
-                Some(LayoutMode::Discovery)
-            } else if mod_layout && i.key_pressed(egui::Key::Num3) {
-                Some(LayoutMode::Classic)
-            } else {
-                None
-            };
-            (esc, ctrl_f, ctrl_comma, ctrl_shift_t, lp)
-        });
+        let (esc, ctrl_f, ctrl_comma, ctrl_shift_t, ctrl_shift_d, ctrl_q, layout_pick) =
+            ctx.input(|i| {
+                let esc = i.key_pressed(egui::Key::Escape);
+                let ctrl_f = (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F);
+                let ctrl_comma =
+                    (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Comma);
+                let ctrl_shift_t = (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(egui::Key::T);
+                let ctrl_shift_d = (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(egui::Key::D);
+                let ctrl_q = (i.modifiers.ctrl || i.modifiers.command)
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::Q);
+                let mod_layout = i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt;
+                let lp = if mod_layout && i.key_pressed(egui::Key::Num1) {
+                    Some(LayoutMode::Library)
+                } else if mod_layout && i.key_pressed(egui::Key::Num2) {
+                    Some(LayoutMode::Discovery)
+                } else if mod_layout && i.key_pressed(egui::Key::Num3) {
+                    Some(LayoutMode::Classic)
+                } else {
+                    None
+                };
+                (
+                    esc,
+                    ctrl_f,
+                    ctrl_comma,
+                    ctrl_shift_t,
+                    ctrl_shift_d,
+                    ctrl_q,
+                    lp,
+                )
+            });
+
+        if ctrl_q {
+            self.request_force_quit(ctx);
+            return;
+        }
 
         if esc {
+            if let Some(off) = self.offline_ui.as_mut() {
+                if off.pending_destructive.is_some() {
+                    off.pending_destructive = None;
+                    return;
+                }
+            }
             if let Some(wb) = self.transfer_workbench.as_mut() {
                 if wb.replace_confirm_modal_open {
                     wb.replace_confirm_modal_open = false;
@@ -3764,6 +4041,10 @@ impl NativeMusicPlayerApp {
 
         if ctrl_shift_t {
             self.open_transfer_workbench();
+        }
+
+        if ctrl_shift_d {
+            self.open_downloads_workspace();
         }
 
         if let Some(target_layout) = layout_pick {
@@ -3839,6 +4120,7 @@ impl NativeMusicPlayerApp {
         // Only mutate egui style when layout/theme/high_contrast/font_scale actually changed!
         self.sync_visuals_if_needed(ctx);
         self.handle_keyboard_shortcuts(ctx);
+        let _ = self.handle_viewport_close_request(ctx);
         self.poll_events();
 
         // Sample process RSS / memory pressure at most once per second while actively painting
@@ -3874,8 +4156,12 @@ impl NativeMusicPlayerApp {
             RepaintDecision::Immediate => ctx.request_repaint(),
             RepaintDecision::AfterMs(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
             RepaintDecision::Wait => {
-                // Zero idle timer! Only schedule a single one-shot wake if a toast needs dismissal.
-                if let Some((_, at)) = &self.toast {
+                // Coalesced <= 10 Hz progress cadence ONLY while active downloads > 0 and window visible;
+                // returns strictly to 0 Hz idle (`Wait`) as soon as Downloading == 0!
+                if !minimized && self.active_offline_downloads_count() > 0 {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                } else if let Some((_, at)) = &self.toast {
+                    // Zero idle timer! Only schedule a single one-shot wake if a toast needs dismissal.
                     if let Some(rem) = Duration::from_secs(4).checked_sub(at.elapsed()) {
                         ctx.request_repaint_after(rem);
                     }
@@ -4523,6 +4809,390 @@ mod tests {
         assert!(app.queue.len() <= PAGED_QUEUE_WINDOW_SIZE);
         assert!(!app.queue.is_empty());
         assert!(app.active_track_id.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_close_to_background_policy_and_viewport_close_handling() {
+        let dir = test_temp_dir("close-bg");
+        // Legacy prefs JSON without `close_to_background` must default to `true`.
+        std::fs::write(dir.join("desktop_prefs.json"), r#"{"layout":"Library"}"#).unwrap();
+        let loaded = load_prefs(&dir);
+        assert!(loaded.close_to_background);
+
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        assert!(app.close_to_background);
+        assert!(!app.force_quit);
+
+        let ctx = egui::Context::default();
+        install_desktop_fonts(&ctx);
+        let make_close_raw = || {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                vp.events.push(egui::ViewportEvent::Close);
+            }
+            raw
+        };
+
+        // 1. Active playing Local, Radio, and Self-Hosted (Subsonic/Jellyfin/Plex) -> CancelClose + Minimized(true)
+        for provider in [
+            ProviderId::Local,
+            ProviderId::Radio,
+            ProviderId::Subsonic,
+            ProviderId::Jellyfin,
+            ProviderId::Plex,
+        ] {
+            app.active_domain = PlaybackDomain::Local;
+            app.active_provider = provider;
+            app.telemetry.lock().playing = true;
+            app.close_to_background = true;
+            app.force_quit = false;
+            assert!(
+                app.should_minimize_on_close(),
+                "{provider:?} should minimize on close while playing"
+            );
+
+            let out = ctx.run(make_close_raw(), |c| app.render_ui(c));
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(
+                cmds.contains(&egui::ViewportCommand::CancelClose),
+                "expected CancelClose for active {provider:?}, got {cmds:?}"
+            );
+            assert!(
+                cmds.contains(&egui::ViewportCommand::Minimized(true)),
+                "expected Minimized(true) for active {provider:?}, got {cmds:?}"
+            );
+        }
+
+        // 2. Paused Local (not playing) -> allow normal window close
+        app.active_domain = PlaybackDomain::Local;
+        app.active_provider = ProviderId::Local;
+        app.telemetry.lock().playing = false;
+        assert!(!app.should_minimize_on_close());
+        let out_paused = ctx.run(make_close_raw(), |c| app.render_ui(c));
+        let cmds_paused = &out_paused.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!cmds_paused.contains(&egui::ViewportCommand::CancelClose));
+
+        // 3. Disabled preference (`close_to_background == false`) -> allow normal close even while playing
+        app.telemetry.lock().playing = true;
+        app.set_close_to_background(false);
+        assert!(!app.should_minimize_on_close());
+        let out_disabled = ctx.run(make_close_raw(), |c| app.render_ui(c));
+        assert!(
+            !out_disabled.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        app.set_close_to_background(true);
+
+        // 4. Explicit `force_quit == true` -> NEVER cancel close even while Local is playing
+        app.force_quit = true;
+        assert!(!app.should_minimize_on_close());
+        let out_fq = ctx.run(make_close_raw(), |c| app.render_ui(c));
+        assert!(
+            !out_fq.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        app.force_quit = false;
+
+        // 5. HARD COMPLIANCE GUARD: Active YouTube playback MUST NEVER minimize to background;
+        //    MUST immediately pause/stop YouTube and allow normal close!
+        #[cfg(feature = "provider-youtube")]
+        {
+            app.active_domain = PlaybackDomain::YouTube;
+            app.active_provider = ProviderId::YouTubeMusic;
+            app.yt_playing = true;
+            app.close_to_background = true;
+            app.force_quit = false;
+            assert!(!app.should_minimize_on_close());
+            let out_yt = ctx.run(make_close_raw(), |c| app.render_ui(c));
+            let cmds_yt = &out_yt.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(
+                !cmds_yt.contains(&egui::ViewportCommand::CancelClose),
+                "YouTube MUST NEVER cancel window close!"
+            );
+            assert!(
+                !app.yt_playing,
+                "YouTube playback MUST immediately pause/stop on window close!"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_merge_import_preserves_paged_local_and_persists_to_sqlite() {
+        let dir = test_temp_dir("paged-merge-import");
+        let db_path = dir.join("paged_merge.db");
+        let storage = Storage::open(&db_path).expect("open disk sqlite");
+        storage.apply_low_memory_pragmas().expect("low mem pragmas");
+        let acc = AccountId::local_default();
+
+        // Seed 2,100 tracks (> PAGED_LIBRARY_AUTO_THRESHOLD = 2,000)
+        let seed = crate::benchmarks::generate_inline_tracks(ProviderId::Local, &acc, 2_100);
+        for chunk in seed.chunks(1_000) {
+            storage.upsert_tracks(chunk).expect("upsert seed");
+        }
+        let existing_first = seed[0].clone();
+        drop(seed);
+
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        assert!(app.is_local_paged());
+        assert_eq!(app.local_track_count(), 2_100);
+
+        // Merge-import 25 tracks (<= 2,000) with replace=false, deduplicate=false
+        let incoming: Vec<Track> = (0..25)
+            .map(|i| Track {
+                id: TrackRef::new(
+                    ProviderId::Local,
+                    acc.clone(),
+                    format!("/imported/merged_track_{i}.flac"),
+                ),
+                title: format!("Merged Import Track {i}"),
+                artist: "Swiss Merge Artist".to_string(),
+                album: "Merge Album".to_string(),
+                album_artist: None,
+                track_number: Some((i + 1) as u32),
+                disc_number: None,
+                duration_ms: 195_000,
+                year: Some(2026),
+                genre: Some("Electronic".to_string()),
+                artwork: ArtworkRef::None,
+                codec: Some("FLAC".to_string()),
+                sample_rate_hz: Some(48_000),
+                bitrate_kbps: None,
+                external_url: None,
+                attribution: None,
+                replay_gain_db: None,
+            })
+            .collect();
+
+        let (applied, skipped) = app.apply_imported_local_tracks(incoming, false, false);
+        assert_eq!(applied, 25);
+        assert_eq!(skipped, 0);
+        assert!(
+            app.paged_local.is_some(),
+            "merge-import with <= 2,000 tracks MUST NOT detach paged_local"
+        );
+        assert!(app.local_tracks.is_empty());
+        assert_eq!(app.local_track_count(), 2_125);
+        assert_eq!(
+            app.storage()
+                .count_tracks(ProviderId::Local, &acc)
+                .expect("sqlite count"),
+            2_125
+        );
+
+        // Merge-import with deduplicate=true skips an existing DB track while persisting a new unique one
+        let mut dup = existing_first;
+        dup.id = TrackRef::new(ProviderId::Local, acc.clone(), "/imported/dup_copy.flac");
+        let unique = Track {
+            id: TrackRef::new(ProviderId::Local, acc.clone(), "/imported/unique_only.flac"),
+            title: "Uniquely Imported Solstice".to_string(),
+            artist: "Alpine Synth".to_string(),
+            album: "Solstice".to_string(),
+            album_artist: None,
+            track_number: Some(1),
+            disc_number: None,
+            duration_ms: 210_000,
+            year: Some(2026),
+            genre: None,
+            artwork: ArtworkRef::None,
+            codec: Some("FLAC".to_string()),
+            sample_rate_hz: Some(48_000),
+            bitrate_kbps: None,
+            external_url: None,
+            attribution: None,
+            replay_gain_db: None,
+        };
+        let (applied2, skipped2) = app.apply_imported_local_tracks(vec![dup, unique], false, true);
+        assert_eq!(applied2, 1);
+        assert_eq!(skipped2, 1);
+        assert!(app.paged_local.is_some());
+        assert_eq!(app.local_track_count(), 2_126);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
+    #[test]
+    fn disconnect_defensively_purges_provider_rows_from_sqlite() {
+        let dir = test_temp_dir("disconnect-sqlite-purge");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let local_acc = AccountId::local_default();
+        let local_track = crate::benchmarks::generate_inline_tracks(ProviderId::Local, &local_acc, 1)
+            .pop()
+            .unwrap();
+        storage.upsert_tracks(&[local_track]).expect("seed local");
+
+        #[cfg(feature = "provider-youtube")]
+        {
+            let yt_acc = AccountId::new("youtube-oauth");
+            let yt_track = crate::benchmarks::generate_inline_tracks(
+                ProviderId::YouTubeMusic,
+                &yt_acc,
+                1,
+            )
+            .pop()
+            .unwrap();
+            storage.upsert_tracks(&[yt_track]).expect("seed yt");
+            assert_eq!(
+                storage
+                    .count_tracks(ProviderId::YouTubeMusic, &yt_acc)
+                    .unwrap(),
+                1
+            );
+        }
+
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+        {
+            let sp_acc = AccountId::new("spotify-api");
+            let sp_track = crate::benchmarks::generate_inline_tracks(ProviderId::Spotify, &sp_acc, 1)
+                .pop()
+                .unwrap();
+            storage.upsert_tracks(&[sp_track]).expect("seed sp");
+            assert_eq!(storage.count_tracks(ProviderId::Spotify, &sp_acc).unwrap(), 1);
+        }
+
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+
+        #[cfg(feature = "provider-youtube")]
+        {
+            app.disconnect_youtube();
+            assert_eq!(
+                app.storage()
+                    .count_tracks(ProviderId::YouTubeMusic, &AccountId::new("youtube-oauth"))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                app.storage()
+                    .count_tracks(ProviderId::YouTubeMusic, &AccountId::new("default"))
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+        {
+            app.disconnect_spotify();
+            assert_eq!(
+                app.storage()
+                    .count_tracks(ProviderId::Spotify, &AccountId::new("spotify-api"))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                app.storage()
+                    .count_tracks(ProviderId::Spotify, &AccountId::new("default"))
+                    .unwrap(),
+                0
+            );
+        }
+
+        // Local tracks MUST remain completely untouched!
+        assert_eq!(
+            app.storage()
+                .count_tracks(ProviderId::Local, &local_acc)
+                .unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_ui_is_strictly_lazy_and_renders_all_8_sections_and_breakpoints_cleanly() {
+        let dir = test_temp_dir("lazy-offline-ui");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        assert!(
+            app.offline_ui.is_none(),
+            "offline_ui MUST be None at startup (0 ms startup delta & 0 Hz idle)"
+        );
+        assert_eq!(app.active_offline_downloads_count(), 0);
+        assert!(!app.is_offline_mode_enabled());
+
+        let ctx = egui::Context::default();
+        install_desktop_fonts(&ctx);
+        let wide_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let compact_1024_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let zoom_200_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(512.0, 300.0),
+            )),
+            ..Default::default()
+        };
+
+        app.dismiss_welcome = true;
+        for tab in [
+            DesktopNavTab::Home,
+            DesktopNavTab::Search,
+            DesktopNavTab::Library,
+            DesktopNavTab::Transfer,
+        ] {
+            app.nav_tab = tab;
+            let _ = ctx.run(wide_raw.clone(), |c| app.render_ui(c));
+            assert!(
+                app.offline_ui.is_none(),
+                "offline_ui MUST stay None while browsing {tab:?}"
+            );
+        }
+
+        // Opening Downloads lazily initializes offline_ui and renders all 8 Council sections
+        app.open_downloads_workspace();
+        assert!(app.offline_ui.is_some());
+        assert_eq!(app.nav_tab, DesktopNavTab::Downloads);
+
+        for layout in [LayoutMode::Library, LayoutMode::Discovery, LayoutMode::Classic] {
+            app.switch_layout(layout);
+            for &sec in OfflineSection::all() {
+                app.ensure_offline_ui().active_section = sec;
+                let _ = ctx.run(wide_raw.clone(), |c| app.render_ui(c));
+            }
+        }
+
+        // Verify responsive rail collapse (< 1,080 dp) at 1024x600 and 200% zoom (512x300) + High Contrast
+        app.high_contrast = true;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            app.theme_mode = mode;
+            let _ = ctx.run(compact_1024_raw.clone(), |c| app.render_ui(c));
+            let _ = ctx.run(zoom_200_raw.clone(), |c| app.render_ui(c));
+        }
+
+        // Verify destructive confirmation modal renders cleanly
+        app.ensure_offline_ui().pending_destructive =
+            Some(crate::offline_ui::PendingDestructiveAction::ClearOfflineVault);
+        let _ = ctx.run(wide_raw.clone(), |c| app.render_ui(c));
+
+        // Verify vault export exclusion guard rejects protected vault paths
+        let vault_path = app.ensure_offline_ui().vault_dir().join("obj.zlof");
+        assert!(NativeMusicPlayerApp::validate_transfer_path_not_vault(&vault_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

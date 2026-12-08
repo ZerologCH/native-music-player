@@ -80,6 +80,7 @@ mod benchmarks;
 mod connectors;
 #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 mod local_bridge;
+mod offline_ui;
 mod theme;
 mod transfer_ui;
 mod ui_desktop;
@@ -142,6 +143,10 @@ struct Cli {
     /// Execute the sustained 5,000-frame uncapped CPU scene throughput benchmark @ 1920x1080 with 100k tracks loaded.
     #[arg(long = "bench-1000fps-cpu")]
     bench_1000fps_cpu: bool,
+
+    /// Execute the offline playback & encrypted ZLOF vault benchmark suite (lazy startup vs 100k manifest, AES-256-GCM throughput, first playable frame, cancel/crash recovery).
+    #[arg(long = "bench-offline")]
+    bench_offline: bool,
 
     /// Execute the laptop/device validation package (redacted device-info.json, benchmark-summary.md, raw-timings.json, validation-status.json).
     #[arg(long = "validate-device")]
@@ -436,6 +441,31 @@ fn main() -> Result<()> {
                 println!();
                 println!("{}", report.format_markdown());
             }
+        }
+        return Ok(());
+    }
+
+    if cli.bench_offline {
+        let report = benchmarks::run_bench_offline(&cli.profile_label, cli.trials)?;
+        if let Some(out_dir) = &cli.out_dir {
+            let (json_path, md_path) = report.write_artifacts(out_dir)?;
+            eprintln!(
+                "Wrote offline benchmark artifacts:\n  JSON: {}\n  MD:   {}",
+                json_path.display(),
+                md_path.display()
+            );
+        }
+        match cli.format.as_str() {
+            "json" => println!("{}", report.format_json_pretty()?),
+            "markdown" => println!("{}", report.format_markdown()),
+            _ => {
+                println!("{}", report.format_json_pretty()?);
+                println!();
+                println!("{}", report.format_markdown());
+            }
+        }
+        if !report.all_checks_passed {
+            bail!("one or more offline benchmark checks failed");
         }
         return Ok(());
     }

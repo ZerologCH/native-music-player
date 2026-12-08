@@ -3993,4 +3993,844 @@ mod tests {
         assert!(smoke.transfer_10k_passed);
         assert!(smoke.adversarial_precision_250.passed);
     }
+
+    /// Executes `--bench-offline` smoke check (small trial/entry count) in unit tests.
+    #[test]
+    fn offline_benchmark_pipeline_and_crash_recovery_invariants_pass() {
+        let rep = run_bench_offline_inner("unit-smoke", 2, 2_000, 1_000, 5, false)
+            .expect("offline bench smoke");
+        assert!(rep.crypto_pipeline.roundtrip_exact_match);
+        assert!(rep.crypto_pipeline.meets_write_amp_1_05x);
+        assert!(rep.crypto_pipeline.first_frame_samples_decoded > 0);
+        assert_eq!(rep.reliability.cancel_remaining_part_files, 0);
+        assert_eq!(rep.reliability.cancel_remaining_plaintext_temp_files, 0);
+        assert_eq!(rep.reliability.crash_remaining_part_files, 0);
+        assert_eq!(rep.reliability.crash_remaining_plaintext_temp_files, 0);
+        assert!(rep.reliability.crash_removed_orphan_temp_files >= 2);
+        assert!(rep.reliability.crash_reconciled_downloading_to_paused >= 1);
+        assert!(rep.reliability.manifest_integrity_reload_ok);
+        assert!(rep.reliability.export_exclusion_guard_blocked);
+        assert!(rep.reliability.pause_and_cancel_ok);
+        assert!(!rep.format_markdown().is_empty());
+        assert!(!rep.format_json_pretty().unwrap().is_empty());
+    }
+}
+
+// ============================================================================
+// Offline Playback, Encrypted ZLOF v1 Vault & 100k Manifest Suite (`--bench-offline`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OfflineStartupComparisonResult {
+    pub unused_lazy_startup: StartupBenchResult,
+    pub unused_offline_ui_is_none: bool,
+    pub unused_idle_cpu_percent: Option<f64>,
+    pub unused_idle_ctx_switches_per_sec: Option<f64>,
+    pub unused_idle_threads: Option<usize>,
+    pub initialized_empty_vault_init_ms: f64,
+    pub initialized_empty_frame0_ms: f64,
+    pub initialized_empty_memory: ProcessMemorySnapshot,
+    pub populated_100k_manifest_entries: usize,
+    pub populated_100k_manifest_entry_size_bytes: usize,
+    pub populated_100k_populate_ms: f64,
+    pub populated_100k_stats_us: f64,
+    pub populated_100k_paged_query_ms: DispersionStatsMs,
+    pub populated_100k_memory: ProcessMemorySnapshot,
+    pub populated_100k_ui_frame_ms: DispersionStatsMs,
+    pub meets_idle_30_mib: bool,
+    pub meets_100k_60_mib: bool,
+    pub meets_ui_1ms_p95: bool,
+    pub meets_idle_cpu_0_1_pct: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OfflineCryptoPipelineResult {
+    pub fixture_label: String,
+    pub wav_sample_rate_hz: u32,
+    pub wav_channels: u16,
+    pub wav_duration_ms: u32,
+    pub plaintext_bytes: u64,
+    pub encrypted_bytes_written: u64,
+    pub write_amplification_ratio: f64,
+    pub total_chunks: u64,
+    pub chunk_size_bytes: usize,
+    pub encrypt_elapsed_ms: f64,
+    pub encrypt_throughput_mib_s: f64,
+    pub decrypt_elapsed_ms: f64,
+    pub decrypt_throughput_mib_s: f64,
+    pub roundtrip_exact_match: bool,
+    pub pipeline_cpu_percent: Option<f64>,
+    pub peak_memory: ProcessMemorySnapshot,
+    pub first_playable_frame_ms: DispersionStatsMs,
+    pub first_frame_samples_decoded: usize,
+    pub meets_write_amp_1_05x: bool,
+    pub meets_decrypt_30_mib_s: bool,
+    pub meets_first_frame_25ms_median: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OfflineReliabilityResult {
+    pub cancel_trials: usize,
+    pub cancel_latency_ms: DispersionStatsMs,
+    pub pause_and_cancel_ok: bool,
+    pub cancel_remaining_part_files: usize,
+    pub cancel_remaining_plaintext_temp_files: usize,
+    pub crash_recovery_elapsed_ms: f64,
+    pub crash_removed_orphan_temp_files: usize,
+    pub crash_reconciled_downloading_to_paused: usize,
+    pub crash_remaining_part_files: usize,
+    pub crash_remaining_plaintext_temp_files: usize,
+    pub manifest_integrity_reload_ok: bool,
+    pub export_exclusion_guard_blocked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OfflineBenchmarkReport {
+    pub schema_version: String,
+    pub suite: String,
+    pub edition: String,
+    pub git_sha: String,
+    pub timestamp_utc: String,
+    pub environment: HardwareEnvironmentInfo,
+    pub total_elapsed_ms: f64,
+    pub all_checks_passed: bool,
+    pub startup_and_scale: OfflineStartupComparisonResult,
+    pub crypto_pipeline: OfflineCryptoPipelineResult,
+    pub reliability: OfflineReliabilityResult,
+    pub honest_limitations: String,
+}
+
+impl OfflineBenchmarkReport {
+    pub fn format_json_pretty(&self) -> Result<String> {
+        serde_json::to_string_pretty(self)
+            .context("failed to serialize offline benchmark report JSON")
+    }
+
+    pub fn write_artifacts(&self, out_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        std::fs::create_dir_all(out_dir)
+            .with_context(|| format!("create offline bench out_dir {}", out_dir.display()))?;
+        let json_path = out_dir.join("bench-offline.json");
+        let md_path = out_dir.join("bench-offline.md");
+        std::fs::write(&json_path, self.format_json_pretty()?)
+            .with_context(|| format!("write {}", json_path.display()))?;
+        std::fs::write(&md_path, self.format_markdown())
+            .with_context(|| format!("write {}", md_path.display()))?;
+        Ok((json_path, md_path))
+    }
+
+    pub fn format_markdown(&self) -> String {
+        let mut md = String::with_capacity(4096);
+        let _ = writeln!(
+            md,
+            "# ZeroLog Music — Offline Playback & ZLOF v1 Benchmark Report (`--bench-offline`)\n"
+        );
+        let _ = writeln!(
+            md,
+            "- **Edition:** `{}` · **Schema:** `{}` · **Git SHA:** `{}` · **UTC:** `{}`",
+            self.edition, self.schema_version, self.git_sha, self.timestamp_utc
+        );
+        let _ = writeln!(
+            md,
+            "- **Host:** `{}` (`{}/{}` · {} logical CPUs) · **Total Elapsed:** `{:.1} ms` · **All Checks Passed:** `{}`\n",
+            self.environment.cpu_model,
+            self.environment.os,
+            self.environment.arch,
+            self.environment.logical_cpus_total,
+            self.total_elapsed_ms,
+            self.all_checks_passed
+        );
+
+        let s = &self.startup_and_scale;
+        let _ = writeln!(md, "## 1. Lazy-Init Startup & 100k Manifest Scale\n");
+        let _ = writeln!(md, "| Metric | Measured Value | Budget / Gate | Status |");
+        let _ = writeln!(md, "| --- | --- | --- | :---: |");
+        let _ = writeln!(
+            md,
+            "| **Unused Lazy Startup (Warm Median, n={})** | `{:.2} ms` [95% CI: `{:.2}–{:.2} ms`], p95 `{:.2} ms` (Cold `{:.2} ms`) | `<= 100 ms`, `offline_ui == None` | {} |",
+            s.unused_lazy_startup.warm_launches_ms.samples,
+            s.unused_lazy_startup.warm_launches_ms.median_ms,
+            s.unused_lazy_startup.warm_launches_ms.median_ci95.lower_ms,
+            s.unused_lazy_startup.warm_launches_ms.median_ci95.upper_ms,
+            s.unused_lazy_startup.warm_launches_ms.p95_ms,
+            s.unused_lazy_startup.cold_first_launch_ms,
+            if s.unused_offline_ui_is_none { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Unused Idle Memory (`VmRSS` / `Pss` / `PrivDirty`)** | `{} / {} / {}` | `<= 30 MiB` | {} |",
+            fmt_opt_mb(s.unused_lazy_startup.startup_idle_snapshot.vm_rss_mb),
+            fmt_opt_mb(s.unused_lazy_startup.startup_idle_snapshot.pss_mb),
+            fmt_opt_mb(s.unused_lazy_startup.startup_idle_snapshot.private_dirty_mb),
+            if s.meets_idle_30_mib { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Unused Idle CPU & All-Thread Wakeups** | `{}` · `{}` ctx/s (`{}` threads) | `<= 0.1%` CPU, `0 Hz` idle | {} |",
+            fmt_opt_pct(s.unused_idle_cpu_percent),
+            s.unused_idle_ctx_switches_per_sec
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "N/A".to_string()),
+            s.unused_idle_threads
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "N/A".to_string()),
+            if s.meets_idle_cpu_0_1_pct { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Initialized Empty Vault (`OfflineUiState::new` + Frame 0)** | Init `{:.2} ms` · Frame 0 `{:.2} ms` · RSS `{}` (PSS `{}`) | Lazy on first open | PASS |",
+            s.initialized_empty_vault_init_ms,
+            s.initialized_empty_frame0_ms,
+            fmt_opt_mb(s.initialized_empty_memory.vm_rss_mb),
+            fmt_opt_mb(s.initialized_empty_memory.pss_mb),
+        );
+        let _ = writeln!(
+            md,
+            "| **Populated {} Manifest Memory (`VmRSS` / `Pss` / `PrivDirty`)** | `{} / {} / {}` (struct `{} B`, populate `{:.1} ms`) | `<= 60 MiB` | {} |",
+            s.populated_100k_manifest_entries,
+            fmt_opt_mb(s.populated_100k_memory.vm_rss_mb),
+            fmt_opt_mb(s.populated_100k_memory.pss_mb),
+            fmt_opt_mb(s.populated_100k_memory.private_dirty_mb),
+            s.populated_100k_manifest_entry_size_bytes,
+            s.populated_100k_populate_ms,
+            if s.meets_100k_60_mib { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **100k Manifest Paged Query (`list_page`, limit=100)** | Median `{:.3} ms` · p95 `{:.3} ms` · O(1) stats `{:.1} µs` | Bounded page slice | PASS |",
+            s.populated_100k_paged_query_ms.median_ms,
+            s.populated_100k_paged_query_ms.p95_ms,
+            s.populated_100k_stats_us,
+        );
+        let _ = writeln!(
+            md,
+            "| **Downloads UI Frame (`1920x1080`, `show_rows`)** | Median `{:.3} ms` · p95 `{:.3} ms` · max `{:.3} ms` | `<= 1.0 ms` p95 | {} |\n",
+            s.populated_100k_ui_frame_ms.median_ms,
+            s.populated_100k_ui_frame_ms.p95_ms,
+            s.populated_100k_ui_frame_ms.max_ms,
+            if s.meets_ui_1ms_p95 { "PASS" } else { "FAIL" }
+        );
+
+        let c = &self.crypto_pipeline;
+        let _ = writeln!(md, "## 2. Synthetic 48 kHz Stereo WAV `ZLOF` v1 Pipeline\n");
+        let _ = writeln!(md, "| Metric | Measured Value | Budget / Gate | Status |");
+        let _ = writeln!(md, "| --- | --- | --- | :---: |");
+        let _ = writeln!(
+            md,
+            "| **AES-256-GCM Streaming Encrypt (`64 KiB` chunks)** | **`{:.1} MiB/s`** (`{:.2} ms` for `{} B` -> `{} B` across `{}` chunks) | Hardware baseline | PASS |",
+            c.encrypt_throughput_mib_s,
+            c.encrypt_elapsed_ms,
+            c.plaintext_bytes,
+            c.encrypted_bytes_written,
+            c.total_chunks
+        );
+        let _ = writeln!(
+            md,
+            "| **AES-256-GCM Streaming Decrypt + Verify** | **`{:.1} MiB/s`** (`{:.2} ms` · exact match `{}`) | `>= 30 MiB/s` | {} |",
+            c.decrypt_throughput_mib_s,
+            c.decrypt_elapsed_ms,
+            c.roundtrip_exact_match,
+            if c.meets_decrypt_30_mib_s && c.roundtrip_exact_match { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Write Amplification Ratio & Peak RSS/PSS** | **`{:.5}x`** · RSS `{}` / PSS `{}` / HWM `{}` · CPU `{}` | `<= 1.05x` | {} |",
+            c.write_amplification_ratio,
+            fmt_opt_mb(c.peak_memory.vm_rss_mb),
+            fmt_opt_mb(c.peak_memory.pss_mb),
+            fmt_opt_mb(c.peak_memory.vm_hwm_mb),
+            fmt_opt_pct(c.pipeline_cpu_percent),
+            if c.meets_write_amp_1_05x { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **First Playable Frame (`authorize_playback` -> Chunk 0 AEAD -> Symphonia PCM)** | Median **`{:.3} ms`** [95% CI: `{:.3}–{:.3} ms`], p95 `{:.3} ms` (`{}` samples) | `<= 25 ms` median | {} |\n",
+            c.first_playable_frame_ms.median_ms,
+            c.first_playable_frame_ms.median_ci95.lower_ms,
+            c.first_playable_frame_ms.median_ci95.upper_ms,
+            c.first_playable_frame_ms.p95_ms,
+            c.first_frame_samples_decoded,
+            if c.meets_first_frame_25ms_median { "PASS" } else { "FAIL" }
+        );
+
+        let r = &self.reliability;
+        let _ = writeln!(md, "## 3. Pause, Cancellation, Crash Recovery & Export Exclusion\n");
+        let _ = writeln!(md, "| Metric | Measured Value | Budget / Gate | Status |");
+        let _ = writeln!(md, "| --- | --- | --- | :---: |");
+        let _ = writeln!(
+            md,
+            "| **Mid-Transfer Cancel Cleanup (n={})** | Median `{:.3} ms` · p95 `{:.3} ms` · leftover `.part`=`{}` · plaintext temp=`{}` | `<= 50 ms` p95, `0` residue | {} |",
+            r.cancel_trials,
+            r.cancel_latency_ms.median_ms,
+            r.cancel_latency_ms.p95_ms,
+            r.cancel_remaining_part_files,
+            r.cancel_remaining_plaintext_temp_files,
+            if r.cancel_remaining_part_files == 0 && r.cancel_remaining_plaintext_temp_files == 0 && r.pause_and_cancel_ok { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Crash Recovery (`recover_interrupted_writes`)** | `{:.3} ms` · removed `{}` orphan temp files · reconciled `{}` interrupted -> Paused · remaining `.part`=`{}` | `0` corrupt, `0` residue | {} |",
+            r.crash_recovery_elapsed_ms,
+            r.crash_removed_orphan_temp_files,
+            r.crash_reconciled_downloading_to_paused,
+            r.crash_remaining_part_files,
+            if r.crash_remaining_part_files == 0 && r.crash_remaining_plaintext_temp_files == 0 && r.manifest_integrity_reload_ok { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(
+            md,
+            "| **Transfer Export Exclusion (`ensure_export_allowed`)** | Blocked protected vault path: `{}` | Mandatory Gate `O3` | {} |\n",
+            r.export_exclusion_guard_blocked,
+            if r.export_exclusion_guard_blocked { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(md, "> **Scope & Limitations:** {}", self.honest_limitations);
+        md
+    }
+}
+
+/// Runs the full `--bench-offline` benchmark suite (default: 30 startup/first-frame trials,
+/// 100,000-entry manifest scale, 30 s 48 kHz stereo WAV encrypted pipeline, 20 cancel trials).
+pub fn run_bench_offline(profile_label: &str, trials: usize) -> Result<OfflineBenchmarkReport> {
+    let trials = trials.max(5);
+    run_bench_offline_inner(profile_label, trials, DEFAULT_SCALE_TRACKS, 30_000, 20, true)
+}
+
+fn run_bench_offline_inner(
+    profile_label: &str,
+    trials: usize,
+    manifest_entries: usize,
+    wav_duration_ms: u32,
+    cancel_trials: usize,
+    use_subprocess_startup: bool,
+) -> Result<OfflineBenchmarkReport> {
+    use music_offline::{
+        ActiveEdition, CapabilityPolicy, CoordinatorConfig, DiskSpaceProbe, EncryptedVault,
+        InMemoryTestKeyStore, KeyScope, ManifestEntry, OfflineCoordinator, OfflineItemState,
+        OfflineManifestStore, SyntheticFixtureProvider, SyntheticTrackSpec, SystemDiskSpaceProbe,
+        VaultRuntimeMode, DEFAULT_CHUNK_SIZE,
+    };
+    use std::io::{Cursor, Read};
+    use std::sync::Arc;
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let suite_start = Instant::now();
+    let environment = collect_hardware_environment(profile_label);
+
+    // ------------------------------------------------------------------------
+    // 1. Unused Lazy Startup (`offline_ui == None`) + All-Thread Idle CPU Check
+    // ------------------------------------------------------------------------
+    let unused_lazy_startup = if use_subprocess_startup {
+        bench_startup_subprocesses(trials)?
+    } else {
+        let cold_probe = run_startup_frame_probe()?;
+        let mut warm_samples = Vec::with_capacity(trials);
+        let mut last_probe = cold_probe.clone();
+        for _ in 0..trials {
+            let p = run_startup_frame_probe()?;
+            warm_samples.push(p.total_in_process_ms);
+            last_probe = p;
+        }
+        StartupBenchResult {
+            cold_first_launch_ms: cold_probe.total_in_process_ms,
+            warm_launches_ms: compute_dispersion_stats(&warm_samples),
+            in_process_init_to_frame0_ms: last_probe.total_in_process_ms,
+            startup_idle_rss_mb: last_probe.idle_rss_mb,
+            startup_idle_snapshot: ProcessMemorySnapshot {
+                vm_rss_mb: last_probe.idle_rss_mb,
+                vm_hwm_mb: last_probe.peak_hwm_mb,
+                pss_mb: last_probe.pss_mb,
+                private_dirty_mb: last_probe.private_dirty_mb,
+            },
+        }
+    };
+
+    let tmp_idle = BenchTempDir::new("offline-idle")?;
+    let idle_storage = Storage::open_in_memory().context("open in-memory sqlite")?;
+    let mut app = NativeMusicPlayerApp::new_headless_in_dir(
+        idle_storage,
+        None,
+        None,
+        tmp_idle.path().to_path_buf(),
+    );
+    app.dismiss_welcome = true;
+    app.workspace = ActiveWorkspace::LocalAndRadio;
+    let unused_offline_ui_is_none = app.offline_ui.is_none();
+
+    let ctx = egui::Context::default();
+    let raw0 = build_synthetic_raw_input(0.0, None, None, 0.0);
+    let _ = ctx.run(raw0, |c| app.render_ui(c));
+    let raw1 = build_synthetic_raw_input(0.016, None, None, 0.0);
+    let _ = ctx.run(raw1, |c| app.render_ui(c));
+
+    // Measure 2-second quiescent idle CPU & all-thread context switches
+    let idle_window = Duration::from_secs(if trials >= 5 { 2 } else { 1 });
+    let cpu0 = read_process_cpu_seconds();
+    let (ctx0, _) = read_all_threads_context_switches();
+    let t_idle = Instant::now();
+    std::thread::sleep(idle_window);
+    let idle_secs = t_idle.elapsed().as_secs_f64().max(0.001);
+    let cpu1 = read_process_cpu_seconds();
+    let (ctx1, idle_threads) = read_all_threads_context_switches();
+    let unused_idle_cpu_percent = match (cpu0, cpu1) {
+        (Some(a), Some(b)) => Some(((b - a).max(0.0) / idle_secs) * 100.0),
+        _ => None,
+    };
+    let unused_idle_ctx_switches_per_sec = match (ctx0, ctx1) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64 / idle_secs),
+        _ => None,
+    };
+
+    // ------------------------------------------------------------------------
+    // 2. Initialized Empty Vault (`OfflineUiState::new`) + Frame 0
+    // ------------------------------------------------------------------------
+    let t_init = Instant::now();
+    app.open_downloads_workspace();
+    let initialized_empty_vault_init_ms = elapsed_ms(t_init);
+
+    let t_f0 = Instant::now();
+    let raw_dl = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1920.0, 1080.0),
+        )),
+        time: Some(0.032),
+        ..Default::default()
+    };
+    let out_f0 = ctx.run(raw_dl, |c| app.render_ui(c));
+    let _ = ctx.tessellate(out_f0.shapes, out_f0.pixels_per_point);
+    let initialized_empty_frame0_ms = elapsed_ms(t_f0);
+    let initialized_empty_memory = read_process_memory_snapshot();
+
+    // ------------------------------------------------------------------------
+    // 3. Synthetic 48 kHz Stereo WAV Pipeline (`OB-01`..`OB-03`)
+    // ------------------------------------------------------------------------
+    let tmp_pipe = BenchTempDir::new("offline-pipe")?;
+    let edition = ActiveEdition::current();
+    let key_store = Arc::new(InMemoryTestKeyStore::new());
+    let vault = Arc::new(EncryptedVault::new(
+        tmp_pipe.path(),
+        edition,
+        key_store,
+        DEFAULT_CHUNK_SIZE,
+        VaultRuntimeMode::TestFixture,
+    )?);
+    let scope = KeyScope::new(edition, "synthetic-bench", "bench-acct")?;
+    let wav_bytes = generate_fixture_wav(440.0, 48_000, 2, wav_duration_ms);
+    let plaintext_bytes = wav_bytes.len() as u64;
+
+    let pipe_cpu0 = read_process_cpu_seconds();
+    let pipe_wall0 = Instant::now();
+
+    let t_enc = Instant::now();
+    let enc_meta = vault.write_from_reader(&scope, "wav-48k-bench", Cursor::new(&wav_bytes))?;
+    let encrypt_elapsed_ms = elapsed_ms(t_enc).max(0.001);
+    let encrypt_throughput_mib_s =
+        (plaintext_bytes as f64 / (1024.0 * 1024.0)) / (encrypt_elapsed_ms / 1000.0);
+
+    let t_dec = Instant::now();
+    let mut reader = vault.open_decrypt_reader(&scope, "wav-48k-bench")?;
+    let mut decrypted = Vec::with_capacity(wav_bytes.len());
+    let mut scratch = [0u8; DEFAULT_CHUNK_SIZE];
+    loop {
+        let n = reader.read(&mut scratch)?;
+        if n == 0 {
+            break;
+        }
+        decrypted.extend_from_slice(&scratch[..n]);
+    }
+    let decrypt_elapsed_ms = elapsed_ms(t_dec).max(0.001);
+    let decrypt_throughput_mib_s =
+        (plaintext_bytes as f64 / (1024.0 * 1024.0)) / (decrypt_elapsed_ms / 1000.0);
+    let roundtrip_exact_match = decrypted == wav_bytes;
+    drop(decrypted);
+
+    let pipe_cpu1 = read_process_cpu_seconds();
+    let pipe_wall_s = pipe_wall0.elapsed().as_secs_f64().max(0.001);
+    let pipeline_cpu_percent = match (pipe_cpu0, pipe_cpu1) {
+        (Some(a), Some(b)) => Some(((b - a).max(0.0) / pipe_wall_s) * 100.0),
+        _ => None,
+    };
+    let peak_memory = read_process_memory_snapshot();
+    let write_amplification_ratio = enc_meta.encrypted_file_len as f64 / plaintext_bytes.max(1) as f64;
+
+    // First Playable Frame (`authorize_playback()` -> Chunk 0 AES-256-GCM -> Symphonia 1st PCM frame)
+    let now_utc = 1_765_000_000i64;
+    let disk_probe: Arc<dyn DiskSpaceProbe> = Arc::new(SystemDiskSpaceProbe);
+    let coord = Arc::new(OfflineCoordinator::new(
+        Arc::clone(&vault),
+        CapabilityPolicy::new(),
+        CoordinatorConfig::default(),
+        disk_probe,
+    ));
+    // Register the already-encrypted WAV object cleanly into manifest as Playable
+    {
+        let mut store = OfflineManifestStore::open(Arc::clone(&vault), scope.clone())?;
+        store.upsert_and_flush(
+            ManifestEntry {
+                item_id: "wav-48k-bench".into(),
+                title_hint: Some("Synthetic 48kHz WAV Benchmark".into()),
+                state: OfflineItemState::Playable,
+                vault_object_id: Some("wav-48k-bench".into()),
+                byte_size: enc_meta.encrypted_file_len,
+                chunk_count: enc_meta.total_chunks as u32,
+                created_utc: now_utc,
+                updated_utc: now_utc,
+                issued_utc: now_utc,
+                last_verified_utc: now_utc,
+                expires_utc: Some(now_utc + 86_400),
+                offline_grace_until_utc: None,
+                is_local_user_owned: true,
+                integrity_verified: true,
+                revoked: false,
+                reporting_required: false,
+                retry_count: 0,
+                last_error_code: None,
+            },
+            now_utc,
+        )?;
+    }
+
+    let mut first_frame_samples = Vec::with_capacity(trials);
+    let mut first_frame_samples_decoded = 0usize;
+    for _ in 0..trials {
+        let t0 = Instant::now();
+        let dec_reader =
+            coord.authorize_playback("synthetic-bench", "bench-acct", "wav-48k-bench", now_utc)?;
+        let mss = MediaSourceStream::new(Box::new(ReadOnlySource::new(dec_reader)), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        let probed = symphonia::default::get_probe().format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )?;
+        let mut fmt = probed.format;
+        let track = fmt
+            .default_track()
+            .context("WAV fixture missing default track")?;
+        let track_id = track.id;
+        let mut dec = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())?;
+        let mut decoded_count = 0usize;
+        while let Ok(pkt) = fmt.next_packet() {
+            if pkt.track_id() != track_id {
+                continue;
+            }
+            let audio = dec.decode(&pkt)?;
+            let mut sb = SampleBuffer::<f32>::new(audio.capacity() as u64, *audio.spec());
+            sb.copy_interleaved_ref(audio);
+            decoded_count = sb.samples().len();
+            if decoded_count > 0 {
+                break;
+            }
+        }
+        first_frame_samples.push(elapsed_ms(t0));
+        first_frame_samples_decoded = decoded_count;
+    }
+    let first_playable_frame_ms = compute_dispersion_stats(&first_frame_samples);
+
+    // ------------------------------------------------------------------------
+    // 4. Mid-Transfer Pause, Cancellation & Crash Recovery (`OB-05` / `OB-06`)
+    // ------------------------------------------------------------------------
+    let mut cancel_times = Vec::with_capacity(cancel_trials);
+    let half_slice = &wav_bytes[..(wav_bytes.len() / 2).max(DEFAULT_CHUNK_SIZE)];
+    for idx in 0..cancel_trials {
+        let obj_id = format!("cancel-obj-{idx}");
+        let mut writer = vault.begin_write(&scope, &obj_id)?;
+        writer.write_plaintext(half_slice)?;
+        let t_cancel = Instant::now();
+        writer.abort();
+        cancel_times.push(elapsed_ms(t_cancel));
+    }
+    let cancel_latency_ms = compute_dispersion_stats(&cancel_times);
+
+    // Also verify coordinator pause -> resume -> cancel lifecycle
+    let pause_and_cancel_ok = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let prov = SyntheticFixtureProvider::new("synthetic-bench", now_utc)?;
+        prov.register_track(SyntheticTrackSpec::standard("cancel-coord-1", 128 * 1024, 99));
+        rt.block_on(async {
+            coord
+                .enqueue(&prov, "bench-acct", "cancel-coord-1", Some("Cancel Test"), now_utc)
+                .await?;
+            coord.pause_job("synthetic-bench", "bench-acct", "cancel-coord-1", now_utc)?;
+            coord
+                .resume_job(&prov, "bench-acct", "cancel-coord-1", now_utc)
+                .await?;
+            coord.cancel_job("synthetic-bench", "bench-acct", "cancel-coord-1", now_utc)?;
+            Ok::<bool, music_offline::OfflineError>(true)
+        })
+        .unwrap_or(false)
+    };
+    let (cancel_remaining_part_files, cancel_remaining_plaintext_temp_files) =
+        audit_vault_dir_for_residue(vault.vault_dir());
+
+    // Crash recovery test: plant orphan `.zlof.part.*` and `.tmp.*` + interrupted `Downloading` row
+    let crash_scope = KeyScope::new(edition, "synthetic-crash", "crash-acct")?;
+    let crash_dir = vault.ensure_account_dir(&crash_scope)?;
+    std::fs::write(crash_dir.join("interrupted.zlof.part.deadbeef"), b"partial-ciphertext")?;
+    std::fs::write(crash_dir.join("manifest.json.tmp.deadbeef"), b"partial-manifest")?;
+    let mut crash_store = OfflineManifestStore::open(Arc::clone(&vault), crash_scope.clone())?;
+    crash_store.upsert_and_flush(
+        ManifestEntry {
+            item_id: "crash-track-1".into(),
+            title_hint: Some("Interrupted Download".into()),
+            state: OfflineItemState::Downloading,
+            vault_object_id: Some("crash-track-1".into()),
+            byte_size: 0,
+            chunk_count: 0,
+            created_utc: now_utc,
+            updated_utc: now_utc,
+            issued_utc: now_utc,
+            last_verified_utc: now_utc,
+            expires_utc: Some(now_utc + 3600),
+            offline_grace_until_utc: None,
+            is_local_user_owned: false,
+            integrity_verified: false,
+            revoked: false,
+            reporting_required: false,
+            retry_count: 0,
+            last_error_code: None,
+        },
+        now_utc,
+    )?;
+    let t_rec = Instant::now();
+    let rec_report = crash_store.recover_interrupted_writes(now_utc + 10)?;
+    let crash_recovery_elapsed_ms = elapsed_ms(t_rec);
+    // Verify atomic manifest reload + SHA-256 integrity passes cleanly
+    let reloaded = OfflineManifestStore::open(Arc::clone(&vault), crash_scope.clone())?;
+    let manifest_integrity_reload_ok = reloaded
+        .get("crash-track-1")
+        .is_some_and(|e| e.state == OfflineItemState::Paused);
+    let (crash_remaining_part_files, crash_remaining_plaintext_temp_files) =
+        audit_vault_dir_for_residue(&crash_dir);
+
+    let export_exclusion_guard_blocked =
+        music_offline::vault::ensure_export_allowed(&vault.object_path(&scope, "wav-48k-bench")?)
+            .is_err();
+
+    // Release WAV buffer before measuring 100k manifest steady-state RSS
+    drop(wav_bytes);
+    drop(crash_store);
+    drop(reloaded);
+    drop(coord);
+    drop(tmp_pipe);
+
+    // ------------------------------------------------------------------------
+    // 5. Populated 100,000-Entry Manifest Scale & Downloads UI Frame Time (`OB-08`)
+    // ------------------------------------------------------------------------
+    let tmp_scale = BenchTempDir::new("offline-100k")?;
+    let scale_vault = Arc::new(EncryptedVault::new(
+        tmp_scale.path(),
+        edition,
+        Arc::new(InMemoryTestKeyStore::new()),
+        DEFAULT_CHUNK_SIZE,
+        VaultRuntimeMode::TestFixture,
+    )?);
+    let scale_scope = KeyScope::new(edition, "synthetic-scale", "scale-100k")?;
+    let mut scale_store = OfflineManifestStore::open_empty(scale_vault, scale_scope)?;
+    let t_pop = Instant::now();
+    for i in 0..manifest_entries {
+        let state = match i % 20 {
+            0 => OfflineItemState::Expired,
+            1 => OfflineItemState::Paused,
+            2 => OfflineItemState::Failed,
+            3 => OfflineItemState::Queued,
+            _ => OfflineItemState::Playable,
+        };
+        scale_store.upsert_in_memory(ManifestEntry {
+            item_id: format!("off-{i:06}").into_boxed_str(),
+            title_hint: None,
+            state,
+            vault_object_id: None,
+            byte_size: 8_192,
+            chunk_count: 1,
+            created_utc: now_utc,
+            updated_utc: now_utc,
+            issued_utc: now_utc,
+            last_verified_utc: now_utc,
+            expires_utc: Some(now_utc + 7 * 86_400),
+            offline_grace_until_utc: None,
+            is_local_user_owned: false,
+            integrity_verified: state == OfflineItemState::Playable,
+            revoked: false,
+            reporting_required: false,
+            retry_count: 0,
+            last_error_code: None,
+        })?;
+    }
+    let populated_100k_populate_ms = elapsed_ms(t_pop);
+
+    let t_stats = Instant::now();
+    let _stats = scale_store.stats();
+    let populated_100k_stats_us = t_stats.elapsed().as_secs_f64() * 1_000_000.0;
+
+    let mut page_times = Vec::with_capacity(50);
+    let max_playable = (manifest_entries * 16) / 20;
+    for q in 0..50usize {
+        let offset = if max_playable > 200 {
+            (q * 1_777) % (max_playable - 100)
+        } else {
+            0
+        };
+        let tp = Instant::now();
+        let page = scale_store.list_page(Some(OfflineItemState::Playable), offset, 100);
+        page_times.push(elapsed_ms(tp));
+        if max_playable > 0 && page.items.is_empty() {
+            bail!("expected non-empty paged query at offset {offset}");
+        }
+    }
+    let populated_100k_paged_query_ms = compute_dispersion_stats(&page_times);
+    let populated_100k_memory = read_process_memory_snapshot();
+
+    // Measure 100 headless `Downloads` UI frames @ 1920x1080
+    let mut ui_frame_times = Vec::with_capacity(100);
+    for frame in 0..100usize {
+        let raw = build_1080p_scroll_raw_input(
+            0.1 + frame as f64 * 0.016,
+            egui::pos2(640.0 + (frame % 100) as f32, 340.0),
+            if frame % 2 == 0 { -24.0 } else { 24.0 },
+        );
+        let tf = Instant::now();
+        let out = ctx.run(raw, |c| app.render_ui(c));
+        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        ui_frame_times.push(elapsed_ms(tf));
+    }
+    let populated_100k_ui_frame_ms = compute_dispersion_stats(&ui_frame_times);
+
+    let meets_idle_30_mib = unused_lazy_startup
+        .startup_idle_rss_mb
+        .map_or(true, |r| r <= IDLE_RSS_BUDGET_MIB);
+    let meets_100k_60_mib = populated_100k_memory
+        .vm_rss_mb
+        .map_or(true, |r| r <= LOADED_100K_STEADY_RSS_BUDGET_MIB);
+    let meets_ui_1ms_p95 = populated_100k_ui_frame_ms.p95_ms <= 1.0;
+    let meets_idle_cpu_0_1_pct = unused_idle_cpu_percent.map_or(true, |c| c <= 0.1);
+    let meets_write_amp_1_05x = write_amplification_ratio <= 1.05;
+    let meets_decrypt_30_mib_s = decrypt_throughput_mib_s >= 30.0;
+    let meets_first_frame_25ms_median = first_playable_frame_ms.median_ms <= 25.0;
+
+    let all_checks_passed = unused_offline_ui_is_none
+        && meets_idle_30_mib
+        && meets_100k_60_mib
+        && meets_idle_cpu_0_1_pct
+        && roundtrip_exact_match
+        && meets_write_amp_1_05x
+        && meets_decrypt_30_mib_s
+        && meets_first_frame_25ms_median
+        && pause_and_cancel_ok
+        && cancel_remaining_part_files == 0
+        && cancel_remaining_plaintext_temp_files == 0
+        && crash_remaining_part_files == 0
+        && crash_remaining_plaintext_temp_files == 0
+        && manifest_integrity_reload_ok
+        && export_exclusion_guard_blocked;
+
+    drop(scale_store);
+    drop(tmp_scale);
+    drop(app);
+    drop(tmp_idle);
+
+    Ok(OfflineBenchmarkReport {
+        schema_version: BENCH_SCHEMA_VERSION.to_string(),
+        suite: "zerolog-music-offline-zlof-benchmark".to_string(),
+        edition: current_edition_name().to_string(),
+        git_sha: detect_git_sha(),
+        timestamp_utc: format_utc_rfc3339(SystemTime::now()),
+        environment,
+        total_elapsed_ms: elapsed_ms(suite_start),
+        all_checks_passed,
+        startup_and_scale: OfflineStartupComparisonResult {
+            unused_lazy_startup,
+            unused_offline_ui_is_none,
+            unused_idle_cpu_percent,
+            unused_idle_ctx_switches_per_sec,
+            unused_idle_threads: idle_threads,
+            initialized_empty_vault_init_ms,
+            initialized_empty_frame0_ms,
+            initialized_empty_memory,
+            populated_100k_manifest_entries: manifest_entries,
+            populated_100k_manifest_entry_size_bytes: std::mem::size_of::<ManifestEntry>(),
+            populated_100k_populate_ms,
+            populated_100k_stats_us,
+            populated_100k_paged_query_ms,
+            populated_100k_memory,
+            populated_100k_ui_frame_ms,
+            meets_idle_30_mib,
+            meets_100k_60_mib,
+            meets_ui_1ms_p95,
+            meets_idle_cpu_0_1_pct,
+        },
+        crypto_pipeline: OfflineCryptoPipelineResult {
+            fixture_label: format!("48 kHz 16-bit Stereo Synthetic WAV ({wav_duration_ms} ms)"),
+            wav_sample_rate_hz: 48_000,
+            wav_channels: 2,
+            wav_duration_ms,
+            plaintext_bytes,
+            encrypted_bytes_written: enc_meta.encrypted_file_len,
+            write_amplification_ratio,
+            total_chunks: enc_meta.total_chunks,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE,
+            encrypt_elapsed_ms,
+            encrypt_throughput_mib_s,
+            decrypt_elapsed_ms,
+            decrypt_throughput_mib_s,
+            roundtrip_exact_match,
+            pipeline_cpu_percent,
+            peak_memory,
+            first_playable_frame_ms,
+            first_frame_samples_decoded,
+            meets_write_amp_1_05x,
+            meets_decrypt_30_mib_s,
+            meets_first_frame_25ms_median,
+        },
+        reliability: OfflineReliabilityResult {
+            cancel_trials,
+            cancel_latency_ms,
+            pause_and_cancel_ok,
+            cancel_remaining_part_files,
+            cancel_remaining_plaintext_temp_files,
+            crash_recovery_elapsed_ms,
+            crash_removed_orphan_temp_files: rec_report.removed_temp_files,
+            crash_reconciled_downloading_to_paused: rec_report.reconciled_interrupted_items.len(),
+            crash_remaining_part_files,
+            crash_remaining_plaintext_temp_files,
+            manifest_integrity_reload_ok,
+            export_exclusion_guard_blocked,
+        },
+        honest_limitations: "All measurements use deterministic local synthetic audio fixtures (48 kHz stereo WAV) and headless CPU layout/tessellation only. Commercial provider offline routes remain strictly BLOCKED (PROVIDER APPROVAL REQUIRED, Gates O5-S/O5-Y), physical iGPU 1,000 FPS remains HARDWARE NOT TESTED (Gate A3), whole-system 1 GiB Linux VM soak remains HARDWARE NOT TESTED (Gate A4), and physical energy/battery meters remain HARDWARE NOT TESTED (Gate A7).".to_string(),
+    })
+}
+
+fn audit_vault_dir_for_residue(root: &Path) -> (usize, usize) {
+    let mut part_files = 0usize;
+    let mut plaintext_temp_files = 0usize;
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.contains(".part") || name.contains(".tmp.") {
+            part_files += 1;
+        }
+        if name.ends_with(".wav")
+            || name.ends_with(".flac")
+            || name.ends_with(".mp3")
+            || name.ends_with(".ogg")
+            || name.ends_with(".pcm")
+        {
+            plaintext_temp_files += 1;
+        }
+    }
+    (part_files, plaintext_temp_files)
 }

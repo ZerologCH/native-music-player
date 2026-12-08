@@ -26,6 +26,7 @@ use crate::app::{
     RetryAction, EQ_PRESET_BASS, EQ_PRESET_FLAT, EQ_PRESET_STUDIO,
 };
 use crate::connectors::{ActiveWorkspace, PlaybackDomain};
+use crate::offline_ui;
 use crate::theme::{
     accent_for_layout, blend_color, font_bold, font_medium, font_mono, font_mono_medium,
     font_regular, font_semibold, LookPalette, ThemeMode, MAX_FONT_SCALE, MIN_FONT_SCALE,
@@ -512,10 +513,12 @@ fn render_top_right_utility_buttons(
     id_prefix: &str,
 ) {
     let cy = rect.center().y;
-    render_loading_badge(app, ui, p, rect.right() - 134.0, cy);
+    let dl_pill_w =
+        offline_ui::render_active_downloads_pill(app, ui, p, rect.right() - 174.0, cy);
+    render_loading_badge(app, ui, p, rect.right() - 174.0 - dl_pill_w, cy);
 
     // Queue Drawer toggle button (Q)
-    let q_r = Rect::from_center_size(pos2(rect.right() - 108.0, cy), vec2(32.0, 32.0));
+    let q_r = Rect::from_center_size(pos2(rect.right() - 148.0, cy), vec2(32.0, 32.0));
     let q_resp = ui.interact(q_r, Id::new((id_prefix, "queue")), Sense::click());
     q_resp.widget_info(|| {
         WidgetInfo::selected(
@@ -559,7 +562,7 @@ fn render_top_right_utility_buttons(
     }
 
     // Settings Modal button (Ctrl+,)
-    let s_r = Rect::from_center_size(pos2(rect.right() - 68.0, cy), vec2(32.0, 32.0));
+    let s_r = Rect::from_center_size(pos2(rect.right() - 108.0, cy), vec2(32.0, 32.0));
     let s_resp = ui.interact(s_r, Id::new((id_prefix, "settings")), Sense::click());
     s_resp.widget_info(|| {
         WidgetInfo::labeled(WidgetType::Button, true, "Einstellungen öffnen (Ctrl+,)")
@@ -590,7 +593,7 @@ fn render_top_right_utility_buttons(
     }
 
     // Profile / Layout Switcher Avatar
-    let av_r = Rect::from_center_size(pos2(rect.right() - 28.0, cy), vec2(32.0, 32.0));
+    let av_r = Rect::from_center_size(pos2(rect.right() - 68.0, cy), vec2(32.0, 32.0));
     let av_resp = ui.interact(av_r, Id::new((id_prefix, "avatar")), Sense::click());
     av_resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Layout & Konten öffnen"));
     ui.painter().circle_filled(av_r.center(), 16.0, p.accent);
@@ -610,6 +613,37 @@ fn render_top_right_utility_buttons(
         .clicked()
     {
         app.profile_modal_open = true;
+    }
+
+    // Explicit Quit button (Ctrl+Q) — bypasses close-to-background
+    let quit_r = Rect::from_center_size(pos2(rect.right() - 28.0, cy), vec2(32.0, 32.0));
+    let quit_resp = ui.interact(quit_r, Id::new((id_prefix, "quit")), Sense::click());
+    quit_resp.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Button, true, "Quit ZeroLog Music (Ctrl+Q)")
+    });
+    if quit_resp.hovered() {
+        ui.painter().circle_filled(quit_r.center(), 16.0, p.danger_bg);
+    }
+    paint_icon(
+        ui.painter(),
+        quit_r.center(),
+        14.0,
+        Icon::Close,
+        if quit_resp.hovered() {
+            p.danger
+        } else {
+            p.text_secondary
+        },
+    );
+    if quit_resp.has_focus() {
+        paint_focus_ring(ui.painter(), quit_r, 16, p.focus_ring);
+    }
+    if quit_resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Quit ZeroLog Music (Ctrl+Q)")
+        .clicked()
+    {
+        app.request_force_quit(ui.ctx());
     }
 }
 
@@ -794,9 +828,50 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 app.open_playlist_index = None;
             }
 
+            // First-class Native Downloads button (`DesktopNavTab::Downloads`)
+            let dl_active =
+                app.nav_tab == DesktopNavTab::Downloads && app.open_playlist_index.is_none();
+            let dl_r = Rect::from_center_size(pos2(rect.left() + 110.0, cy), vec2(34.0, 34.0));
+            let dl_resp = ui.interact(dl_r, Id::new("lib_top_downloads"), Sense::click());
+            dl_resp.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::Button,
+                    true,
+                    dl_active,
+                    "Downloads (Ctrl+Shift+D)",
+                )
+            });
+            ui.painter().circle_filled(
+                dl_r.center(),
+                17.0,
+                if dl_active {
+                    blend_color(p.surface_2, p.accent, 0.22)
+                } else if dl_resp.hovered() {
+                    p.surface_3
+                } else {
+                    p.surface_2
+                },
+            );
+            offline_ui::paint_download_glyph(
+                ui.painter(),
+                dl_r.center(),
+                16.0,
+                if dl_active { p.accent_text } else { p.text_primary },
+            );
+            if dl_resp.has_focus() {
+                paint_focus_ring(ui.painter(), dl_r, 17, p.focus_ring);
+            }
+            if dl_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Downloads (Ctrl+Shift+D)")
+                .clicked()
+            {
+                app.open_downloads_workspace();
+            }
+
             // First-class Import & Export button (`DesktopNavTab::Transfer`)
             let tr_active = app.nav_tab == DesktopNavTab::Transfer && app.open_playlist_index.is_none();
-            let tr_r = Rect::from_center_size(pos2(rect.left() + 110.0, cy), vec2(34.0, 34.0));
+            let tr_r = Rect::from_center_size(pos2(rect.left() + 152.0, cy), vec2(34.0, 34.0));
             let tr_resp = ui.interact(tr_r, Id::new("lib_top_transfer"), Sense::click());
             tr_resp.widget_info(|| {
                 WidgetInfo::selected(
@@ -835,8 +910,8 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 app.open_transfer_workbench();
             }
 
-            let left_bound = rect.left() + 136.0;
-            let right_bound = (rect.right() - 134.0).max(left_bound + 120.0);
+            let left_bound = rect.left() + 178.0;
+            let right_bound = (rect.right() - 174.0).max(left_bound + 120.0);
             let avail_sw = (right_bound - left_bound).max(120.0);
             let sw = if compact {
                 avail_sw
@@ -865,15 +940,18 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                     for (tab, lbl) in [
                         (DesktopNavTab::Home, "Start"),
                         (DesktopNavTab::Library, "Bibliothek"),
+                        (DesktopNavTab::Downloads, "Downloads"),
                         (DesktopNavTab::Transfer, "Import & Export"),
                     ] {
                         let active = app.nav_tab == tab && app.open_playlist_index.is_none();
                         if filter_chip(ui, lbl, active, ChipStyle::SolidPill, &p).clicked() {
-                            if tab == DesktopNavTab::Transfer {
-                                app.open_transfer_workbench();
-                            } else {
-                                app.nav_tab = tab;
-                                app.open_playlist_index = None;
+                            match tab {
+                                DesktopNavTab::Downloads => app.open_downloads_workspace(),
+                                DesktopNavTab::Transfer => app.open_transfer_workbench(),
+                                _ => {
+                                    app.nav_tab = tab;
+                                    app.open_playlist_index = None;
+                                }
                             }
                         }
                         ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
@@ -933,6 +1011,53 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 if hdr_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     app.nav_tab = DesktopNavTab::Library;
                     app.open_playlist_index = None;
+                }
+
+                // First-class Sidebar destination: Native Downloads Workspace
+                let dl_sel =
+                    app.nav_tab == DesktopNavTab::Downloads && app.open_playlist_index.is_none();
+                let (dl_r, dl_resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                dl_resp.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        true,
+                        dl_sel,
+                        "Downloads öffnen (Ctrl+Shift+D)",
+                    )
+                });
+                if dl_sel || dl_resp.hovered() {
+                    ui.painter().rect_filled(
+                        dl_r.shrink2(vec2(8.0, 2.0)),
+                        CornerRadius::same(6),
+                        if dl_sel {
+                            blend_color(p.surface_2, p.accent, 0.20)
+                        } else {
+                            p.surface_2
+                        },
+                    );
+                }
+                offline_ui::paint_download_glyph(
+                    ui.painter(),
+                    pos2(dl_r.left() + 22.0, dl_r.center().y),
+                    15.0,
+                    if dl_sel { p.accent_text } else { p.text_secondary },
+                );
+                ui.painter().text(
+                    pos2(dl_r.left() + 40.0, dl_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Downloads",
+                    if dl_sel { font_semibold(13.5) } else { font_medium(13.5) },
+                    if dl_sel { p.text_primary } else { p.text_secondary },
+                );
+                if dl_resp.has_focus() {
+                    paint_focus_ring(ui.painter(), dl_r.shrink2(vec2(8.0, 2.0)), 6, p.focus_ring);
+                }
+                if dl_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Native Downloads Workspace (Ctrl+Shift+D)")
+                    .clicked()
+                {
+                    app.open_downloads_workspace();
                 }
 
                 // First-class Sidebar destination: Import & Export Workbench
@@ -1187,6 +1312,9 @@ fn render_library_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                     render_inline_error_banner(app, ui, p, w);
 
                     match app.nav_tab {
+                        DesktopNavTab::Downloads => {
+                            offline_ui::render_downloads_workspace(app, ui, ctx, p, w);
+                        }
                         DesktopNavTab::Transfer => {
                             transfer_ui::render_transfer_workbench(app, ui, ctx, p, w);
                         }
@@ -1342,7 +1470,7 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
             }
 
             let left_x = if compact { badge.right() + 12.0 } else { 214.0 };
-            let right_x = (rect.right() - 134.0).max(left_x + 120.0);
+            let right_x = (rect.right() - 174.0).max(left_x + 120.0);
             let avail_sw = (right_x - left_x).max(120.0);
             let sw = if compact {
                 avail_sw
@@ -1359,6 +1487,7 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
         (DesktopNavTab::Home, "Start", Icon::HomeFilled),
         (DesktopNavTab::Search, "Suche", Icon::Explore),
         (DesktopNavTab::Library, "Mediathek", Icon::LibraryFilled),
+        (DesktopNavTab::Downloads, "Downloads", Icon::Folder),
         (DesktopNavTab::Transfer, "Import & Export", Icon::Folder),
     ];
 
@@ -1372,11 +1501,13 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
                     for (tab, label, _) in nav_items {
                         let active = app.nav_tab == tab && app.open_playlist_index.is_none();
                         if filter_chip(ui, label, active, ChipStyle::OutlinedSurface, &p).clicked() {
-                            if tab == DesktopNavTab::Transfer {
-                                app.open_transfer_workbench();
-                            } else {
-                                app.nav_tab = tab;
-                                app.open_playlist_index = None;
+                            match tab {
+                                DesktopNavTab::Downloads => app.open_downloads_workspace(),
+                                DesktopNavTab::Transfer => app.open_transfer_workbench(),
+                                _ => {
+                                    app.nav_tab = tab;
+                                    app.open_playlist_index = None;
+                                }
                             }
                         }
                         ui.allocate_exact_size(vec2(5.0, 1.0), Sense::hover());
@@ -1408,13 +1539,22 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
                             },
                         );
                     }
-                    paint_icon(
-                        ui.painter(),
-                        pos2(r.left() + 28.0, r.center().y),
-                        18.0,
-                        icon,
-                        if active { p.accent_text } else { p.text_secondary },
-                    );
+                    if tab == DesktopNavTab::Downloads {
+                        offline_ui::paint_download_glyph(
+                            ui.painter(),
+                            pos2(r.left() + 28.0, r.center().y),
+                            18.0,
+                            if active { p.accent_text } else { p.text_secondary },
+                        );
+                    } else {
+                        paint_icon(
+                            ui.painter(),
+                            pos2(r.left() + 28.0, r.center().y),
+                            18.0,
+                            icon,
+                            if active { p.accent_text } else { p.text_secondary },
+                        );
+                    }
                     ui.painter().text(
                         pos2(r.left() + 52.0, r.center().y),
                         Align2::LEFT_CENTER,
@@ -1426,11 +1566,13 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
                         paint_focus_ring(ui.painter(), r.shrink2(vec2(10.0, 2.0)), 8, p.focus_ring);
                     }
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        if tab == DesktopNavTab::Transfer {
-                            app.open_transfer_workbench();
-                        } else {
-                            app.nav_tab = tab;
-                            app.open_playlist_index = None;
+                        match tab {
+                            DesktopNavTab::Downloads => app.open_downloads_workspace(),
+                            DesktopNavTab::Transfer => app.open_transfer_workbench(),
+                            _ => {
+                                app.nav_tab = tab;
+                                app.open_playlist_index = None;
+                            }
                         }
                     }
                 }
@@ -1464,6 +1606,9 @@ fn render_discovery_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context,
                 render_inline_error_banner(app, ui, p, w);
 
                 match app.nav_tab {
+                    DesktopNavTab::Downloads => {
+                        offline_ui::render_downloads_workspace(app, ui, ctx, p, w);
+                    }
                     DesktopNavTab::Transfer => {
                         transfer_ui::render_transfer_workbench(app, ui, ctx, p, w);
                     }
@@ -1542,6 +1687,7 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
             for (sub, lbl) in tabs {
                 let active = app.classic_sub_tab == sub
                     && app.nav_tab != DesktopNavTab::Search
+                    && app.nav_tab != DesktopNavTab::Downloads
                     && app.nav_tab != DesktopNavTab::Transfer;
                 let r = Rect::from_min_size(pos2(tx, rect.top()), vec2(tab_w, rect.height()));
                 let resp = ui.interact(r, Id::new(("cl_d_tab", lbl)), Sense::click());
@@ -1579,6 +1725,52 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 }
                 tx += tab_w + 2.0;
             }
+
+            // First-class Classic top-bar Native Downloads destination
+            let dl_active = app.nav_tab == DesktopNavTab::Downloads;
+            let dl_w = if compact { 42.0 } else { 92.0 };
+            let dl_r = Rect::from_min_size(pos2(tx, rect.top()), vec2(dl_w, rect.height()));
+            let dl_resp = ui.interact(dl_r, Id::new("cl_d_tab_downloads"), Sense::click());
+            dl_resp.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    true,
+                    dl_active,
+                    "Downloads (Ctrl+Shift+D)",
+                )
+            });
+            ui.painter().text(
+                dl_r.center(),
+                Align2::CENTER_CENTER,
+                if compact { "DL" } else { "DOWNLOADS" },
+                if dl_active {
+                    font_bold(if compact { 10.5 } else { 12.0 })
+                } else {
+                    font_medium(if compact { 10.5 } else { 12.0 })
+                },
+                if dl_active { p.accent_text } else { p.text_secondary },
+            );
+            if dl_active {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(dl_r.left() + 6.0, dl_r.bottom() - 3.0),
+                        pos2(dl_r.right() - 6.0, dl_r.bottom()),
+                    ),
+                    CornerRadius::ZERO,
+                    p.accent,
+                );
+            }
+            if dl_resp.has_focus() {
+                paint_focus_ring(ui.painter(), dl_r.shrink(4.0), 6, p.focus_ring);
+            }
+            if dl_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Native Downloads Workspace (Ctrl+Shift+D)")
+                .clicked()
+            {
+                app.open_downloads_workspace();
+            }
+            tx += dl_w + 4.0;
 
             // First-class Classic top-bar Import & Export destination
             let tr_active = app.nav_tab == DesktopNavTab::Transfer;
@@ -1627,10 +1819,9 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
             tx += tr_w + 6.0;
 
             // Classic Search Bar (dynamically sized; fits cleanly at 512 dp without overlap!)
-            let right_reserve = if compact { 134.0 } else { 232.0 };
+            let right_reserve = if compact { 174.0 } else { 272.0 };
             let search_left = tx;
-            let search_right = (rect.right() - right_reserve).max(search_left + 84.0);
-            let avail_sw = search_right - search_left;
+            let avail_sw = (rect.right() - right_reserve) - search_left;
             if avail_sw >= 84.0 {
                 let sw = avail_sw.min(340.0);
                 let sr = Rect::from_min_size(pos2(search_left, cy - 17.0), vec2(sw, 34.0));
@@ -1639,7 +1830,7 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
 
             if !compact {
                 // Shuffle button
-                let shuf_r = Rect::from_center_size(pos2(rect.right() - 180.0, cy), vec2(84.0, 32.0));
+                let shuf_r = Rect::from_center_size(pos2(rect.right() - 220.0, cy), vec2(84.0, 32.0));
                 let shuf_resp = ui.interact(shuf_r, Id::new("cl_d_shuf"), Sense::click());
                 shuf_resp.widget_info(|| {
                     WidgetInfo::labeled(WidgetType::Button, true, "Zufallswiedergabe starten")
@@ -1690,7 +1881,9 @@ fn render_classic_desktop(app: &mut NativeMusicPlayerApp, ctx: &egui::Context, p
                 vspace(ui, 10.0);
                 render_inline_error_banner(app, ui, p, w);
 
-                if app.nav_tab == DesktopNavTab::Transfer {
+                if app.nav_tab == DesktopNavTab::Downloads {
+                    offline_ui::render_downloads_workspace(app, ui, ctx, p, w);
+                } else if app.nav_tab == DesktopNavTab::Transfer {
                     transfer_ui::render_transfer_workbench(app, ui, ctx, p, w);
                 } else if app.nav_tab == DesktopNavTab::Search && !app.search_query.trim().is_empty() {
                     render_desktop_search_view(app, ui, ctx, p, w);
@@ -4208,6 +4401,7 @@ fn render_settings_modal(
 ) {
     let mut open = app.settings_modal_open;
     let mut open_transfer = false;
+    let mut force_quit_clicked = false;
     show_foreground_modal(
         ctx,
         p,
@@ -4451,6 +4645,43 @@ fn render_settings_modal(
                         app.set_reduced_motion(!app.reduced_motion);
                     }
 
+                    // 3b. Background Playback & Explicit Quit
+                    vspace(ui, 18.0);
+                    ui.label(
+                        egui::RichText::new("Hintergrundwiedergabe & Fenster")
+                            .font(font_semibold(14.5))
+                            .color(p.text_primary),
+                    );
+                    vspace(ui, 8.0);
+                    if filter_chip(
+                        ui,
+                        if app.close_to_background {
+                            "Keep playing in background when closing window (Local / Radio / Self-Hosted): Ein"
+                        } else {
+                            "Keep playing in background when closing window (Local / Radio / Self-Hosted): Aus"
+                        },
+                        app.close_to_background,
+                        ChipStyle::OutlinedSurface,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        app.set_close_to_background(!app.close_to_background);
+                    }
+                    vspace(ui, 8.0);
+                    if small_pill_button(
+                        ui,
+                        "Quit ZeroLog Music (Ctrl+Q)",
+                        p.danger_bg,
+                        p.text_primary,
+                        Some(Stroke::new(1.0_f32, p.danger)),
+                        p.focus_ring,
+                    )
+                    .clicked()
+                    {
+                        force_quit_clicked = true;
+                    }
+
                     // 4. Local Music Folder + Scan
                     vspace(ui, 18.0);
                     ui.label(
@@ -4537,7 +4768,7 @@ fn render_settings_modal(
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "Build-Edition: {} · Tastenkürzel: Leertaste (Play/Pause), Q (Queue), Ctrl+F oder / (Suche), Ctrl+Shift+T (Import & Export), Ctrl+1/2/3 & Alt+1/2/3 (Layout), Ctrl+, (Einstellungen), Esc (Schliessen)",
+                                "Build-Edition: {} · Tastenkürzel: Leertaste (Play/Pause), Q (Queue), Ctrl+F oder / (Suche), Ctrl+Shift+T (Import & Export), Ctrl+1/2/3 & Alt+1/2/3 (Layout), Ctrl+, (Einstellungen), Ctrl+Q (Beenden), Esc (Schliessen)",
                                 current_edition_name()
                             ))
                             .font(font_regular(11.5))
@@ -4552,6 +4783,10 @@ fn render_settings_modal(
     app.settings_modal_open = open;
     if open_transfer {
         app.open_transfer_workbench();
+    }
+    if force_quit_clicked {
+        app.settings_modal_open = false;
+        app.request_force_quit(ctx);
     }
 }
 

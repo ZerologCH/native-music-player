@@ -576,6 +576,13 @@ mod android_bridge {
         });
     }
 
+    pub fn yt_prewarm_player() {
+        with_activity(|env, act| {
+            let _ = env.call_method(act, "ytPrewarmPlayerInstance", "()V", &[]);
+            Some(())
+        });
+    }
+
     pub fn yt_play_video(video_id: &str) {
         with_activity(|env, act| {
             let jid = env.new_string(video_id).ok()?;
@@ -662,6 +669,126 @@ mod android_bridge {
             Some(())
         });
     }
+
+    pub fn sync_media_background_service(active: bool, title: &str, artist: &str, playing: bool) {
+        with_activity(|env, act| {
+            let jtitle = env.new_string(title).ok()?;
+            let jartist = env.new_string(artist).ok()?;
+            let _ = env.call_method(
+                act,
+                "syncMediaBackgroundServiceInstance",
+                "(ZLjava/lang/String;Ljava/lang/String;Z)V",
+                &[
+                    jni::objects::JValue::Bool(if active { 1 } else { 0 }),
+                    jni::objects::JValue::Object(&jtitle),
+                    jni::objects::JValue::Object(&jartist),
+                    jni::objects::JValue::Bool(if playing { 1 } else { 0 }),
+                ],
+            );
+            Some(())
+        });
+    }
+
+    pub fn poll_media_command() -> Option<String> {
+        with_activity(|env, act| {
+            let obj = env
+                .call_method(
+                    act,
+                    "pollMediaCommandInstance",
+                    "()Ljava/lang/String;",
+                    &[],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            if obj.is_null() {
+                return None;
+            }
+            let jstr = jni::objects::JString::from(obj);
+            let s: String = env.get_string(&jstr).ok()?.into();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+    }
+
+    pub struct BgAudioControl {
+        pub audio_tx: std::sync::mpsc::Sender<crate::AudioCmd>,
+        pub telemetry: std::sync::Arc<parking_lot::Mutex<crate::AudioTelemetry>>,
+        pub stream_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        pub bg_allowed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        pub bg_stop_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        pub repaint_ctx: std::sync::Arc<parking_lot::Mutex<Option<eframe::egui::Context>>>,
+    }
+
+    static BG_AUDIO_CTL: Mutex<Option<BgAudioControl>> = Mutex::new(None);
+
+    pub fn register_bg_audio_control(ctl: BgAudioControl) {
+        *BG_AUDIO_CTL.lock() = Some(ctl);
+    }
+
+    pub fn clear_bg_audio_control() {
+        *BG_AUDIO_CTL.lock() = None;
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_ch_zerolog_musicplayer_MainActivity_nativeDispatchMediaCommand(
+        mut env: jni::JNIEnv<'_>,
+        _class: jni::objects::JClass<'_>,
+        cmd: jni::objects::JString<'_>,
+    ) -> jni::sys::jint {
+        const MEDIA_CMD_QUEUED: jni::sys::jint = -1;
+        const MEDIA_CMD_PAUSED: jni::sys::jint = 0;
+        const MEDIA_CMD_PLAYING: jni::sys::jint = 1;
+        const MEDIA_CMD_STOPPED: jni::sys::jint = 2;
+
+        let Ok(cmd_str) = env.get_string(&cmd) else {
+            return MEDIA_CMD_QUEUED;
+        };
+        let cmd_s: String = cmd_str.into();
+        let guard = BG_AUDIO_CTL.lock();
+        let Some(ctl) = guard.as_ref() else {
+            return MEDIA_CMD_QUEUED;
+        };
+        // HARD COMPLIANCE GUARD: Background media notification controls ONLY drive Local/Radio/Self-Hosted audio!
+        if !ctl.bg_allowed.load(std::sync::atomic::Ordering::Acquire) {
+            return MEDIA_CMD_STOPPED;
+        }
+        let outcome = match cmd_s.as_str() {
+            "play" => {
+                let _ = ctl.audio_tx.send(crate::AudioCmd::SetPlaying(true));
+                MEDIA_CMD_PLAYING
+            }
+            "pause" => {
+                let _ = ctl.audio_tx.send(crate::AudioCmd::SetPlaying(false));
+                MEDIA_CMD_PAUSED
+            }
+            "play_pause" => {
+                let next_playing = !ctl.telemetry.lock().playing;
+                let _ = ctl.audio_tx.send(crate::AudioCmd::SetPlaying(next_playing));
+                if next_playing {
+                    MEDIA_CMD_PLAYING
+                } else {
+                    MEDIA_CMD_PAUSED
+                }
+            }
+            "stop" => {
+                ctl.stream_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = ctl.audio_tx.send(crate::AudioCmd::Stop);
+                ctl.bg_stop_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+                MEDIA_CMD_STOPPED
+            }
+            _ => MEDIA_CMD_QUEUED,
+        };
+        if let Some(ctx) = ctl.repaint_ctx.lock().as_ref() {
+            ctx.request_repaint();
+        }
+        outcome
+    }
 }
 
 fn jni_get_display_metrics() -> (SafeInsets, f32, f32) {
@@ -737,6 +864,11 @@ fn scan_mediastore() {
     android_bridge::scan_mediastore();
 }
 
+fn yt_prewarm_player() {
+    #[cfg(target_os = "android")]
+    android_bridge::yt_prewarm_player();
+}
+
 fn yt_play_video(video_id: &str) {
     #[cfg(target_os = "android")]
     android_bridge::yt_play_video(video_id);
@@ -779,6 +911,24 @@ fn yt_set_video_box(visible: bool, left: i32, top: i32, w: i32, h: i32) {
     android_bridge::yt_set_video_box(visible, left, top, w, h);
     #[cfg(not(target_os = "android"))]
     let _ = (visible, left, top, w, h);
+}
+
+fn sync_media_background_service(active: bool, title: &str, artist: &str, playing: bool) {
+    #[cfg(target_os = "android")]
+    android_bridge::sync_media_background_service(active, title, artist, playing);
+    #[cfg(not(target_os = "android"))]
+    let _ = (active, title, artist, playing);
+}
+
+fn poll_media_command() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::poll_media_command()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
 }
 
 // ============================================================================
@@ -864,7 +1014,7 @@ enum AudioMode {
     LiveStream,
 }
 
-enum AudioCmd {
+pub(crate) enum AudioCmd {
     LoadFile {
         path: PathBuf,
         policy: PlaybackPolicyContext,
@@ -890,10 +1040,10 @@ enum AudioCmd {
     },
 }
 
-struct AudioTelemetry {
-    playing: bool,
-    position_ms: u64,
-    duration_ms: u64,
+pub(crate) struct AudioTelemetry {
+    pub(crate) playing: bool,
+    pub(crate) position_ms: u64,
+    pub(crate) duration_ms: u64,
 }
 
 fn decode_stream_chunk(bytes: Vec<u8>) -> Option<(AudioFormat, Vec<f32>)> {
@@ -1224,13 +1374,24 @@ pub struct MobileMusicApp {
     local_provider: Arc<LocalProvider>,
     pending_oauth: Option<PendingOAuth>,
     mediastore_mtime: u64,
+    // Android foreground MediaPlaybackService state (Local / Radio / Self-Hosted ONLY; NEVER YouTube)
+    bg_service_active_intent: bool,
+    last_bg_service_state: (bool, String, String, bool),
+    bg_allowed_flag: Arc<AtomicBool>,
+    bg_stop_requested: Arc<AtomicBool>,
+    bg_repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    yt_prewarm_triggered: bool,
 }
 
 impl Drop for MobileMusicApp {
     fn drop(&mut self) {
+        self.bg_allowed_flag.store(false, Ordering::Release);
         self.audio_stop.store(true, Ordering::Relaxed);
         self.stream_gen.fetch_add(1, Ordering::Relaxed);
         let _ = self.audio_tx.send(AudioCmd::Stop);
+        sync_media_background_service(false, "", "", false);
+        #[cfg(target_os = "android")]
+        android_bridge::clear_bg_audio_control();
         yt_stop();
     }
 }
@@ -1289,6 +1450,21 @@ impl MobileMusicApp {
         } else {
             ConnectionState::Disconnected
         };
+
+        let stream_gen = Arc::new(AtomicU64::new(0));
+        let bg_allowed_flag = Arc::new(AtomicBool::new(true));
+        let bg_stop_requested = Arc::new(AtomicBool::new(false));
+        let bg_repaint_ctx = Arc::new(Mutex::new(None));
+
+        #[cfg(target_os = "android")]
+        android_bridge::register_bg_audio_control(android_bridge::BgAudioControl {
+            audio_tx: audio_tx.clone(),
+            telemetry: Arc::clone(&telemetry),
+            stream_gen: Arc::clone(&stream_gen),
+            bg_allowed: Arc::clone(&bg_allowed_flag),
+            bg_stop_requested: Arc::clone(&bg_stop_requested),
+            repaint_ctx: Arc::clone(&bg_repaint_ctx),
+        });
 
         let mut app = Self {
             layout: prefs.layout,
@@ -1369,7 +1545,7 @@ impl MobileMusicApp {
             audio_tx,
             telemetry,
             audio_stop,
-            stream_gen: Arc::new(AtomicU64::new(0)),
+            stream_gen,
             async_tx,
             async_rx,
             data_dir,
@@ -1377,6 +1553,12 @@ impl MobileMusicApp {
             local_provider,
             pending_oauth: None,
             mediastore_mtime: 0,
+            bg_service_active_intent: false,
+            last_bg_service_state: (false, String::new(), String::new(), false),
+            bg_allowed_flag,
+            bg_stop_requested,
+            bg_repaint_ctx,
+            yt_prewarm_triggered: false,
         };
 
         app.poll_java_bridge_files();
@@ -1481,6 +1663,122 @@ impl MobileMusicApp {
             self.search_query.clear();
             self.cached_search_indices.clear();
             self.persist_prefs();
+            if ws == ActiveWorkspace::YouTube {
+                self.maybe_prewarm_youtube_player();
+            }
+        }
+    }
+
+    /// Lazily prewarms the official YouTube IFrame shell ONLY when the user enters the YouTube tab.
+    /// Zero cold-start overhead on local startup; strictly silent (`autoplay:0`, hidden host).
+    pub fn maybe_prewarm_youtube_player(&mut self) {
+        if !self.yt_prewarm_triggered {
+            self.yt_prewarm_triggered = true;
+            yt_prewarm_player();
+        }
+    }
+
+    /// Computes the authoritative `(active, title, artist, playing)` state for Android's
+    /// foreground `MediaPlaybackService`.
+    ///
+    /// HARD COMPLIANCE GUARD: NEVER active when `PlaybackDomain::YouTube` (or `Spotify`) is active!
+    pub fn compute_background_service_state(
+        &self,
+        playing_override: Option<bool>,
+    ) -> (bool, String, String, bool) {
+        if !self.active_domain.allows_background_audio() {
+            return (false, String::new(), String::new(), false);
+        }
+        let playing = playing_override.unwrap_or_else(|| self.playback_progress().0);
+        let active = self.bg_service_active_intent && self.active_title.is_some();
+        if !active {
+            return (false, String::new(), String::new(), false);
+        }
+        (
+            true,
+            self.active_title.clone().unwrap_or_default(),
+            self.active_subtitle.clone().unwrap_or_default(),
+            playing,
+        )
+    }
+
+    fn sync_background_media_service_with(&mut self, playing_override: Option<bool>) {
+        let allowed = self.active_domain.allows_background_audio();
+        self.bg_allowed_flag.store(allowed, Ordering::Release);
+        let next = self.compute_background_service_state(playing_override);
+        if next != self.last_bg_service_state {
+            self.last_bg_service_state = next.clone();
+            sync_media_background_service(next.0, &next.1, &next.2, next.3);
+        }
+    }
+
+    pub fn sync_background_media_service(&mut self) {
+        self.sync_background_media_service_with(None);
+    }
+
+    /// Applies a media notification / MediaSession command (`play`, `pause`, `play_pause`,
+    /// `next`, `prev`, `stop`). Strictly blocked when active playback is YouTube/Spotify.
+    pub fn apply_media_command(&mut self, cmd: &str) {
+        if cmd == "stop" {
+            self.stream_gen.fetch_add(1, Ordering::Relaxed);
+            let _ = self.audio_tx.send(AudioCmd::Stop);
+            self.bg_service_active_intent = false;
+            if self.active_domain.allows_background_audio() {
+                self.active_title = None;
+                self.active_subtitle = None;
+                self.active_artwork_uri = None;
+                self.active_external_url = None;
+                self.active_track_id = None;
+            }
+            self.sync_background_media_service_with(Some(false));
+            return;
+        }
+        // HARD COMPLIANCE GUARD: Background media notification controls ONLY drive Local/Radio/Self-Hosted.
+        if !self.active_domain.allows_background_audio() {
+            self.bg_service_active_intent = false;
+            self.sync_background_media_service_with(Some(false));
+            return;
+        }
+        match cmd {
+            "play" => {
+                let _ = self.audio_tx.send(AudioCmd::SetPlaying(true));
+                self.bg_service_active_intent = self.active_title.is_some();
+                self.sync_background_media_service_with(Some(true));
+            }
+            "pause" => {
+                let _ = self.audio_tx.send(AudioCmd::SetPlaying(false));
+                self.sync_background_media_service_with(Some(false));
+            }
+            "play_pause" => {
+                self.toggle_play_pause();
+            }
+            "next" => {
+                self.next_track();
+            }
+            "prev" => {
+                self.prev_track();
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_media_commands(&mut self) {
+        if self.bg_stop_requested.swap(false, Ordering::AcqRel) {
+            self.bg_service_active_intent = false;
+            if self.active_domain.allows_background_audio() {
+                self.active_title = None;
+                self.active_subtitle = None;
+                self.active_artwork_uri = None;
+                self.active_external_url = None;
+                self.active_track_id = None;
+            }
+            self.sync_background_media_service_with(Some(false));
+        }
+        for _ in 0..8 {
+            let Some(cmd) = poll_media_command() else {
+                break;
+            };
+            self.apply_media_command(&cmd);
         }
     }
 
@@ -1670,6 +1968,7 @@ impl MobileMusicApp {
                 }
                 delete_secure_token(SECURE_KEY_YOUTUBE_TOKEN);
                 clear_provider_cookies();
+                self.yt_prewarm_triggered = false;
                 self.catalog_version = self.catalog_version.saturating_add(1);
             }
             ProviderId::Spotify => {
@@ -2387,6 +2686,12 @@ impl MobileMusicApp {
 
         match domain {
             PlaybackDomain::YouTube => {
+                // HARD COMPLIANCE GUARD: Explicitly stop MediaPlaybackService BEFORE YouTube playback!
+                self.bg_service_active_intent = false;
+                self.bg_allowed_flag.store(false, Ordering::Release);
+                self.last_bg_service_state = (false, String::new(), String::new(), false);
+                sync_media_background_service(false, "", "", false);
+
                 self.stream_gen.fetch_add(1, Ordering::Relaxed);
                 let _ = self.audio_tx.send(AudioCmd::Stop);
                 let vid = track.id.opaque_id.clone();
@@ -2399,6 +2704,9 @@ impl MobileMusicApp {
                 yt_play_video(&vid);
             }
             PlaybackDomain::Spotify => {
+                self.bg_service_active_intent = false;
+                self.bg_allowed_flag.store(false, Ordering::Release);
+                self.sync_background_media_service_with(Some(false));
                 yt_stop();
                 self.active_yt_video_id = None;
                 self.stream_gen.fetch_add(1, Ordering::Relaxed);
@@ -2461,6 +2769,8 @@ impl MobileMusicApp {
                     eq_enabled: self.eq_enabled,
                     eq_gains: self.eq_gains_db,
                 });
+                self.bg_service_active_intent = true;
+                self.sync_background_media_service_with(Some(true));
             }
         }
     }
@@ -2493,6 +2803,8 @@ impl MobileMusicApp {
             eq_enabled: self.eq_enabled,
             eq_gains: self.eq_gains_db,
         });
+        self.bg_service_active_intent = true;
+        self.sync_background_media_service_with(Some(true));
 
         let Some(rt) = &self.rt else {
             return;
@@ -2587,6 +2899,10 @@ impl MobileMusicApp {
         }
         let now_playing = !self.telemetry.lock().playing;
         let _ = self.audio_tx.send(AudioCmd::SetPlaying(now_playing));
+        if now_playing && self.active_title.is_some() {
+            self.bg_service_active_intent = true;
+        }
+        self.sync_background_media_service_with(Some(now_playing));
     }
 
     pub fn seek_to_ms(&mut self, pos_ms: u64) {
@@ -2836,6 +3152,7 @@ impl MobileMusicApp {
                             self.youtube_token = Some(access_token);
                             self.youtube_state = ConnectionState::Connected;
                             self.workspace = ActiveWorkspace::YouTube;
+                            self.maybe_prewarm_youtube_player();
                             self.sync_youtube_library();
                         }
                         _ => {}
@@ -2939,6 +3256,7 @@ impl MobileMusicApp {
     pub fn render_ui(&mut self, ctx: &egui::Context) {
         if self.repaint_ctx.is_none() {
             self.repaint_ctx = Some(ctx.clone());
+            *self.bg_repaint_ctx.lock() = Some(ctx.clone());
         }
         if !self.fonts_installed {
             install_mobile_fonts(ctx);
@@ -2953,6 +3271,8 @@ impl MobileMusicApp {
         }
 
         self.poll_async_events();
+        self.drain_media_commands();
+        self.sync_background_media_service();
         if self.last_bridge_poll.elapsed() >= Duration::from_millis(350) {
             self.last_bridge_poll = Instant::now();
             self.poll_java_bridge_files();
@@ -3727,5 +4047,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn background_media_service_and_lazy_youtube_prewarm_enforce_compliance() {
+        let mut app = MobileMusicApp::new(None);
+        // Zero cold-start overhead on local startup: YouTube prewarm MUST NOT run until YouTube tab is entered!
+        assert!(!app.yt_prewarm_triggered);
+        assert_eq!(
+            app.compute_background_service_state(None),
+            (false, String::new(), String::new(), false)
+        );
+
+        // Local playback enables foreground MediaPlaybackService
+        let local = sample_track(ProviderId::Local, "/music/alpine.flac", "Alpine Echo");
+        app.play_track_isolated(local.clone(), vec![local]);
+        assert_eq!(
+            app.compute_background_service_state(Some(true)),
+            (
+                true,
+                "Alpine Echo".to_string(),
+                "Artist".to_string(),
+                true
+            )
+        );
+        // Pausing keeps notification state updated to paused
+        app.apply_media_command("pause");
+        assert_eq!(
+            app.compute_background_service_state(Some(false)),
+            (
+                true,
+                "Alpine Echo".to_string(),
+                "Artist".to_string(),
+                false
+            )
+        );
+        // Stopping tears down foreground MediaPlaybackService
+        app.apply_media_command("stop");
+        assert_eq!(
+            app.compute_background_service_state(None),
+            (false, String::new(), String::new(), false)
+        );
+
+        // Radio playback enables foreground MediaPlaybackService
+        app.play_radio_station_at(0);
+        let radio_state = app.compute_background_service_state(Some(true));
+        assert!(radio_state.0);
+        assert!(radio_state.3);
+
+        // Entering YouTube tab lazily prewarms official IFrame shell
+        app.switch_workspace(ActiveWorkspace::YouTube);
+        assert!(app.yt_prewarm_triggered);
+
+        // HARD COMPLIANCE GUARD: Starting YouTube playback MUST immediately disable MediaPlaybackService!
+        let yt = sample_track(ProviderId::YouTubeMusic, "dQw4w9WgXcQ", "YT Video");
+        app.play_track_isolated(yt.clone(), vec![yt]);
+        assert_eq!(
+            app.compute_background_service_state(Some(true)),
+            (false, String::new(), String::new(), false)
+        );
+        assert!(!app.bg_allowed_flag.load(Ordering::Acquire));
+        // Media notification controls MUST NEVER reactivate background service for YouTube
+        app.apply_media_command("play");
+        assert_eq!(
+            app.compute_background_service_state(Some(true)),
+            (false, String::new(), String::new(), false)
+        );
     }
 }

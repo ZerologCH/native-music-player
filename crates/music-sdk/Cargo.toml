@@ -10,6 +10,7 @@ homepage = "https://zerolog.ch/music-player/"
 description = "Provider-neutral MIT-licensed native desktop music SDK facade for ZeroLog Music."
 
 [dependencies]
+music-offline = { path = "../music-offline", default-features = false, features = ["edition-core"] }
 music-power = { path = "../music-power" }
 nmp-audio = { path = "../audio" }
 nmp-core = { path = "../core" }
