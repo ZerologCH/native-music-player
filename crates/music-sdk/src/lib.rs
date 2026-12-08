@@ -6,6 +6,7 @@
 //! - [`nmp_gpu`] — iGPU-preferred `wgpu` adapter selection, bounded texture LRU cache, render-on-demand
 //! - [`nmp_storage`] — local SQLite library, settings, session restore, cover cache
 //! - [`music_power`] — adaptive performance profiles, 1 GiB RAM budgets, pressure monitor, local perf HUD
+//! - [`music_offline`] — provider-independent encrypted local/synthetic offline vault, 13-state entitlement lifecycle, and bounded scheduler (`edition-core` only)
 //!
 //! **Zero commercial provider SDKs, OAuth/credential stores, client secrets, tokens, or
 //! network clients** are imported or re-exported by this crate.
@@ -13,6 +14,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Re-exported provider-independent local/synthetic offline vault, lifecycle, and bounded scheduler (`edition-core` only).
+pub use music_offline;
 /// Re-exported adaptive performance profiles, 1 GiB budgets, memory pressure monitor, and local HUD.
 pub use music_power;
 /// Re-exported native audio decoding, lock-free SPSC ring buffer, 10-band EQ, and output backends.
@@ -114,6 +117,7 @@ mod tests {
             .expect("[dependencies] section present");
 
         let allowed_crates = [
+            "music-offline",
             "music-power",
             "nmp-audio",
             "nmp-core",
@@ -123,6 +127,15 @@ mod tests {
             "serde_json",
             "thiserror",
         ];
+
+        assert!(
+            deps_section.contains("music-offline")
+                && deps_section.contains("edition-core")
+                && !deps_section.contains("edition-spotify")
+                && !deps_section.contains("edition-youtube")
+                && !deps_section.contains("edition-multi"),
+            "music-sdk must depend on music-offline strictly with `edition-core`"
+        );
 
         for line in deps_section.lines() {
             let trimmed = line.trim();

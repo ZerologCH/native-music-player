@@ -13,6 +13,7 @@ members = [
     "crates/ui",
     "crates/test-support",
     "crates/music-power",
+    "crates/music-offline",
     "crates/music-sdk",
     "crates/transfer-core",
     "crates/transfer-formats",
@@ -42,6 +43,7 @@ nmp-providers = { path = "crates/providers", default-features = false }
 nmp-ui = { path = "crates/ui" }
 nmp-test-support = { path = "crates/test-support" }
 music-power = { path = "crates/music-power" }
+music-offline = { path = "crates/music-offline", default-features = false }
 music-sdk = { path = "crates/music-sdk" }
 transfer-core = { path = "crates/transfer-core" }
 transfer-formats = { path = "crates/transfer-formats" }

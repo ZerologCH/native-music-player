@@ -1,0 +1,48 @@
+[package]
+name = "music-offline"
+version = "0.2.1"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["ZeroLog Public Good <info@zerolog.ch>"]
+repository = "https://github.com/ZerologCH/native-music-player"
+homepage = "https://zerolog.ch/music-player/"
+description = "Provider-independent offline playback lifecycle, authenticated AES-256-GCM streaming vault, transactional account-scoped manifest, and bounded power-aware scheduler for ZeroLog Music."
+
+[features]
+# Default core edition: local/synthetic fixtures only; zero commercial provider adapter symbols compiled.
+default = ["edition-core"]
+# Local and owner-authorised synthetic fixture runtime only.
+edition-core = []
+# Isolated YouTube Music proposal build: compiles YouTubeApprovedPartnerAdapter (strict fail-closed).
+# Contains zero Spotify adapter symbols and cannot be combined with edition-spotify-proposal.
+edition-youtube-proposal = []
+# Isolated Spotify proposal build: compiles SpotifyApprovedOfflineAdapter (strict fail-closed).
+# Contains zero YouTube adapter symbols and cannot be combined with edition-youtube-proposal.
+edition-spotify-proposal = []
+# Test and compliance audit build only: compiles both provider adapters in strict fail-closed posture.
+edition-multi-gated = []
+
+[dependencies]
+music-power = { path = "../music-power" }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "getrandom", "zeroize"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.2"
+hex = "0.4"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.43", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", default-features = false, features = ["fs", "std"] }
+
+[dev-dependencies]
+tempfile = "3.15"
+tokio = { version = "1.43", default-features = false, features = ["test-util"] }
