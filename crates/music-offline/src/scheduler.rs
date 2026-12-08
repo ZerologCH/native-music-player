@@ -33,7 +33,9 @@ use crate::manifest::{
     CrashRecoveryReport, ManifestEntry, ManifestPage, OfflineManifestStore,
 };
 use crate::provider::OfflineProvider;
-use crate::redaction::{redact_path, DiagnosticSummary};
+#[cfg(unix)]
+use crate::redaction::redact_path;
+use crate::redaction::DiagnosticSummary;
 use crate::vault::{EncryptedVault, KeyScope, VaultDecryptReader, MAX_CHUNK_SIZE};
 use crate::ActiveEdition;
 

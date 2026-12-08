@@ -754,7 +754,7 @@
         "docs/offline/PROVIDER_CAPABILITIES.md",
         "docs/offline/RELEASE_GATES.md"
       ],
-      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry queued pending Gate G7/O5-S.",
+      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry SENT 2026-12-08T12:27:13Z (Message-ID <c2ad4aa0-b0db-cff7-8418-8fb2f6ee3947@zerolog.ch>); Gate O5-S / G4 remains strictly PROVIDER APPROVAL REQUIRED (BLOCKED).",
       "owner": "Gian-Luca Luongo (ZeroLog) + Spotify AB",
       "status": "BLOCKED",
       "review_date": "2026-12-08"
@@ -792,7 +792,7 @@
         "docs/offline/PROVIDER_CAPABILITIES.md",
         "docs/offline/RELEASE_GATES.md"
       ],
-      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry queued pending Gate G7/O5-Y.",
+      "evidence": "Strictly fail-closed (ApprovalRequired). Env vars, flags, or user keys cannot enable route. Consolidated inquiry SENT 2026-12-08T12:27:12Z (Message-ID <a6b5843e-2b21-05c5-48dc-4955eadccf65@zerolog.ch>); Gate O5-Y / G4 remains strictly PROVIDER APPROVAL REQUIRED (BLOCKED).",
       "owner": "Gian-Luca Luongo (ZeroLog) + Google LLC / YouTube",
       "status": "BLOCKED",
       "review_date": "2026-12-08"
