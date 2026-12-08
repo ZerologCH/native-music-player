@@ -244,45 +244,77 @@ export function DownloadsSection() {
                 <div
                   style={{
                     display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
+                    flexDirection: 'column',
                     gap: 'var(--s2)',
                     marginTop: 'var(--s1)',
                   }}
                 >
-                  <a
-                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-windows-x64.exe"
-                    className="btn-primary"
-                    rel="noopener noreferrer"
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 'var(--s2)',
+                    }}
                   >
-                    <Download size={14} aria-hidden="true" />
-                    <span>
-                      {lang === 'de'
-                        ? 'Windows x64 (.exe) laden — v0.1.1'
-                        : 'Download Windows x64 (.exe) — v0.1.1'}
-                    </span>
-                  </a>
-                  <a
-                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-android-arm64.apk"
-                    className="btn-secondary"
-                    rel="noopener noreferrer"
+                    <a
+                      href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-windows-x64.exe"
+                      className="btn-primary"
+                      rel="noopener noreferrer"
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>
+                        {lang === 'de'
+                          ? 'Windows x64 (.exe) laden — v0.1.1'
+                          : 'Download Windows x64 (.exe) — v0.1.1'}
+                      </span>
+                    </a>
+                    <a
+                      href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/native-music-player-v0.1.1-android-arm64.apk"
+                      className="btn-secondary"
+                      rel="noopener noreferrer"
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>
+                        {lang === 'de'
+                          ? 'Android arm64 (.apk) — v0.1.1'
+                          : 'Download Android arm64 (.apk) — v0.1.1'}
+                      </span>
+                    </a>
+                    <a
+                      href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/SHA256SUMS.txt"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn-secondary"
+                    >
+                      <span>SHA256SUMS</span>
+                      <ExternalLink size={12} aria-hidden="true" />
+                    </a>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '11px',
+                      fontFamily: 'var(--font-mono)',
+                      color: 'var(--ink-2)',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '8px',
+                      padding: '8px 10px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '4px',
+                      overflowWrap: 'anywhere',
+                    }}
                   >
-                    <Download size={14} aria-hidden="true" />
-                    <span>
-                      {lang === 'de'
-                        ? 'Android arm64 (.apk) — v0.1.1'
-                        : 'Download Android arm64 (.apk) — v0.1.1'}
-                    </span>
-                  </a>
-                  <a
-                    href="https://github.com/ZerologCH/native-music-player/releases/download/v0.1.1/SHA256SUMS.txt"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn-secondary"
-                  >
-                    <span>SHA256SUMS</span>
-                    <ExternalLink size={12} aria-hidden="true" />
-                  </a>
+                    <div>
+                      <strong style={{ color: 'var(--ink)' }}>SHA-256 (.exe):</strong>{' '}
+                      <code>7fa94e17fe5221535056023276a2897a92e83bc10df3d529281fbdc8f00c31bb</code>
+                    </div>
+                    <div>
+                      <strong style={{ color: 'var(--ink)' }}>SHA-256 (.apk):</strong>{' '}
+                      <code>1520449095ddb51348257b49272498036dc76ef95ec2dd41d71e2b691a16520f</code>
+                    </div>
+                  </div>
                 </div>
               ) : null}
               <p
