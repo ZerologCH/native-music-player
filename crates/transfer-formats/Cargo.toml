@@ -1,0 +1,25 @@
+[package]
+name = "transfer-formats"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["ZeroLog Public Good <info@zerolog.ch>"]
+repository = "https://github.com/ZerologCH/native-music-player"
+description = "Streaming JSON, RFC 4180 CSV, M3U/M3U8, Google Takeout parsers/writers, atomic file writer, and vetted AES-256-GCM export encryption for ZeroLog Music Import & Export."
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1.1"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+transfer-core = { path = "../transfer-core" }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.15"

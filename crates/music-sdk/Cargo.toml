@@ -1,0 +1,20 @@
+[package]
+name = "music-sdk"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["ZeroLog Public Good <info@zerolog.ch>"]
+repository = "https://github.com/ZerologCH/native-music-player"
+homepage = "https://zerolog.ch/music-player/"
+description = "Provider-neutral MIT-licensed native desktop music SDK facade for ZeroLog Music."
+
+[dependencies]
+music-power = { path = "../music-power" }
+nmp-audio = { path = "../audio" }
+nmp-core = { path = "../core" }
+nmp-gpu = { path = "../gpu" }
+nmp-storage = { path = "../storage" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
