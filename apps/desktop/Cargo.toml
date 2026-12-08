@@ -14,10 +14,38 @@ name = "native-music-player"
 path = "src/main.rs"
 
 [features]
-default = ["multi-service", "os-keyring"]
+# Default workspace profile: Local + Radio + gated commercial UI.
+# Spotify live Web API / Connect remains disabled unless `spotify-approved-combined`
+# (or the isolated `edition-spotify-proposal` build) is explicitly enabled.
+default = ["edition-multi-gated", "os-keyring"]
+
+# --- 4 Auditable Edition Profiles ---
+# 1. Core Edition: Local files (+ optional synthetic-mock) ONLY.
+#    ZERO Spotify, ZERO YouTube, ZERO loopback bridge compiled.
+edition-core = []
+# 2. YouTube Proposal Edition: Local + official YouTube Data API v3 + visible IFrame Player ONLY.
+#    ZERO Spotify code or strings compiled (including in nmp-providers).
+edition-youtube-proposal = ["provider-youtube", "nmp-providers/youtube-standalone"]
+# 3. Spotify Proposal Edition: Local + official Spotify Web API v1 / Connect ONLY.
+#    ZERO YouTube / IFrame / Edge code or strings compiled (including in nmp-providers).
+edition-spotify-proposal = ["provider-spotify-live", "nmp-providers/spotify-standalone"]
+# 4. Multi-Gated Edition (default): Local + Radio + gated commercial UI;
+#    Spotify shows truthful "Approval Pending / Open in Spotify" handoff unless
+#    `spotify-approved-combined` written approval is explicitly enabled.
+edition-multi-gated = ["multi-service", "provider-youtube", "provider-spotify-gated"]
+
+# --- Granular Capability & Benchmark Features ---
+provider-youtube = ["nmp-providers/provider-youtube"]
+provider-spotify-gated = []
+provider-spotify-live = ["nmp-providers/provider-spotify"]
+transfer-cloud = ["dep:transfer-spotify", "dep:transfer-youtube"]
+synthetic-mock = []
+bench-fixtures = ["dep:nmp-test-support"]
+
+# --- Backwards-Compatible Workspace Flags ---
 multi-service = ["nmp-providers/multi-service"]
-spotify-standalone = ["nmp-providers/spotify-standalone"]
-spotify-approved-combined = ["nmp-providers/spotify-approved-combined"]
+spotify-standalone = ["edition-spotify-proposal"]
+spotify-approved-combined = ["nmp-providers/spotify-approved-combined", "provider-spotify-live"]
 cpal-output = ["nmp-audio/cpal-output"]
 os-keyring = ["nmp-auth/os-keyring"]
 
@@ -30,7 +58,13 @@ nmp-auth = { workspace = true }
 nmp-platform = { workspace = true }
 nmp-providers = { workspace = true, default-features = false }
 nmp-ui = { workspace = true }
-nmp-test-support = { workspace = true }
+nmp-test-support = { workspace = true, optional = true }
+music-power = { workspace = true }
+transfer-core = { workspace = true }
+transfer-formats = { workspace = true }
+transfer-provider-api = { workspace = true }
+transfer-spotify = { workspace = true, optional = true }
+transfer-youtube = { workspace = true, optional = true }
 
 eframe = { workspace = true }
 egui = { workspace = true }
@@ -42,7 +76,7 @@ reqwest = { workspace = true }
 symphonia = { workspace = true }
 url = { workspace = true }
 walkdir = { workspace = true }
-webbrowser = "1.0"
+webbrowser = { version = "1.0", optional = true }
 wgpu = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

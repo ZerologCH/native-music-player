@@ -1,10 +1,14 @@
-//! Authentic Mobile Typography & Provider Visual Tokens (Zero default-egui chrome).
+//! ZeroLog Swiss Console (Concept A) Design System & Accessibility Tokens.
 //!
-//! Embeds multi-weight Figtree (400/500/600/700) + JetBrains Mono (400/500) directly in the binary
-//! and strips all stock egui 1px borders, hover glows, and scrollbars so every screen feels native
-//! at 144 Hz on Android 16 (RedMagic 11 Pro).
+//! - Original WCAG AA/AAA dark, light, and high-contrast palettes with zero third-party
+//!   brand color overlap.
+//! - Multi-weight Figtree (400/500/600/700) + JetBrains Mono (400/500) typography.
+//! - Desktop-native hover states, visible scrollbars, tooltips, 2 dp focus rings,
+//!   and configurable `font_scale` (0.85x–2.00x WCAG 2.2 AA).
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
+};
 use nmp_core::LayoutMode;
 
 const FIGTREE_400: &[u8] = include_bytes!("../../mobile/assets/fonts/Figtree-400.ttf");
@@ -14,7 +18,44 @@ const FIGTREE_700: &[u8] = include_bytes!("../../mobile/assets/fonts/Figtree-700
 const JB_MONO_400: &[u8] = include_bytes!("../../mobile/assets/fonts/JetBrainsMono-400.ttf");
 const JB_MONO_500: &[u8] = include_bytes!("../../mobile/assets/fonts/JetBrainsMono-500.ttf");
 
-/// Named font families for true mobile typographic hierarchy.
+/// Concept A Mode Accents (Zero third-party brand overlap).
+pub const ACCENT_LIBRARY: Color32 = Color32::from_rgb(0x36, 0xD6, 0xB7); // Alpine Mint-Teal
+pub const ACCENT_DISCOVERY: Color32 = Color32::from_rgb(0x6E, 0x9B, 0xFF); // Alpine Cobalt
+pub const ACCENT_CLASSIC: Color32 = Color32::from_rgb(0xE8, 0xA8, 0x49); // Warm Copper-Gold
+
+/// Dark-mode Concept A surface & typography tokens.
+pub const DARK_BG: Color32 = Color32::from_rgb(0x0E, 0x10, 0x14);
+pub const DARK_SURFACE_1: Color32 = Color32::from_rgb(0x15, 0x18, 0x1F);
+pub const DARK_SURFACE_2: Color32 = Color32::from_rgb(0x1C, 0x20, 0x29);
+pub const DARK_SURFACE_3: Color32 = Color32::from_rgb(0x25, 0x2B, 0x37);
+pub const DARK_BORDER: Color32 = Color32::from_rgb(0x2E, 0x35, 0x45);
+pub const DARK_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF5, 0xF8);
+pub const DARK_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB8, 0xC0, 0xCC);
+pub const DARK_TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x97, 0xA8);
+pub const DARK_FOCUS_RING: Color32 = Color32::from_rgb(0x7A, 0xD9, 0xF5);
+
+/// Light-mode Concept A surface & typography tokens.
+pub const LIGHT_BG: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+pub const LIGHT_SURFACE_1: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const LIGHT_SURFACE_2: Color32 = Color32::from_rgb(0xEB, 0xEE, 0xF3);
+pub const LIGHT_SURFACE_3: Color32 = Color32::from_rgb(0xDC, 0xE2, 0xEC);
+pub const LIGHT_BORDER: Color32 = Color32::from_rgb(0xC5, 0xCD, 0xDA);
+pub const LIGHT_TEXT_PRIMARY: Color32 = Color32::from_rgb(0x12, 0x15, 0x1C);
+pub const LIGHT_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x4B, 0x55, 0x65);
+pub const LIGHT_TEXT_MUTED: Color32 = Color32::from_rgb(0x5A, 0x64, 0x75);
+pub const LIGHT_FOCUS_RING: Color32 = Color32::from_rgb(0x00, 0x66, 0x99);
+
+pub const MIN_FONT_SCALE: f32 = 0.85;
+pub const MAX_FONT_SCALE: f32 = 2.00;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Named font families for Swiss Console typographic hierarchy.
 pub fn font_regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
@@ -40,7 +81,7 @@ pub fn font_mono_medium(size: f32) -> FontId {
 }
 
 /// Registers Figtree (400/500/600/700) and JetBrains Mono (400/500) once per `egui::Context`.
-pub fn install_mobile_fonts(ctx: &egui::Context) {
+pub fn install_desktop_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "figtree_400".to_owned(),
@@ -94,120 +135,254 @@ pub fn install_mobile_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Complete authentic mobile palette for each of the 3 Looks.
-#[derive(Copy, Clone, Debug)]
+/// Complete WCAG AA/AAA Concept A palette for the active layout, theme mode, and contrast setting.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LookPalette {
+    pub is_light: bool,
+    pub high_contrast: bool,
     pub bg: Color32,
     pub surface_1: Color32,
     pub surface_2: Color32,
     pub surface_3: Color32,
     pub sheet_bg: Color32,
+    pub border: Color32,
     pub accent: Color32,
+    pub accent_text: Color32,
     pub on_accent: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
+    pub focus_ring: Color32,
     pub nav_bg: Color32,
-    pub mini_bg_default: Color32,
+    pub bar_bg: Color32,
     pub divider: Color32,
+    pub danger: Color32,
+    pub danger_bg: Color32,
+    pub warning: Color32,
+    pub warning_bg: Color32,
+    pub success: Color32,
 }
 
-pub fn palette_for_look(look: LayoutMode) -> LookPalette {
+/// Returns the canonical Concept A accent color for a layout mode.
+pub const fn accent_for_layout(look: LayoutMode) -> Color32 {
     match look {
-        // Spotify Android Reference (#121212 Charcoal, #282828 tiles, #1ED760 accent, zero borders)
-        LayoutMode::Library => LookPalette {
-            bg: Color32::from_rgb(0x12, 0x12, 0x12),
-            surface_1: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            surface_2: Color32::from_rgb(0x28, 0x28, 0x28),
-            surface_3: Color32::from_rgb(0x33, 0x33, 0x33),
-            sheet_bg: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            accent: Color32::from_rgb(0x1E, 0xD7, 0x60),
-            on_accent: Color32::from_rgb(0x00, 0x00, 0x00),
-            text_primary: Color32::WHITE,
-            text_secondary: Color32::from_rgb(0xB3, 0xB3, 0xB3),
-            text_muted: Color32::from_rgb(0x7A, 0x7A, 0x7A),
-            nav_bg: Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x0E, 238),
-            mini_bg_default: Color32::from_rgb(0x2B, 0x22, 0x26),
-            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-        },
-        // YouTube Music Android Reference (#030303 true AMOLED + ambient wash, #212121 sheets, crisp white accent)
-        LayoutMode::Discovery => LookPalette {
-            bg: Color32::from_rgb(0x03, 0x03, 0x03),
-            surface_1: Color32::from_rgb(0x18, 0x18, 0x18),
-            surface_2: Color32::from_rgb(0x21, 0x21, 0x21),
-            surface_3: Color32::from_rgb(0x2D, 0x2D, 0x2D),
-            sheet_bg: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-            accent: Color32::from_rgb(0xFF, 0x00, 0x33),
-            on_accent: Color32::WHITE,
-            text_primary: Color32::WHITE,
-            text_secondary: Color32::from_rgb(0xAA, 0xAA, 0xAA),
-            text_muted: Color32::from_rgb(0x71, 0x71, 0x71),
-            nav_bg: Color32::from_rgb(0x1D, 0x1D, 0x1D),
-            mini_bg_default: Color32::from_rgb(0x21, 0x21, 0x21),
-            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-        },
-        // VLC Android Reference (#121212 dark utilitarian + #1E1E1E bars + #FF8800 orange)
-        LayoutMode::Classic => LookPalette {
-            bg: Color32::from_rgb(0x12, 0x12, 0x12),
-            surface_1: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            surface_2: Color32::from_rgb(0x26, 0x26, 0x26),
-            surface_3: Color32::from_rgb(0x30, 0x30, 0x30),
-            sheet_bg: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            accent: Color32::from_rgb(0xFF, 0x88, 0x00),
-            on_accent: Color32::from_rgb(0x12, 0x12, 0x12),
-            text_primary: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-            text_secondary: Color32::from_rgb(0x9E, 0x9E, 0x9E),
-            text_muted: Color32::from_rgb(0x6E, 0x6E, 0x6E),
-            nav_bg: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            mini_bg_default: Color32::from_rgb(0x22, 0x22, 0x22),
-            divider: Color32::from_rgb(0x26, 0x26, 0x26),
-        },
+        LayoutMode::Library => ACCENT_LIBRARY,
+        LayoutMode::Discovery => ACCENT_DISCOVERY,
+        LayoutMode::Classic => ACCENT_CLASSIC,
     }
 }
 
-/// Applies strict mobile-native egui visuals: zero 1px wireframe strokes, zero hover jitter,
-/// zero scrollbars, and clean text input styling.
-pub fn apply_mobile_visuals(ctx: &egui::Context, look: LayoutMode) {
-    let p = palette_for_look(look);
+/// Computes the complete Concept A palette for `(layout, theme_mode, high_contrast)`.
+pub fn palette_for(look: LayoutMode, mode: ThemeMode, high_contrast: bool) -> LookPalette {
+    match mode {
+        ThemeMode::Dark => {
+            let accent = accent_for_layout(look);
+            if high_contrast {
+                LookPalette {
+                    is_light: false,
+                    high_contrast: true,
+                    bg: Color32::from_rgb(0x05, 0x06, 0x08),
+                    surface_1: Color32::from_rgb(0x0E, 0x11, 0x17),
+                    surface_2: Color32::from_rgb(0x18, 0x1E, 0x29),
+                    surface_3: Color32::from_rgb(0x26, 0x2F, 0x40),
+                    sheet_bg: Color32::from_rgb(0x0E, 0x11, 0x17),
+                    border: Color32::from_rgb(0x88, 0x99, 0xB8),
+                    accent,
+                    accent_text: accent,
+                    on_accent: Color32::from_rgb(0x05, 0x06, 0x08),
+                    text_primary: Color32::WHITE,
+                    text_secondary: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                    text_muted: Color32::from_rgb(0xC6, 0xD0, 0xDF),
+                    focus_ring: Color32::from_rgb(0x9E, 0xEB, 0xFF),
+                    nav_bg: Color32::from_rgb(0x0B, 0x0D, 0x12),
+                    bar_bg: Color32::from_rgb(0x0B, 0x0D, 0x12),
+                    divider: Color32::from_rgb(0x6D, 0x7C, 0x96),
+                    danger: Color32::from_rgb(0xFF, 0x8A, 0x8A),
+                    danger_bg: Color32::from_rgb(0x3B, 0x12, 0x18),
+                    warning: Color32::from_rgb(0xFF, 0xCF, 0x70),
+                    warning_bg: Color32::from_rgb(0x33, 0x24, 0x0C),
+                    success: Color32::from_rgb(0x52, 0xE5, 0xC6),
+                }
+            } else {
+                LookPalette {
+                    is_light: false,
+                    high_contrast: false,
+                    bg: DARK_BG,
+                    surface_1: DARK_SURFACE_1,
+                    surface_2: DARK_SURFACE_2,
+                    surface_3: DARK_SURFACE_3,
+                    sheet_bg: DARK_SURFACE_1,
+                    border: DARK_BORDER,
+                    accent,
+                    accent_text: accent,
+                    on_accent: DARK_BG,
+                    text_primary: DARK_TEXT_PRIMARY,
+                    text_secondary: DARK_TEXT_SECONDARY,
+                    text_muted: DARK_TEXT_MUTED,
+                    focus_ring: DARK_FOCUS_RING,
+                    nav_bg: DARK_SURFACE_1,
+                    bar_bg: DARK_SURFACE_1,
+                    divider: DARK_BORDER,
+                    danger: Color32::from_rgb(0xF8, 0x71, 0x71),
+                    danger_bg: Color32::from_rgb(0x2D, 0x15, 0x1A),
+                    warning: Color32::from_rgb(0xF2, 0xBC, 0x63),
+                    warning_bg: Color32::from_rgb(0x29, 0x21, 0x13),
+                    success: ACCENT_LIBRARY,
+                }
+            }
+        }
+        ThemeMode::Light => {
+            // Darker WCAG AA-compliant ink variants on light surfaces while preserving
+            // Concept A hue identity (Alpine Mint-Teal / Alpine Cobalt / Warm Copper-Gold).
+            let (accent, accent_text, on_accent) = match look {
+                LayoutMode::Library => (
+                    Color32::from_rgb(0x0E, 0x7C, 0x68),
+                    Color32::from_rgb(0x0B, 0x6B, 0x59),
+                    Color32::WHITE,
+                ),
+                LayoutMode::Discovery => (
+                    Color32::from_rgb(0x25, 0x58, 0xD4),
+                    Color32::from_rgb(0x1D, 0x4B, 0xBA),
+                    Color32::WHITE,
+                ),
+                LayoutMode::Classic => (
+                    Color32::from_rgb(0x9C, 0x5C, 0x06),
+                    Color32::from_rgb(0x8A, 0x4F, 0x00),
+                    Color32::WHITE,
+                ),
+            };
+            if high_contrast {
+                LookPalette {
+                    is_light: true,
+                    high_contrast: true,
+                    bg: Color32::WHITE,
+                    surface_1: Color32::WHITE,
+                    surface_2: Color32::from_rgb(0xE2, 0xE7, 0xF0),
+                    surface_3: Color32::from_rgb(0xCD, 0xD5, 0xE3),
+                    sheet_bg: Color32::WHITE,
+                    border: Color32::from_rgb(0x25, 0x2E, 0x3F),
+                    accent,
+                    accent_text,
+                    on_accent,
+                    text_primary: Color32::BLACK,
+                    text_secondary: Color32::from_rgb(0x1E, 0x25, 0x33),
+                    text_muted: Color32::from_rgb(0x33, 0x3D, 0x4F),
+                    focus_ring: Color32::from_rgb(0x00, 0x45, 0x78),
+                    nav_bg: Color32::from_rgb(0xF0, 0xF3, 0xF8),
+                    bar_bg: Color32::from_rgb(0xF0, 0xF3, 0xF8),
+                    divider: Color32::from_rgb(0x3B, 0x45, 0x59),
+                    danger: Color32::from_rgb(0xA6, 0x14, 0x14),
+                    danger_bg: Color32::from_rgb(0xFD, 0xE8, 0xE8),
+                    warning: Color32::from_rgb(0x80, 0x46, 0x00),
+                    warning_bg: Color32::from_rgb(0xFE, 0xF3, 0xD8),
+                    success: Color32::from_rgb(0x09, 0x61, 0x51),
+                }
+            } else {
+                LookPalette {
+                    is_light: true,
+                    high_contrast: false,
+                    bg: LIGHT_BG,
+                    surface_1: LIGHT_SURFACE_1,
+                    surface_2: LIGHT_SURFACE_2,
+                    surface_3: LIGHT_SURFACE_3,
+                    sheet_bg: LIGHT_SURFACE_1,
+                    border: LIGHT_BORDER,
+                    accent,
+                    accent_text,
+                    on_accent,
+                    text_primary: LIGHT_TEXT_PRIMARY,
+                    text_secondary: LIGHT_TEXT_SECONDARY,
+                    text_muted: LIGHT_TEXT_MUTED,
+                    focus_ring: LIGHT_FOCUS_RING,
+                    nav_bg: LIGHT_SURFACE_1,
+                    bar_bg: LIGHT_SURFACE_1,
+                    divider: LIGHT_BORDER,
+                    danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                    danger_bg: Color32::from_rgb(0xFE, 0xE2, 0xE2),
+                    warning: Color32::from_rgb(0x92, 0x4E, 0x00),
+                    warning_bg: Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                    success: Color32::from_rgb(0x0E, 0x7C, 0x68),
+                }
+            }
+        }
+    }
+}
+
+/// Applies desktop-native Swiss Console visuals: hover feedback, visible scrollbars,
+/// tooltips, keyboard focus strokes, and `font_scale`.
+///
+/// Call ONLY when `(layout, mode, high_contrast, font_scale)` changes — never every frame.
+pub fn apply_desktop_visuals(
+    ctx: &egui::Context,
+    look: LayoutMode,
+    mode: ThemeMode,
+    high_contrast: bool,
+    font_scale: f32,
+) {
+    let p = palette_for(look, mode, high_contrast);
+    let clamped_scale = font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
+    ctx.set_zoom_factor(clamped_scale);
+
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(0.0, 0.0);
-    style.spacing.button_padding = egui::vec2(0.0, 0.0);
+    style.spacing.button_padding = egui::vec2(6.0, 4.0);
     style.spacing.window_margin = egui::Margin::ZERO;
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
-    style.spacing.scroll.bar_width = 0.0;
-    style.spacing.scroll.floating_width = 0.0;
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 999.0;
 
-    let mut v = egui::Visuals::dark();
+    // Desktop-native visible scrollbars
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
+
+    // Restore desktop tooltips
+    style.interaction.selectable_labels = false;
+    style.interaction.tooltip_delay = 0.35;
+
+    let mut v = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     v.panel_fill = p.bg;
     v.window_fill = p.sheet_bg;
-    v.window_stroke = Stroke::NONE;
-    v.window_corner_radius = CornerRadius::same(16);
+    v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.window_corner_radius = CornerRadius::same(12);
     v.extreme_bg_color = p.surface_2;
     v.faint_bg_color = p.surface_1;
     v.override_text_color = Some(p.text_primary);
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 80);
-    v.selection.stroke = Stroke::NONE;
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(
+        p.accent.r(),
+        p.accent.g(),
+        p.accent.b(),
+        if p.is_light { 55 } else { 85 },
+    );
+    v.selection.stroke = Stroke::new(2.0_f32, p.focus_ring);
 
-    // Strip all stock borders & desktop hover states
+    let border_w: f32 = if p.high_contrast { 1.5_f32 } else { 1.0_f32 };
+
     v.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(border_w, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
 
     v.widgets.inactive.bg_fill = p.surface_2;
     v.widgets.inactive.weak_bg_fill = p.surface_2;
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.bg_stroke = Stroke::new(border_w, p.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    // Touch-first: hovered == inactive (eliminates stuck desktop hover boxes on Android)
+    // Desktop-native hover & active feedback
     v.widgets.hovered = v.widgets.inactive;
-    v.widgets.active = v.widgets.inactive;
-    v.widgets.active.bg_fill = p.surface_3;
-    v.widgets.active.weak_bg_fill = p.surface_3;
-    v.widgets.open = v.widgets.inactive;
+    v.widgets.hovered.bg_fill = p.surface_3;
+    v.widgets.hovered.weak_bg_fill = p.surface_3;
+    v.widgets.hovered.bg_stroke = Stroke::new(border_w, p.focus_ring);
+
+    v.widgets.active = v.widgets.hovered;
+    v.widgets.active.bg_fill = blend_color(p.surface_3, p.accent, 0.22);
+    v.widgets.active.weak_bg_fill = blend_color(p.surface_3, p.accent, 0.22);
+    v.widgets.active.bg_stroke = Stroke::new(2.0_f32, p.focus_ring);
+
+    v.widgets.open = v.widgets.hovered;
 
     style.visuals = v;
     ctx.set_style(style);
@@ -224,7 +399,7 @@ pub fn blend_color(bg: Color32, fg: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Deterministic tasteful dark-mode gradient pair for items without album art yet.
+/// Deterministic tasteful gradient pair for items without album art yet.
 pub fn fallback_art_colors(seed: &str) -> (Color32, Color32) {
     let mut h: u32 = 2166136261;
     for b in seed.as_bytes() {
@@ -232,14 +407,14 @@ pub fn fallback_art_colors(seed: &str) -> (Color32, Color32) {
         h = h.wrapping_mul(16777619);
     }
     const PALETTES: &[(Color32, Color32)] = &[
-        (Color32::from_rgb(0x2D, 0x46, 0xB9), Color32::from_rgb(0x16, 0x1E, 0x42)),
-        (Color32::from_rgb(0x7A, 0x26, 0x42), Color32::from_rgb(0x28, 0x10, 0x1C)),
-        (Color32::from_rgb(0x1D, 0x6B, 0x52), Color32::from_rgb(0x0E, 0x2A, 0x22)),
-        (Color32::from_rgb(0x8B, 0x4A, 0x1E), Color32::from_rgb(0x2D, 0x19, 0x0C)),
-        (Color32::from_rgb(0x4F, 0x2D, 0x7F), Color32::from_rgb(0x1C, 0x11, 0x33)),
-        (Color32::from_rgb(0x1E, 0x5C, 0x73), Color32::from_rgb(0x0E, 0x24, 0x2E)),
-        (Color32::from_rgb(0x7D, 0x2A, 0x2A), Color32::from_rgb(0x2B, 0x10, 0x10)),
-        (Color32::from_rgb(0x3B, 0x57, 0x2B), Color32::from_rgb(0x16, 0x22, 0x12)),
+        (Color32::from_rgb(0x1E, 0x4E, 0x52), Color32::from_rgb(0x0E, 0x1E, 0x24)),
+        (Color32::from_rgb(0x24, 0x3D, 0x6E), Color32::from_rgb(0x11, 0x1A, 0x2E)),
+        (Color32::from_rgb(0x5B, 0x3E, 0x1D), Color32::from_rgb(0x21, 0x16, 0x0B)),
+        (Color32::from_rgb(0x37, 0x30, 0x61), Color32::from_rgb(0x16, 0x13, 0x29)),
+        (Color32::from_rgb(0x1F, 0x52, 0x43), Color32::from_rgb(0x0D, 0x21, 0x1B)),
+        (Color32::from_rgb(0x52, 0x2A, 0x3E), Color32::from_rgb(0x21, 0x11, 0x19)),
+        (Color32::from_rgb(0x2B, 0x4B, 0x61), Color32::from_rgb(0x12, 0x1E, 0x29)),
+        (Color32::from_rgb(0x4A, 0x42, 0x23), Color32::from_rgb(0x1C, 0x19, 0x0E)),
     ];
     PALETTES[(h as usize) % PALETTES.len()]
 }
