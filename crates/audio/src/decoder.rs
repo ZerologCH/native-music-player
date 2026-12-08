@@ -102,6 +102,19 @@ impl AudioDecoder {
         decode_bytes(bytes, hint_ext)
     }
 
+    /// Probes header and tag metadata from disk without decoding PCM audio packets into RAM.
+    pub fn probe_file_metadata(path: &Path) -> Result<DecodedMetadata, AudioError> {
+        probe_file_metadata(path)
+    }
+
+    /// Probes header and tag metadata from in-memory bytes without decoding PCM audio packets.
+    pub fn probe_bytes_metadata(
+        bytes: Vec<u8>,
+        hint_ext: Option<&str>,
+    ) -> Result<DecodedMetadata, AudioError> {
+        probe_bytes_metadata(bytes, hint_ext)
+    }
+
     /// Returns the list of codec families supported by this decoder.
     #[must_use]
     pub fn supported_codecs() -> &'static [&'static str] {
@@ -113,6 +126,111 @@ impl AudioDecoder {
 #[must_use]
 pub fn supported_codecs() -> &'static [&'static str] {
     SUPPORTED_CODECS
+}
+
+/// Probes container headers and metadata tags of an audio file at `path` WITHOUT
+/// decoding PCM audio packets into RAM.
+///
+/// Designed for scanning 100k+ track libraries in O(1) memory per file.
+pub fn probe_file_metadata(path: &Path) -> Result<DecodedMetadata, AudioError> {
+    let file = File::open(path)?;
+    let hint_ext = path.extension().and_then(|ext| ext.to_str());
+    probe_media_source(Box::new(file), hint_ext)
+}
+
+/// Probes container headers and metadata tags of in-memory audio `bytes` WITHOUT
+/// decoding PCM audio packets into RAM.
+pub fn probe_bytes_metadata(
+    bytes: Vec<u8>,
+    hint_ext: Option<&str>,
+) -> Result<DecodedMetadata, AudioError> {
+    if bytes.is_empty() {
+        return Err(AudioError::Decode("empty audio input".to_string()));
+    }
+    let cursor = Cursor::new(bytes);
+    probe_media_source(Box::new(cursor), hint_ext)
+}
+
+fn probe_media_source(
+    source: Box<dyn MediaSource>,
+    hint_ext: Option<&str>,
+) -> Result<DecodedMetadata, AudioError> {
+    let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = hint_ext {
+        let trimmed = ext.trim().trim_start_matches('.');
+        if !trimmed.is_empty() {
+            hint.with_extension(trimmed);
+        }
+    }
+
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|err| AudioError::Decode(err.to_string()))?;
+
+    let mut title = None;
+    let mut artist = None;
+    let mut album = None;
+
+    if let Some(probed_meta) = probed.metadata.get() {
+        if let Some(rev) = probed_meta.current() {
+            extract_tags(rev, &mut title, &mut artist, &mut album);
+        }
+    }
+    {
+        let format_meta = probed.format.metadata();
+        if let Some(rev) = format_meta.current() {
+            extract_tags(rev, &mut title, &mut artist, &mut album);
+        }
+    }
+
+    let track = probed
+        .format
+        .default_track()
+        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .or_else(|| {
+            probed
+                .format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .ok_or_else(|| {
+            AudioError::UnsupportedFormat("no supported audio track found".to_string())
+        })?;
+
+    let codec_params = &track.codec_params;
+    let codec_name = codec_display_name(codec_params.codec);
+    let sample_rate_hz = codec_params.sample_rate.unwrap_or(0);
+    let channels = codec_params.channels.map(|c| c.count() as u16).unwrap_or(0);
+
+    if sample_rate_hz == 0 || channels == 0 {
+        return Err(AudioError::InvalidFormat {
+            sample_rate_hz,
+            channels,
+        });
+    }
+
+    let duration_ms = codec_params
+        .n_frames
+        .map(|frames| frames.saturating_mul(1_000) / u64::from(sample_rate_hz))
+        .unwrap_or(0);
+
+    Ok(DecodedMetadata {
+        duration_ms,
+        sample_rate_hz,
+        channels,
+        codec: codec_name,
+        title,
+        artist,
+        album,
+    })
 }
 
 /// Decodes an audio file at `path` into [`DecodedMetadata`] and interleaved `f32` PCM samples.
@@ -444,11 +562,26 @@ mod tests {
         let (file_meta, file_decoded) = decode_file(tmp.path()).expect("WAV file should decode");
         assert_eq!(file_meta, meta);
         assert_eq!(file_decoded, decoded);
+
+        // 3. Header/tag-only probe matches full decode metadata without decoding PCM packets.
+        let probed_bytes_meta =
+            probe_bytes_metadata(wav_bytes, Some("wav")).expect("WAV bytes should probe");
+        assert_eq!(probed_bytes_meta, meta);
+
+        let probed_file_meta =
+            probe_file_metadata(tmp.path()).expect("WAV file should probe headers");
+        assert_eq!(probed_file_meta, meta);
+        assert_eq!(
+            AudioDecoder::probe_file_metadata(tmp.path()).expect("facade probe"),
+            meta
+        );
     }
 
     #[test]
     fn decode_bytes_rejects_empty_and_corrupt_input() {
         assert!(decode_bytes(Vec::new(), Some("wav")).is_err());
         assert!(decode_bytes(b"not an audio file".to_vec(), Some("mp3")).is_err());
+        assert!(probe_bytes_metadata(Vec::new(), Some("wav")).is_err());
+        assert!(probe_bytes_metadata(b"not an audio file".to_vec(), Some("mp3")).is_err());
     }
 }

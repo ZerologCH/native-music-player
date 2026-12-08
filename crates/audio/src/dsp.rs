@@ -27,6 +27,10 @@ pub const SOFT_CLIP_CEILING: f32 = 0.99;
 /// Linear knee threshold below which [`soft_clip_sample`] is bit-exact transparent.
 const SOFT_CLIP_KNEE: f32 = 0.85;
 
+/// Default number of per-channel biquad delay state slots pre-allocated in [`TenBandEq`]
+/// so mono, stereo, quad, 5.1, and 7.1 playback never reallocates inside hot audio loops.
+pub const DEFAULT_PREALLOCATED_EQ_CHANNELS: usize = 8;
+
 /// Normalized biquad filter coefficients (Direct Form II Transposed).
 #[derive(Clone, Copy, Debug)]
 struct BiquadCoeffs {
@@ -157,10 +161,40 @@ impl TenBandEq {
             sample_rate_hz: rate,
             applied_gains_db: [0.0; EQ_BAND_COUNT],
             coeffs: [BiquadCoeffs::IDENTITY; EQ_BAND_COUNT],
-            channel_states: vec![[BiquadState::default(); EQ_BAND_COUNT]; 2],
+            channel_states: vec![
+                [BiquadState::default(); EQ_BAND_COUNT];
+                DEFAULT_PREALLOCATED_EQ_CHANNELS
+            ],
         };
         eq.recalculate_coefficients();
         eq
+    }
+
+    /// Pre-allocates per-channel filter delay state for `channels` and configures
+    /// `sample_rate_hz` prior to entering the hot audio loop, resetting delay lines.
+    pub fn prepare(&mut self, sample_rate_hz: u32, channels: usize) {
+        self.prepare_channels(channels);
+        let rate = sample_rate_hz.max(1);
+        if rate != self.sample_rate_hz {
+            self.sample_rate_hz = rate;
+            self.recalculate_coefficients();
+        }
+        self.reset_state();
+    }
+
+    /// Ensures per-channel biquad state storage can accommodate at least `channels`
+    /// without shrinking existing capacity.
+    pub fn prepare_channels(&mut self, channels: usize) {
+        if channels > self.channel_states.len() {
+            self.channel_states
+                .resize(channels, [BiquadState::default(); EQ_BAND_COUNT]);
+        }
+    }
+
+    /// Returns the number of pre-allocated channel state slots currently available.
+    #[must_use]
+    pub fn preallocated_channels(&self) -> usize {
+        self.channel_states.len()
     }
 
     /// Returns the sample rate (Hz) currently used for filter coefficients.
@@ -223,18 +257,19 @@ impl TenBandEq {
             self.recalculate_coefficients();
         }
 
-        if self.channel_states.len() != channels {
+        if channels > self.channel_states.len() {
             self.channel_states
                 .resize(channels, [BiquadState::default(); EQ_BAND_COUNT]);
         }
 
+        let active_states = &mut self.channel_states[..channels];
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate() {
                 let mut x = f64::from(*sample);
                 if !x.is_finite() {
                     x = 0.0;
                 }
-                let states = &mut self.channel_states[ch];
+                let states = &mut active_states[ch];
                 for (band, coeff) in self.coeffs.iter().enumerate() {
                     x = states[band].process(x, coeff);
                 }
@@ -496,5 +531,40 @@ mod tests {
         assert!(samples[3] < -0.95);
         assert_eq!(samples[4], 0.0);
         assert_eq!(samples[5], 0.0);
+    }
+
+    #[test]
+    fn eq_preallocated_channel_states_avoid_reallocation_in_hot_loop() {
+        let mut eq = TenBandEq::new(48_000);
+        eq.enabled = true;
+        eq.set_band_gain(5, 6.0);
+
+        assert!(eq.preallocated_channels() >= DEFAULT_PREALLOCATED_EQ_CHANNELS);
+        let initial_ptr = eq.channel_states.as_ptr();
+        let initial_cap = eq.channel_states.capacity();
+
+        // Switching across mono, stereo, quad, 5.1, and 7.1 must never reallocate or shrink.
+        for ch in [1usize, 2, 4, 6, 8, 2, 1] {
+            let mut buf = generate_sine_interleaved(1000.0, 48_000, 128, ch, 0.25);
+            eq.process_interleaved(&mut buf, ch);
+            assert_eq!(
+                eq.channel_states.as_ptr(),
+                initial_ptr,
+                "channel_states reallocated for {ch} channels"
+            );
+            assert_eq!(eq.channel_states.capacity(), initial_cap);
+            assert!(buf.iter().all(|s| s.is_finite()));
+        }
+
+        // Calling prepare() pre-allocates exotic high channel counts before the loop.
+        eq.prepare(96_000, 16);
+        assert_eq!(eq.sample_rate_hz(), 96_000);
+        assert!(eq.preallocated_channels() >= 16);
+        let prepared_ptr = eq.channel_states.as_ptr();
+        let prepared_cap = eq.channel_states.capacity();
+        let mut buf16 = generate_sine_interleaved(1000.0, 96_000, 64, 16, 0.2);
+        eq.process_interleaved(&mut buf16, 16);
+        assert_eq!(eq.channel_states.as_ptr(), prepared_ptr);
+        assert_eq!(eq.channel_states.capacity(), prepared_cap);
     }
 }

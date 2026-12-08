@@ -10,7 +10,7 @@
 
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Cache-line padded wrapper to prevent false sharing between the producer's
@@ -20,32 +20,38 @@ struct CachePadded<T>(T);
 
 struct RingInner {
     buffer: Box<[UnsafeCell<f32>]>,
-    /// Total allocated slots (`usable_capacity + 1`). One sentinel slot
-    /// unambiguously distinguishes the full state from the empty state without
-    /// relying on wrapping arithmetic or extra atomics.
-    slots: usize,
-    /// Next slot index to be read by the consumer. Only mutated by the consumer.
-    read_idx: CachePadded<AtomicUsize>,
-    /// Next slot index to be written by the producer. Only mutated by the producer.
-    write_idx: CachePadded<AtomicUsize>,
+    /// Exact usable capacity in `f32` samples.
+    capacity: usize,
+    /// Monotonic total sample position consumed. Only mutated by the consumer.
+    read_pos: CachePadded<AtomicU64>,
+    /// Monotonic total sample position published. Only mutated by the producer.
+    write_pos: CachePadded<AtomicU64>,
+    /// Monotonic producer-requested discard watermark (`<= write_pos`).
+    /// Only mutated by the producer via `request_flush`; observed and applied
+    /// lock-free by the consumer before reading.
+    discard_until: CachePadded<AtomicU64>,
 }
 
 // SAFETY: `RingInner` is only accessed concurrently through a single `AudioProducer`
 // and a single `AudioConsumer` (neither implements `Clone`).
-// - `write_idx` is exclusively written by the producer; `read_idx` is exclusively
-//   written by the consumer.
-// - Producer only writes slots strictly outside the consumer's readable range
-//   `[read_idx, write_idx)` (modulo `slots`), after an `Acquire` load of `read_idx`,
-//   and publishes writes via a `Release` store to `write_idx`.
-// - Consumer only reads slots strictly inside `[read_idx, write_idx)` (modulo `slots`),
-//   after an `Acquire` load of `write_idx`, and releases consumed slots via a `Release`
-//   store to `read_idx`.
+// - `write_pos` and `discard_until` are exclusively written by the producer;
+//   `read_pos` is exclusively written by the consumer.
+// - Invariant: `read_pos <= write_pos`, `write_pos - read_pos <= capacity`, and
+//   `discard_until <= write_pos`.
+// - Producer only writes slots in `[write_pos, read_pos + capacity)` (modulo `capacity`)
+//   after an `Acquire` load of `read_pos`, and publishes writes via a `Release` store
+//   to `write_pos`. Notice `available_write` always uses `read_pos` (never `discard_until`)
+//   so slots are never overwritten until the consumer actually advances `read_pos`.
+// - Consumer first advances `read_pos` to `discard_until.min(write_pos)` if requested,
+//   then reads only slots strictly inside `[read_pos, write_pos)` (modulo `capacity`)
+//   after an `Acquire` load of `write_pos`, and releases consumed slots via a `Release`
+//   store to `read_pos`.
 // Therefore, no slot in `buffer` is ever concurrently read and written or written by
 // two threads.
 unsafe impl Send for RingInner {}
 // SAFETY: See `Send` invariants above. Shared references (`&RingInner`) only expose
-// atomic loads of `read_idx`/`write_idx` unless guarded by exclusive `&mut` access on
-// the sole producer or sole consumer handle.
+// atomic loads unless guarded by exclusive `&mut` access on the sole producer or sole
+// consumer handle.
 unsafe impl Sync for RingInner {}
 
 impl RingInner {
@@ -54,61 +60,33 @@ impl RingInner {
             capacity > 0,
             "SpscRingBuffer capacity must be greater than 0"
         );
-        let slots = capacity
-            .checked_add(1)
-            .expect("SpscRingBuffer capacity overflow");
 
-        let mut vec = Vec::with_capacity(slots);
-        for _ in 0..slots {
+        let mut vec = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
             vec.push(UnsafeCell::new(0.0));
         }
 
         Self {
             buffer: vec.into_boxed_slice(),
-            slots,
-            read_idx: CachePadded(AtomicUsize::new(0)),
-            write_idx: CachePadded(AtomicUsize::new(0)),
+            capacity,
+            read_pos: CachePadded(AtomicU64::new(0)),
+            write_pos: CachePadded(AtomicU64::new(0)),
+            discard_until: CachePadded(AtomicU64::new(0)),
         }
     }
 
     #[inline]
     fn capacity(&self) -> usize {
-        self.slots - 1
-    }
-
-    #[inline]
-    fn available_read_from(read: usize, write: usize, slots: usize) -> usize {
-        if write >= read {
-            write - read
-        } else {
-            slots - (read - write)
-        }
-    }
-
-    #[inline]
-    fn available_write_from(read: usize, write: usize, slots: usize) -> usize {
-        if read > write {
-            read - write - 1
-        } else {
-            slots - (write - read) - 1
-        }
-    }
-
-    #[inline]
-    fn advance(idx: usize, count: usize, slots: usize) -> usize {
-        let next = idx + count;
-        if next >= slots {
-            next - slots
-        } else {
-            next
-        }
+        self.capacity
     }
 
     #[inline]
     fn len_relaxed(&self) -> usize {
-        let read = self.read_idx.0.load(Ordering::Acquire);
-        let write = self.write_idx.0.load(Ordering::Acquire);
-        Self::available_read_from(read, write, self.slots)
+        let read = self.read_pos.0.load(Ordering::Acquire);
+        let write = self.write_pos.0.load(Ordering::Acquire);
+        let discard = self.discard_until.0.load(Ordering::Acquire);
+        let effective_read = read.max(discard.min(write));
+        write.saturating_sub(effective_read) as usize
     }
 
     /// Producer-side slice push.
@@ -120,39 +98,74 @@ impl RingInner {
             return 0;
         }
 
-        let write = self.write_idx.0.load(Ordering::Relaxed);
-        let read = self.read_idx.0.load(Ordering::Acquire);
-        let free = Self::available_write_from(read, write, self.slots);
+        let write = self.write_pos.0.load(Ordering::Relaxed);
+        let read = self.read_pos.0.load(Ordering::Acquire);
+        let used = write.saturating_sub(read) as usize;
+        let free = self.capacity.saturating_sub(used);
         let to_write = samples.len().min(free);
         if to_write == 0 {
             return 0;
         }
 
-        let first = to_write.min(self.slots - write);
+        let start = (write % (self.capacity as u64)) as usize;
+        let first = to_write.min(self.capacity - start);
         for (offset, &sample) in samples[..first].iter().enumerate() {
-            // SAFETY: `write + offset < self.slots`, and all indices in the free
-            // region are exclusively owned by the producer until `write_idx` is
+            // SAFETY: `start + offset < self.capacity`, and all indices in the free
+            // region are exclusively owned by the producer until `write_pos` is
             // updated with `Release` ordering.
             unsafe {
-                *self.buffer[write + offset].get() = sample;
+                *self.buffer[start + offset].get() = sample;
             }
         }
 
         let second = to_write - first;
         if second > 0 {
             for (offset, &sample) in samples[first..to_write].iter().enumerate() {
-                // SAFETY: Wrap-around region `0..second` is strictly before `read`
-                // (leaving at least one sentinel slot) and exclusively owned by the
-                // producer until `write_idx` is published.
+                // SAFETY: Wrap-around region `0..second` is strictly within the free
+                // region before `read_pos` and exclusively owned by the producer until
+                // `write_pos` is published.
                 unsafe {
                     *self.buffer[offset].get() = sample;
                 }
             }
         }
 
-        let new_write = Self::advance(write, to_write, self.slots);
-        self.write_idx.0.store(new_write, Ordering::Release);
+        self.write_pos
+            .0
+            .store(write + to_write as u64, Ordering::Release);
         to_write
+    }
+
+    /// Producer-side lock-free flush request.
+    ///
+    /// Marks all samples published up to this instant as discarded so the consumer
+    /// atomically skips them on its next read without tearing down the audio stream
+    /// and without discarding any newer samples pushed afterwards.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive producer ownership.
+    unsafe fn request_flush_producer_unchecked(&self) {
+        let write = self.write_pos.0.load(Ordering::Relaxed);
+        self.discard_until.0.store(write, Ordering::Release);
+    }
+
+    /// Consumer-side lock-free application of any pending producer flush request.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership.
+    #[inline]
+    unsafe fn apply_pending_flush_consumer_unchecked(&self) -> u64 {
+        let mut read = self.read_pos.0.load(Ordering::Relaxed);
+        let discard = self.discard_until.0.load(Ordering::Acquire);
+        if discard > read {
+            let write = self.write_pos.0.load(Ordering::Acquire);
+            let target = discard.min(write);
+            if target > read {
+                self.read_pos.0.store(target, Ordering::Release);
+                read = target;
+            }
+        }
+        read
     }
 
     /// Consumer-side slice pop.
@@ -161,37 +174,40 @@ impl RingInner {
     /// Caller must hold exclusive consumer ownership (no concurrent call to `pop_slice`
     /// or `clear_consumer_unchecked`).
     unsafe fn pop_slice_unchecked(&self, out: &mut [f32]) -> usize {
+        // SAFETY: Caller holds exclusive consumer ownership.
+        let read = unsafe { self.apply_pending_flush_consumer_unchecked() };
         if out.is_empty() {
             return 0;
         }
 
-        let read = self.read_idx.0.load(Ordering::Relaxed);
-        let write = self.write_idx.0.load(Ordering::Acquire);
-        let avail = Self::available_read_from(read, write, self.slots);
+        let write = self.write_pos.0.load(Ordering::Acquire);
+        let avail = write.saturating_sub(read) as usize;
         let to_read = out.len().min(avail);
         if to_read == 0 {
             return 0;
         }
 
-        let first = to_read.min(self.slots - read);
+        let start = (read % (self.capacity as u64)) as usize;
+        let first = to_read.min(self.capacity - start);
         for (offset, dst) in out[..first].iter_mut().enumerate() {
-            // SAFETY: `read + offset < self.slots`, and the `Acquire` load of
-            // `write_idx` synchronizes with the producer's `Release` store, ensuring
-            // these slots are initialized and immutable until `read_idx` advances.
-            *dst = unsafe { *self.buffer[read + offset].get() };
+            // SAFETY: `start + offset < self.capacity`, and the `Acquire` load of
+            // `write_pos` synchronizes with the producer's `Release` store, ensuring
+            // these slots are initialized and immutable until `read_pos` advances.
+            *dst = unsafe { *self.buffer[start + offset].get() };
         }
 
         let second = to_read - first;
         if second > 0 {
             for (offset, dst) in out[first..to_read].iter_mut().enumerate() {
                 // SAFETY: Wrap-around region `0..second` is strictly within the
-                // published readable range `[read, write)` (mod `slots`).
+                // published readable range `[read, write)` (mod `capacity`).
                 *dst = unsafe { *self.buffer[offset].get() };
             }
         }
 
-        let new_read = Self::advance(read, to_read, self.slots);
-        self.read_idx.0.store(new_read, Ordering::Release);
+        self.read_pos
+            .0
+            .store(read + to_read as u64, Ordering::Release);
         to_read
     }
 
@@ -200,8 +216,8 @@ impl RingInner {
     /// # Safety
     /// Caller must hold exclusive consumer ownership.
     unsafe fn clear_consumer_unchecked(&self) {
-        let write = self.write_idx.0.load(Ordering::Acquire);
-        self.read_idx.0.store(write, Ordering::Release);
+        let write = self.write_pos.0.load(Ordering::Acquire);
+        self.read_pos.0.store(write, Ordering::Release);
     }
 }
 
@@ -350,9 +366,20 @@ impl AudioProducer {
     /// Number of free sample slots available for writing.
     #[must_use]
     pub fn available_write(&self) -> usize {
-        let write = self.inner.write_idx.0.load(Ordering::Relaxed);
-        let read = self.inner.read_idx.0.load(Ordering::Acquire);
-        RingInner::available_write_from(read, write, self.inner.slots)
+        let write = self.inner.write_pos.0.load(Ordering::Relaxed);
+        let read = self.inner.read_pos.0.load(Ordering::Acquire);
+        self.inner
+            .capacity
+            .saturating_sub(write.saturating_sub(read) as usize)
+    }
+
+    /// Atomically requests the consumer to discard all samples queued up to this
+    /// point on its next read, without blocking, mutating consumer state, or
+    /// discarding any newer samples pushed after this call.
+    pub fn request_flush(&mut self) {
+        // SAFETY: `AudioProducer` is not `Clone` and `&mut self` guarantees
+        // exclusive producer access.
+        unsafe { self.inner.request_flush_producer_unchecked() };
     }
 
     /// Pushes a single `f32` sample. Returns `false` if the buffer is full.
@@ -408,9 +435,11 @@ impl AudioConsumer {
     /// Number of samples currently available to read.
     #[must_use]
     pub fn available_read(&self) -> usize {
-        let read = self.inner.read_idx.0.load(Ordering::Relaxed);
-        let write = self.inner.write_idx.0.load(Ordering::Acquire);
-        RingInner::available_read_from(read, write, self.inner.slots)
+        let read = self.inner.read_pos.0.load(Ordering::Relaxed);
+        let write = self.inner.write_pos.0.load(Ordering::Acquire);
+        let discard = self.inner.discard_until.0.load(Ordering::Acquire);
+        let effective_read = read.max(discard.min(write));
+        write.saturating_sub(effective_read) as usize
     }
 
     /// Pops a single `f32` sample, or `None` if empty.
@@ -510,6 +539,41 @@ mod tests {
         cons.clear();
         assert!(cons.is_empty());
         assert_eq!(prod.available_write(), 16);
+    }
+
+    #[test]
+    fn producer_request_flush_discards_stale_and_preserves_subsequent_samples() {
+        let (mut prod, mut cons) = SpscRingBuffer::new(16).split();
+        assert_eq!(prod.push_slice(&[1.0, 2.0, 3.0, 4.0]), 4);
+        assert_eq!(cons.available_read(), 4);
+
+        // Producer requests atomic flush (e.g. seek) and immediately queues post-seek audio.
+        prod.request_flush();
+        assert_eq!(cons.available_read(), 0);
+        assert_eq!(prod.push_slice(&[10.0, 20.0]), 2);
+        assert_eq!(cons.available_read(), 2);
+
+        let mut out = [99.0_f32; 4];
+        let read = cons.pop_into_or_silence(&mut out);
+        assert_eq!(read, 2);
+        assert_eq!(out, [10.0, 20.0, 0.0, 0.0]);
+        assert!(cons.is_empty());
+        assert_eq!(prod.available_write(), 16);
+    }
+
+    #[test]
+    fn producer_request_flush_on_full_ring_drains_cleanly_to_silence() {
+        let (mut prod, mut cons) = SpscRingBuffer::new(8).split();
+        assert_eq!(prod.push_slice(&[1.0; 8]), 8);
+        assert_eq!(prod.available_write(), 0);
+
+        prod.request_flush();
+
+        let mut out = [1.0_f32; 4];
+        let read = cons.pop_into_or_silence(&mut out);
+        assert_eq!(read, 0);
+        assert_eq!(out, [0.0; 4]);
+        assert_eq!(prod.available_write(), 8);
     }
 
     #[test]

@@ -10,9 +10,12 @@ description = "Core music provider trait, pagination/error types, static Provide
 
 [features]
 default = ["multi-service"]
-multi-service = []
-spotify-standalone = []
-spotify-approved-combined = []
+provider-spotify = []
+provider-youtube = []
+multi-service = ["provider-spotify", "provider-youtube"]
+spotify-standalone = ["provider-spotify"]
+youtube-standalone = ["provider-youtube"]
+spotify-approved-combined = ["provider-spotify"]
 
 [dependencies]
 nmp-core = { workspace = true }

@@ -50,6 +50,7 @@ impl Storage {
             }
         }
 
+        #[cfg(unix)]
         let is_new = !path.exists();
 
         #[cfg(unix)]
@@ -291,7 +292,7 @@ impl Storage {
         let conn = self.conn.lock();
 
         let json_rows: Vec<String> = if trimmed.is_empty() {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT metadata_json
                  FROM tracks
                  WHERE provider_id = ?1 AND account_id = ?2
@@ -303,9 +304,29 @@ impl Storage {
                 |r| r.get::<_, String>(0),
             )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else if trimmed.chars().count() >= 3 {
+            // Fast FTS5 trigram lookup over indexed columnar fields, strictly scoped
+            // to the requested `(provider_id, account_id)` partition.
+            let fts_query = escape_fts5_phrase(trimmed);
+            let mut stmt = conn.prepare_cached(
+                "SELECT t.metadata_json
+                 FROM tracks_fts
+                 INNER JOIN tracks t ON t.rowid = tracks_fts.rowid
+                 WHERE tracks_fts MATCH ?1
+                   AND t.provider_id = ?2
+                   AND t.account_id = ?3
+                 ORDER BY t.title ASC, t.artist ASC, t.album ASC, t.opaque_id ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![fts_query, provider.as_str(), account.as_str(), limit_i64],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
+            // Clean fallback for 1–2 char queries (below FTS5 trigram minimum length).
             let pattern = escape_like_pattern(&trimmed.to_lowercase());
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT metadata_json
                  FROM tracks
                  WHERE provider_id = ?1
@@ -810,6 +831,19 @@ fn deserialize_scoped_tracks(
         tracks.push(track);
     }
     Ok(tracks)
+}
+
+fn escape_fts5_phrase(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len() + 2);
+    escaped.push('"');
+    for ch in input.chars() {
+        if ch == '"' {
+            escaped.push('"');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
 }
 
 fn escape_like_pattern(input: &str) -> String {

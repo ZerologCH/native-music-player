@@ -190,11 +190,29 @@ mod serialization {
     }
 }
 
+#[cfg(all(feature = "os-keyring", target_os = "windows"))]
+const _: () = {
+    let _ = keyring::windows::default_credential_builder;
+};
+
+#[cfg(all(feature = "os-keyring", target_os = "macos"))]
+const _: () = {
+    let _ = keyring::macos::default_credential_builder;
+};
+
+#[cfg(all(feature = "os-keyring", target_os = "linux"))]
+const _: () = {
+    let _ = keyring::secret_service::default_credential_builder;
+};
+
 /// OS-native keyring [`TokenStore`] backed by `keyring::Entry` (Keychain, Credential Manager,
 /// Secret Service).
 ///
 /// Entries are strictly namespaced under service `"ch.zerolog.native-music-player"` and
 /// user `format!("{}:{}", provider.as_str(), account.as_str())`.
+///
+/// Fails closed with [`AuthError::TokenStore`] if the underlying OS keyring backend is
+/// unavailable or resolves to `keyring`'s in-memory mock fallback.
 #[cfg(feature = "os-keyring")]
 pub struct OsKeyringTokenStore {
     service: String,
@@ -243,14 +261,36 @@ impl OsKeyringTokenStore {
         Ok(())
     }
 
+    /// Verifies that the active `keyring` credential builder is backed by a real OS native
+    /// credential store rather than `keyring`'s in-memory mock store.
+    pub fn verify_native_backend(&self) -> Result<(), AuthError> {
+        let probe_account = AccountId::new("backend-probe");
+        let _entry = self.entry(ProviderId::Local, &probe_account)?;
+        Ok(())
+    }
+
+    fn ensure_native_entry(entry: keyring::Entry) -> Result<keyring::Entry, AuthError> {
+        if entry
+            .get_credential()
+            .is::<keyring::mock::MockCredential>()
+        {
+            return Err(AuthError::TokenStore(
+                "OS native keyring backend is unavailable (refusing silent mock fallback)"
+                    .to_owned(),
+            ));
+        }
+        Ok(entry)
+    }
+
     fn entry(
         &self,
         provider: ProviderId,
         account: &AccountId,
     ) -> Result<keyring::Entry, AuthError> {
         let user = keyring_user_key(provider, account);
-        keyring::Entry::new(&self.service, &user)
-            .map_err(|e| AuthError::TokenStore(format!("failed to create keyring entry: {e}")))
+        let entry = keyring::Entry::new(&self.service, &user)
+            .map_err(|e| AuthError::TokenStore(format!("failed to create keyring entry: {e}")))?;
+        Self::ensure_native_entry(entry)
     }
 }
 
@@ -499,5 +539,30 @@ mod tests {
 
         let decoded = serialization::deserialize_token_set(encoded.expose_secret()).unwrap();
         assert_eq!(decoded, tokens);
+    }
+
+    #[cfg(feature = "os-keyring")]
+    #[test]
+    fn os_keyring_rejects_mock_credential_and_wires_native_backend() {
+        let mock_entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        let err = OsKeyringTokenStore::ensure_native_entry(mock_entry)
+            .expect_err("mock credential store must be rejected fail-closed");
+        assert!(
+            matches!(err, AuthError::TokenStore(ref msg) if msg.contains("mock")),
+            "expected TokenStore mock rejection error, got {err:?}"
+        );
+
+        let store = OsKeyringTokenStore::new();
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        store
+            .verify_native_backend()
+            .expect("desktop builds must resolve a real native OS keyring backend, not mock");
+
+        let empty = AccountId(String::new());
+        assert!(matches!(
+            store.save(ProviderId::Spotify, &empty, &sample_tokens("empty")),
+            Err(AuthError::InvalidConfig(_))
+        ));
     }
 }

@@ -88,11 +88,6 @@ impl LoadedTrack {
     fn remaining_frames(&self) -> usize {
         self.samples.len().saturating_sub(self.cursor_sample) / self.channels()
     }
-
-    #[inline]
-    fn current_frame(&self) -> usize {
-        self.cursor_sample / self.channels()
-    }
 }
 
 /// Core audio playback engine coordinating decoding, DSP, gapless transitions,
@@ -110,6 +105,11 @@ pub struct AudioEngine<B: AudioOutputBackend> {
     track_ended: bool,
     dsp_scratch: Vec<f32>,
     io_scratch: Vec<f32>,
+    /// Unwritten post-DSP tail retained across ticks when an output backend accepts
+    /// a partial write or temporarily returns `0` samples.
+    pending_out: Vec<f32>,
+    pending_out_offset: usize,
+    delivered_sample_remainder: usize,
 }
 
 impl<B: AudioOutputBackend> AudioEngine<B> {
@@ -124,11 +124,13 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
     pub fn with_ringbuf_capacity(output: B, ringbuf_capacity: usize) -> Self {
         let initial_format = output.current_format();
         let (producer, consumer) = SpscRingBuffer::new(ringbuf_capacity.max(64)).split();
+        let mut eq = TenBandEq::new(initial_format.sample_rate_hz);
+        eq.prepare_channels(usize::from(initial_format.channels.max(1)));
         Self {
             output,
             producer,
             consumer,
-            eq: TenBandEq::new(initial_format.sample_rate_hz),
+            eq,
             replay_gain: ReplayGainConfig::default(),
             volume: 1.0,
             muted: false,
@@ -137,6 +139,9 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
             track_ended: false,
             dsp_scratch: Vec::with_capacity(IO_SCRATCH_SAMPLES),
             io_scratch: vec![0.0_f32; IO_SCRATCH_SAMPLES],
+            pending_out: Vec::with_capacity(IO_SCRATCH_SAMPLES),
+            pending_out_offset: 0,
+            delivered_sample_remainder: 0,
         }
     }
 
@@ -200,10 +205,12 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         let had_previous = self.current_track.is_some();
 
         self.consumer.clear();
+        self.clear_pending_output();
         if new_format != self.output.current_format() {
             self.apply_format_change(new_format)?;
         } else {
-            self.eq.reset_state();
+            self.eq
+                .prepare(new_format.sample_rate_hz, usize::from(new_format.channels));
             if had_previous {
                 self.output.flush()?;
             }
@@ -266,6 +273,7 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         self.preloaded_next = None;
         self.track_ended = false;
         self.consumer.clear();
+        self.clear_pending_output();
         self.eq.reset_state();
         self.output.flush()?;
         Ok(())
@@ -371,8 +379,12 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         let Some(track) = &self.current_track else {
             return 0;
         };
+        let channels = track.channels();
+        let pending_samples = self.pending_output_len();
+        let played_samples = track.cursor_sample.saturating_sub(pending_samples);
+        let played_frames = played_samples / channels;
         let rate = u64::from(track.metadata.sample_rate_hz.max(1));
-        (track.current_frame() as u64).saturating_mul(1000) / rate
+        (played_frames as u64).saturating_mul(1000) / rate
     }
 
     /// Returns active track duration in milliseconds, or `0` if no track is loaded.
@@ -403,6 +415,7 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         track.cursor_sample = clamped_frame * track.channels();
 
         self.consumer.clear();
+        self.clear_pending_output();
         self.eq.reset_state();
         self.output.flush()?;
         self.track_ended = false;
@@ -458,27 +471,68 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
         while rendered_frames < max_frames {
             let remaining_budget = max_frames - rendered_frames;
 
-            let (chunk_frames, channels, policy_allows_dsp) = {
+            // 1. Drain any pending post-DSP tail retained from an earlier partial write
+            //    before decoding/processing new PCM frames or advancing track transitions.
+            if self.has_pending_output() {
+                let channels = self.current_track.as_ref().map_or_else(
+                    || usize::from(self.output.current_format().channels.max(1)),
+                    LoadedTrack::channels,
+                );
+                let max_samples = remaining_budget.saturating_mul(channels);
+                let written = self.drain_pending_to_output(max_samples)?;
+                rendered_frames += self.accumulate_delivered_frames(written, channels);
+                if self.has_pending_output() {
+                    // Output backend still lacks capacity; wait for the next tick without dropping samples.
+                    break;
+                }
+
+                let track_finished = self
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.remaining_frames() == 0);
+                if track_finished {
+                    let transitioned_same_format = self.handle_track_end()?;
+                    if !transitioned_same_format {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let (track_avail_frames, channels, policy_allows_dsp) = {
                 let Some(track) = self.current_track.as_ref() else {
                     break;
                 };
-                let avail = track.remaining_frames();
-                if avail == 0 {
-                    (0, track.channels(), track.policy.dsp_allowed())
-                } else {
-                    (
-                        avail.min(remaining_budget),
-                        track.channels(),
-                        track.policy.dsp_allowed(),
-                    )
-                }
+                (
+                    track.remaining_frames(),
+                    track.channels(),
+                    track.policy.dsp_allowed(),
+                )
             };
 
-            if chunk_frames == 0 {
+            if track_avail_frames == 0 {
                 let transitioned_same_format = self.handle_track_end()?;
                 if transitioned_same_format {
                     continue;
                 }
+                break;
+            }
+
+            // 2. Check output capacity BEFORE advancing `cursor_sample` so callers pace
+            //    writes cleanly to bounded real-time backends (e.g., CPAL ring buffers)
+            //    without dropping frames.
+            let output_avail_samples = self.output.available_space();
+            let output_avail_frames = output_avail_samples / channels;
+            if output_avail_frames == 0 {
+                break;
+            }
+
+            let max_chunk_frames = (IO_SCRATCH_SAMPLES / channels).max(1);
+            let chunk_frames = track_avail_frames
+                .min(remaining_budget)
+                .min(output_avail_frames)
+                .min(max_chunk_frames);
+            if chunk_frames == 0 {
                 break;
             }
 
@@ -487,15 +541,15 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
             {
                 let track = self
                     .current_track
-                    .as_mut()
+                    .as_ref()
                     .expect("current_track checked above");
                 let start = track.cursor_sample;
                 let end = start + sample_count;
                 self.dsp_scratch
                     .extend_from_slice(&track.samples[start..end]);
-                track.cursor_sample = end;
             }
 
+            let dsp_active = policy_allows_dsp && (self.eq.enabled || self.replay_gain.enabled);
             if policy_allows_dsp {
                 self.eq.process_interleaved(&mut self.dsp_scratch, channels);
                 self.replay_gain.process_samples(&mut self.dsp_scratch);
@@ -510,18 +564,42 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
                 }
             }
 
-            if policy_allows_dsp && (self.eq.enabled || self.replay_gain.enabled) {
+            if dsp_active {
                 soft_clip_buffer(&mut self.dsp_scratch);
             }
 
-            self.push_through_ringbuf_to_output()?;
-            rendered_frames += chunk_frames;
+            let written = self.push_through_ringbuf_to_output()?;
+            if written == sample_count {
+                if let Some(track) = self.current_track.as_mut() {
+                    track.cursor_sample += sample_count;
+                }
+                rendered_frames += self.accumulate_delivered_frames(written, channels);
+            } else if !dsp_active && written % channels == 0 {
+                // Backend accepted a partial write while stateful DSP was bypassed:
+                // only advance `cursor_sample` by the exact samples accepted so no samples
+                // are lost or prematurely consumed.
+                self.clear_pending_output();
+                if let Some(track) = self.current_track.as_mut() {
+                    track.cursor_sample += written;
+                }
+                rendered_frames += self.accumulate_delivered_frames(written, channels);
+                break;
+            } else {
+                // Stateful DSP already advanced IIR filter delay lines (or backend accepted
+                // a sub-frame sample count): advance `cursor_sample` past the processed chunk
+                // while retaining the exact unwritten tail in `pending_out` for the next tick.
+                if let Some(track) = self.current_track.as_mut() {
+                    track.cursor_sample += sample_count;
+                }
+                rendered_frames += self.accumulate_delivered_frames(written, channels);
+                break;
+            }
 
             let track_finished = self
                 .current_track
                 .as_ref()
                 .is_some_and(|t| t.remaining_frames() == 0);
-            if track_finished {
+            if track_finished && !self.has_pending_output() {
                 let transitioned_same_format = self.handle_track_end()?;
                 if !transitioned_same_format {
                     break;
@@ -573,45 +651,143 @@ impl<B: AudioOutputBackend> AudioEngine<B> {
 
     fn apply_format_change(&mut self, new_format: AudioFormat) -> Result<(), AudioError> {
         self.consumer.clear();
+        self.clear_pending_output();
         self.output.flush()?;
         self.output.set_format(new_format)?;
-        self.eq.set_sample_rate(new_format.sample_rate_hz);
-        self.eq.reset_state();
+        self.eq
+            .prepare(new_format.sample_rate_hz, usize::from(new_format.channels));
         Ok(())
     }
 
-    fn push_through_ringbuf_to_output(&mut self) -> Result<(), AudioError> {
-        let mut offset = 0;
+    #[inline]
+    fn pending_output_len(&self) -> usize {
+        self.pending_out.len().saturating_sub(self.pending_out_offset)
+    }
+
+    #[inline]
+    fn has_pending_output(&self) -> bool {
+        self.pending_out_offset < self.pending_out.len()
+    }
+
+    #[inline]
+    fn clear_pending_output(&mut self) {
+        self.pending_out.clear();
+        self.pending_out_offset = 0;
+        self.delivered_sample_remainder = 0;
+    }
+
+    #[inline]
+    fn accumulate_delivered_frames(&mut self, written_samples: usize, channels: usize) -> usize {
+        let ch = channels.max(1);
+        let total = self.delivered_sample_remainder + written_samples;
+        self.delivered_sample_remainder = total % ch;
+        total / ch
+    }
+
+    fn drain_pending_to_output(&mut self, max_samples: usize) -> Result<usize, AudioError> {
+        if !self.has_pending_output() || max_samples == 0 {
+            return Ok(0);
+        }
+
+        let mut total_written = 0usize;
+        while self.pending_out_offset < self.pending_out.len() && total_written < max_samples {
+            let avail_space = self.output.available_space();
+            if avail_space == 0 {
+                break;
+            }
+            let remaining = self.pending_out.len() - self.pending_out_offset;
+            let to_try = remaining.min(max_samples - total_written).min(avail_space);
+            if to_try == 0 {
+                break;
+            }
+            let slice = &self.pending_out[self.pending_out_offset..self.pending_out_offset + to_try];
+            let n = self.output.write_samples(slice)?;
+            if n == 0 {
+                break;
+            }
+            self.pending_out_offset += n;
+            total_written += n;
+            if n < to_try {
+                break;
+            }
+        }
+
+        if self.pending_out_offset >= self.pending_out.len() {
+            self.pending_out.clear();
+            self.pending_out_offset = 0;
+        }
+        Ok(total_written)
+    }
+
+    /// Streams `self.dsp_scratch` through the internal SPSC ring buffer into `self.output`.
+    ///
+    /// Returns the total number of samples accepted by `self.output`. If `self.output`
+    /// returns a partial write or `0`, all remaining unwritten samples are preserved in
+    /// `self.pending_out` rather than dropped.
+    fn push_through_ringbuf_to_output(&mut self) -> Result<usize, AudioError> {
+        let mut offset = 0usize;
+        let mut total_written = 0usize;
+
         while offset < self.dsp_scratch.len() {
             let pushed = self.producer.push_slice(&self.dsp_scratch[offset..]);
-            if pushed == 0 {
-                self.drain_ringbuf_to_output()?;
-                continue;
-            }
             offset += pushed;
-            self.drain_ringbuf_to_output()?;
+
+            let (drained, blocked) = self.drain_ringbuf_to_output()?;
+            total_written += drained;
+
+            if blocked {
+                // Retain any samples still inside the internal ring buffer plus the
+                // unpushed tail of `dsp_scratch` in exact playback order.
+                while !self.consumer.is_empty() {
+                    let read = self.consumer.pop_slice(&mut self.io_scratch);
+                    if read == 0 {
+                        break;
+                    }
+                    self.pending_out.extend_from_slice(&self.io_scratch[..read]);
+                }
+                if offset < self.dsp_scratch.len() {
+                    self.pending_out
+                        .extend_from_slice(&self.dsp_scratch[offset..]);
+                }
+                break;
+            }
         }
-        Ok(())
+
+        Ok(total_written)
     }
 
-    fn drain_ringbuf_to_output(&mut self) -> Result<(), AudioError> {
+    /// Drains the internal SPSC consumer into `self.output`.
+    ///
+    /// Returns `(written_samples, blocked)` where `blocked == true` means `self.output`
+    /// returned `0` (or a partial write) and the unwritten remainder has been saved to
+    /// `self.pending_out`.
+    fn drain_ringbuf_to_output(&mut self) -> Result<(usize, bool), AudioError> {
+        let mut total_written = 0usize;
         while !self.consumer.is_empty() {
             let read = self.consumer.pop_slice(&mut self.io_scratch);
             if read == 0 {
                 break;
             }
-            let mut written = 0;
+            let mut written = 0usize;
             while written < read {
                 let n = self.output.write_samples(&self.io_scratch[written..read])?;
                 if n == 0 {
-                    return Err(AudioError::Output(
-                        "audio output backend accepted 0 samples".to_string(),
-                    ));
+                    self.pending_out
+                        .extend_from_slice(&self.io_scratch[written..read]);
+                    return Ok((total_written, true));
                 }
                 written += n;
+                total_written += n;
+                if written < read {
+                    // Partial write accepted: preserve the remainder for the next tick
+                    // instead of spinning on a full real-time ring buffer.
+                    self.pending_out
+                        .extend_from_slice(&self.io_scratch[written..read]);
+                    return Ok((total_written, true));
+                }
             }
         }
-        Ok(())
+        Ok((total_written, false))
     }
 }
 
@@ -870,5 +1046,153 @@ mod tests {
         engine.set_muted(true);
         engine.render_frames(50).expect("render muted");
         assert!(engine.output().captured_samples().iter().all(|&s| s == 0.0));
+    }
+
+    /// Test sink simulating a bounded CPAL ring buffer that can report either exact
+    /// capacity (`report_available_space = true`) or the trait default `usize::MAX`
+    /// (`report_available_space = false`, like wrapper backends).
+    struct BoundedRingAudioOutput {
+        format: AudioFormat,
+        capacity_samples: usize,
+        queued: Vec<f32>,
+        all_drained: Vec<f32>,
+        report_available_space: bool,
+    }
+
+    impl BoundedRingAudioOutput {
+        fn new(capacity_samples: usize, report_available_space: bool) -> Self {
+            Self {
+                format: AudioFormat {
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+                capacity_samples,
+                queued: Vec::with_capacity(capacity_samples),
+                all_drained: Vec::new(),
+                report_available_space,
+            }
+        }
+
+        fn drain_samples(&mut self, max_samples: usize) {
+            let n = max_samples.min(self.queued.len());
+            self.all_drained.extend(self.queued.drain(..n));
+        }
+    }
+
+    impl AudioOutputBackend for BoundedRingAudioOutput {
+        fn name(&self) -> &str {
+            "bounded-test"
+        }
+
+        fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+            Ok(Vec::new())
+        }
+
+        fn write_samples(&mut self, samples: &[f32]) -> Result<usize, AudioError> {
+            let free = self.capacity_samples.saturating_sub(self.queued.len());
+            let n = samples.len().min(free);
+            self.queued.extend_from_slice(&samples[..n]);
+            Ok(n)
+        }
+
+        fn current_format(&self) -> AudioFormat {
+            self.format
+        }
+
+        fn set_format(&mut self, format: AudioFormat) -> Result<(), AudioError> {
+            self.format = format;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), AudioError> {
+            self.queued.clear();
+            Ok(())
+        }
+
+        fn available_space(&self) -> usize {
+            if self.report_available_space {
+                self.capacity_samples.saturating_sub(self.queued.len())
+            } else {
+                usize::MAX
+            }
+        }
+    }
+
+    #[test]
+    fn render_frames_paces_bounded_output_without_dropping_samples() {
+        let total_frames = 2500;
+        let expected: Vec<f32> = (0..(total_frames * 2))
+            .map(|i| ((i % 97) as f32 - 48.0) / 100.0)
+            .collect();
+
+        // Test both: (a) backend reporting exact available_space(), and
+        // (b) backend using default usize::MAX available_space() with partial writes.
+        for report_space in [true, false] {
+            for enable_eq in [false, true] {
+                let mut ref_engine = AudioEngine::new(CaptureAudioOutput::new(AudioFormat {
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                }));
+                if enable_eq {
+                    ref_engine.eq_mut().enabled = true;
+                    ref_engine.eq_mut().set_band_gain(5, 6.0);
+                }
+                ref_engine
+                    .load_pcm(
+                        synthetic_metadata(48_000, 2, total_frames, "Reference"),
+                        expected.clone(),
+                        local_policy(),
+                    )
+                    .expect("load ref");
+                ref_engine
+                    .render_frames(total_frames)
+                    .expect("render ref");
+                let reference_pcm = ref_engine.output().captured_samples().to_vec();
+
+                // Simulate a tiny 256-sample (~2.6ms) CPAL buffer pumped at 2.67x overspeed
+                // (requesting 1024 frames while hardware drains only 384 frames per tick).
+                let mut engine = AudioEngine::new(BoundedRingAudioOutput::new(512, report_space));
+                if enable_eq {
+                    engine.eq_mut().enabled = true;
+                    engine.eq_mut().set_band_gain(5, 6.0);
+                }
+                engine
+                    .load_pcm(
+                        synthetic_metadata(48_000, 2, total_frames, "Paced"),
+                        expected.clone(),
+                        local_policy(),
+                    )
+                    .expect("load paced");
+
+                let mut safety_ticks = 0;
+                while !engine.is_track_ended() && safety_ticks < 200 {
+                    // Call render_frames(1024) repeatedly even when buffer is completely full!
+                    let _ = engine
+                        .render_frames(1024)
+                        .expect("full output must pace cleanly, never error");
+                    // Calling again immediately while still full must return Ok(0) and drop nothing.
+                    assert_eq!(engine.render_frames(1024).expect("full retry"), 0);
+                    // Hardware callback drains 180 frames (360 samples) — non-multiple of chunk size.
+                    engine.output_mut().drain_samples(360);
+                    safety_ticks += 1;
+                }
+                engine.output_mut().drain_samples(usize::MAX);
+
+                assert!(
+                    engine.is_track_ended(),
+                    "track should complete cleanly (report_space={report_space}, eq={enable_eq})"
+                );
+                assert_eq!(
+                    engine.output().all_drained.len(),
+                    reference_pcm.len(),
+                    "zero samples may be dropped (report_space={report_space}, eq={enable_eq})"
+                );
+                assert_eq!(
+                    engine.output().all_drained,
+                    reference_pcm,
+                    "paced output must be bit-exact (report_space={report_space}, eq={enable_eq})"
+                );
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.media.AudioAttributes;
@@ -16,10 +17,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,6 +33,7 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -42,7 +46,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.List;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -53,14 +60,19 @@ import javax.crypto.spec.GCMParameterSpec;
  *
  * - Zero embedded WebView authentication (all OAuth uses system browser / Chrome Custom Tabs)
  * - Zero cookie harvesting (no SAPISID / sp_dc extraction, no User-Agent tampering)
- * - Android Keystore AES-256-GCM encrypted token storage (zero plaintext fallback)
- * - Visible-only official YouTube IFrame Player (>= 220x220 dp, controls:1, pauses immediately
- *   when hidden, paused, or backgrounded — zero hidden/background audio extraction)
+ * - Android Keystore AES-256-GCM encrypted token storage with key-bound AAD (zero plaintext fallback)
+ * - Visible-only official YouTube IFrame Player (>= 220x220 dp, controls:1, strict origin & URL
+ *   allowlist, pauses immediately when hidden/paused/backgrounded — zero hidden autoplay)
+ * - In-memory volatile telemetry bridge (zero 400ms fsync flash wear)
+ * - Full 4-side safe-area insets + dynamic density/fontScale refresh on configuration change
  * - Sub-60 ms MediaStore local audio scanner
  */
 public class MainActivity extends NativeActivity {
     private static final String TAG = "ZeroLogMusic";
     private static final String KEYSTORE_ALIAS = "zerolog_music_token_aes256";
+    private static final String YT_APP_ORIGIN = "https://ch.zerolog.musicplayer";
+    private static final String YT_APP_BASE_URL = YT_APP_ORIGIN + "/";
+    private static final int SECRET_BLOB_VERSION_V2_AAD = 2;
     private static final int REQ_MEDIA_PERMISSION = 4201;
     private static final int MIN_YT_VIEWPORT_DP = 220;
     private static volatile MainActivity activeInstance = null;
@@ -69,9 +81,12 @@ public class MainActivity extends NativeActivity {
     private AudioFocusRequest focusRequest;
     private boolean focusRequested = false;
 
+    private volatile float cachedLeftInsetDp = 0.0f;
     private volatile float cachedTopInsetDp = 34.0f;
+    private volatile float cachedRightInsetDp = 0.0f;
     private volatile float cachedBottomInsetDp = 20.0f;
     private volatile float cachedDensity = 3.0f;
+    private volatile float cachedFontScale = 1.0f;
 
     // Lazy official visible YouTube IFrame Player host (never allocated at cold start)
     private WebView ytPlayerView = null;
@@ -79,8 +94,10 @@ public class MainActivity extends NativeActivity {
     private volatile String ytCurrentVideoId = "";
     private volatile boolean ytIsPlaying = false;
     private volatile boolean ytViewportVisible = false;
+    private volatile boolean ytPendingPlayWhenVisible = false;
     private volatile long ytPositionMs = 0L;
     private volatile long ytDurationMs = 0L;
+    private volatile String ytStateJson = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -114,12 +131,44 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    private void updateDisplayMetricsAndInsets() {
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        refreshDisplayMetrics(newConfig);
+        try {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null) {
+                decor.requestApplyInsets();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Insets refresh on config change skipped: " + t.getMessage());
+        }
+    }
+
+    private void refreshDisplayMetrics(Configuration config) {
         try {
             DisplayMetrics dm = getResources().getDisplayMetrics();
             if (dm != null && dm.density > 0.5f) {
                 cachedDensity = dm.density;
+            } else if (config != null && config.densityDpi > 0) {
+                float d = config.densityDpi / 160.0f;
+                if (d > 0.5f) {
+                    cachedDensity = d;
+                }
             }
+            Configuration effectiveCfg = config != null ? config : getResources().getConfiguration();
+            if (effectiveCfg != null && effectiveCfg.fontScale > 0.1f) {
+                cachedFontScale = effectiveCfg.fontScale;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Display metrics refresh skipped: " + t.getMessage());
+        }
+    }
+
+    private void updateDisplayMetricsAndInsets() {
+        try {
+            refreshDisplayMetrics(null);
+
             int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
             if (resId > 0) {
                 cachedTopInsetDp = getResources().getDimensionPixelSize(resId) / cachedDensity;
@@ -130,21 +179,47 @@ public class MainActivity extends NativeActivity {
             }
 
             View decor = getWindow() != null ? getWindow().getDecorView() : null;
-            if (decor != null && Build.VERSION.SDK_INT >= 30) {
+            if (decor != null) {
                 decor.setOnApplyWindowInsetsListener((v, insets) -> {
                     try {
-                        android.graphics.Insets sys = insets.getInsets(
-                                WindowInsets.Type.statusBars()
-                                        | WindowInsets.Type.navigationBars()
-                                        | WindowInsets.Type.displayCutout());
-                        if (cachedDensity > 0.5f) {
-                            cachedTopInsetDp = Math.max(sys.top / cachedDensity, 24.0f);
-                            cachedBottomInsetDp = Math.max(sys.bottom / cachedDensity, 12.0f);
+                        float density = cachedDensity;
+                        if (density > 0.5f) {
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                android.graphics.Insets sys = insets.getInsets(
+                                        WindowInsets.Type.statusBars()
+                                                | WindowInsets.Type.navigationBars()
+                                                | WindowInsets.Type.displayCutout());
+                                cachedLeftInsetDp = Math.max(sys.left / density, 0.0f);
+                                cachedTopInsetDp = Math.max(sys.top / density, 0.0f);
+                                cachedRightInsetDp = Math.max(sys.right / density, 0.0f);
+                                cachedBottomInsetDp = Math.max(sys.bottom / density, 0.0f);
+                            } else {
+                                @SuppressWarnings("deprecation")
+                                int left = insets.getSystemWindowInsetLeft();
+                                @SuppressWarnings("deprecation")
+                                int top = insets.getSystemWindowInsetTop();
+                                @SuppressWarnings("deprecation")
+                                int right = insets.getSystemWindowInsetRight();
+                                @SuppressWarnings("deprecation")
+                                int bottom = insets.getSystemWindowInsetBottom();
+                                DisplayCutout cutout = insets.getDisplayCutout();
+                                if (cutout != null) {
+                                    left = Math.max(left, cutout.getSafeInsetLeft());
+                                    top = Math.max(top, cutout.getSafeInsetTop());
+                                    right = Math.max(right, cutout.getSafeInsetRight());
+                                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                                }
+                                cachedLeftInsetDp = Math.max(left / density, 0.0f);
+                                cachedTopInsetDp = Math.max(top / density, 0.0f);
+                                cachedRightInsetDp = Math.max(right / density, 0.0f);
+                                cachedBottomInsetDp = Math.max(bottom / density, 0.0f);
+                            }
                         }
                     } catch (Throwable ignored) {
                     }
                     return v.onApplyWindowInsets(insets);
                 });
+                decor.requestApplyInsets();
             }
         } catch (Throwable t) {
             Log.w(TAG, "Insets read skipped: " + t.getMessage());
@@ -260,6 +335,10 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /**
+     * Durable atomic write with fsync — used strictly for low-frequency credential/OAuth/scan files,
+     * never for high-frequency telemetry ticks.
+     */
     private void writePrivateFile(String filename, String content) {
         try {
             File dir = getFilesDir();
@@ -283,19 +362,48 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /**
+     * Non-fsync compatibility write for ephemeral telemetry (avoids 400ms NAND flash wear).
+     */
+    private void writePrivateFileNoSync(String filename, String content) {
+        try {
+            File dir = getFilesDir();
+            if (dir != null) {
+                File tmp = new File(dir, filename + ".tmp");
+                File out = new File(dir, filename);
+                try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
+                    fos.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                if (!tmp.renameTo(out)) {
+                    try (FileOutputStream fos = new FileOutputStream(out, false)) {
+                        fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void writeCrashLog(String text) {
         writePrivateFile("last_java_crash.txt", text);
     }
 
     // =========================================================================
-    // Android Keystore AES-256-GCM Secure Token Storage (Zero Plaintext Fallback)
+    // Android Keystore AES-256-GCM Secure Token Storage with Key-Bound AAD
+    // (Zero Plaintext Fallback; graceful handling of invalidated keys & v1 blobs)
     // =========================================================================
 
     private SecretKey getOrCreateKeystoreKey() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         if (ks.containsAlias(KEYSTORE_ALIAS)) {
-            return ((KeyStore.SecretKeyEntry) ks.getEntry(KEYSTORE_ALIAS, null)).getSecretKey();
+            KeyStore.Entry entry = ks.getEntry(KEYSTORE_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+            ks.deleteEntry(KEYSTORE_ALIAS);
         }
         KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         kg.init(new KeyGenParameterSpec.Builder(
@@ -306,6 +414,36 @@ public class MainActivity extends NativeActivity {
                 .setKeySize(256)
                 .build());
         return kg.generateKey();
+    }
+
+    private void resetInvalidatedKeystoreKey() {
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEYSTORE_ALIAS)) {
+                ks.deleteEntry(KEYSTORE_ALIAS);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Keystore reset skipped: " + t.getMessage());
+        }
+        clearAllSecureSecrets();
+    }
+
+    private void clearAllSecureSecrets() {
+        try {
+            File dir = getFilesDir();
+            if (dir == null) return;
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            for (File f : files) {
+                String name = f.getName();
+                if (name.startsWith("sec_") && name.endsWith(".enc")) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static String sanitizeSecretKey(String key) {
@@ -320,21 +458,35 @@ public class MainActivity extends NativeActivity {
         return sb.toString();
     }
 
+    private boolean encryptAndStoreSecret(String safeKey, String plaintext) throws Exception {
+        SecretKey sk = getOrCreateKeystoreKey();
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, sk);
+        cipher.updateAAD(safeKey.getBytes(StandardCharsets.UTF_8));
+        byte[] iv = cipher.getIV();
+        byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+        JSONObject blob = new JSONObject();
+        blob.put("v", SECRET_BLOB_VERSION_V2_AAD);
+        blob.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+        blob.put("ct", Base64.encodeToString(ct, Base64.NO_WRAP));
+        writePrivateFile("sec_" + safeKey + ".enc", blob.toString());
+        return true;
+    }
+
     public boolean saveSecureSecretInstance(String key, String plaintext) {
         String safe = sanitizeSecretKey(key);
         if (safe.isEmpty() || plaintext == null) return false;
         try {
-            SecretKey sk = getOrCreateKeystoreKey();
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, sk);
-            byte[] iv = cipher.getIV();
-            byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
-            JSONObject blob = new JSONObject();
-            blob.put("v", 1);
-            blob.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
-            blob.put("ct", Base64.encodeToString(ct, Base64.NO_WRAP));
-            writePrivateFile("sec_" + safe + ".enc", blob.toString());
-            return true;
+            return encryptAndStoreSecret(safe, plaintext);
+        } catch (KeyPermanentlyInvalidatedException kpie) {
+            Log.w(TAG, "Keystore key permanently invalidated during save; rotating key");
+            resetInvalidatedKeystoreKey();
+            try {
+                return encryptAndStoreSecret(safe, plaintext);
+            } catch (Throwable retryErr) {
+                Log.e(TAG, "Keystore encrypt retry failed (refusing plaintext fallback)");
+                return false;
+            }
         } catch (Throwable t) {
             Log.e(TAG, "Keystore encrypt failed (refusing plaintext fallback)");
             return false;
@@ -344,20 +496,47 @@ public class MainActivity extends NativeActivity {
     public String loadSecureSecretInstance(String key) {
         String safe = sanitizeSecretKey(key);
         if (safe.isEmpty()) return "";
+        File f = null;
         try {
             File dir = getFilesDir();
             if (dir == null) return "";
-            File f = new File(dir, "sec_" + safe + ".enc");
+            f = new File(dir, "sec_" + safe + ".enc");
             if (!f.exists()) return "";
             byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
             JSONObject blob = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            int version = blob.optInt("v", 1);
             byte[] iv = Base64.decode(blob.getString("iv"), Base64.NO_WRAP);
             byte[] ct = Base64.decode(blob.getString("ct"), Base64.NO_WRAP);
             SecretKey sk = getOrCreateKeystoreKey();
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
-            byte[] pt = cipher.doFinal(ct);
-            return new String(pt, StandardCharsets.UTF_8);
+
+            if (version >= SECRET_BLOB_VERSION_V2_AAD) {
+                // Strictly verify key-bound AAD (never fall back to unauthenticated key binding).
+                cipher.updateAAD(safe.getBytes(StandardCharsets.UTF_8));
+                byte[] pt = cipher.doFinal(ct);
+                return new String(pt, StandardCharsets.UTF_8);
+            } else {
+                // Legacy v0.2.0 ciphertext without AAD: decrypt and migrate in place to v2 AAD.
+                byte[] pt = cipher.doFinal(ct);
+                String plaintext = new String(pt, StandardCharsets.UTF_8);
+                try {
+                    encryptAndStoreSecret(safe, plaintext);
+                } catch (Throwable ignored) {
+                }
+                return plaintext;
+            }
+        } catch (KeyPermanentlyInvalidatedException kpie) {
+            Log.w(TAG, "Keystore key permanently invalidated during load; clearing stale secrets");
+            resetInvalidatedKeystoreKey();
+            return "";
+        } catch (AEADBadTagException badTag) {
+            Log.w(TAG, "Keystore AEAD verification failed for key " + safe + "; clearing unreadable blob");
+            if (f != null && f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            return "";
         } catch (Throwable t) {
             Log.w(TAG, "Keystore decrypt failed for key " + safe);
             return "";
@@ -384,16 +563,45 @@ public class MainActivity extends NativeActivity {
     // JNI Instance Methods called from Rust (zero-panic, UI-thread safe)
     // =========================================================================
 
+    public float getLeftInsetDpInstance() {
+        return cachedLeftInsetDp;
+    }
+
     public float getTopInsetDpInstance() {
         return cachedTopInsetDp;
+    }
+
+    public float getRightInsetDpInstance() {
+        return cachedRightInsetDp;
     }
 
     public float getBottomInsetDpInstance() {
         return cachedBottomInsetDp;
     }
 
+    public float[] getSafeAreaInsetsDpInstance() {
+        return new float[]{
+                cachedLeftInsetDp,
+                cachedTopInsetDp,
+                cachedRightInsetDp,
+                cachedBottomInsetDp
+        };
+    }
+
     public float getDensityInstance() {
         return cachedDensity;
+    }
+
+    public float getFontScaleInstance() {
+        return cachedFontScale;
+    }
+
+    public String getYtPlayerStateJson() {
+        return ytStateJson;
+    }
+
+    public String getYtPlayerStateJsonInstance() {
+        return ytStateJson;
     }
 
     public void requestAudioPermissionInstance() {
@@ -500,8 +708,60 @@ public class MainActivity extends NativeActivity {
     // =========================================================================
     // Lazy Official Visible YouTube IFrame Player Host
     // Enforces YouTube RMF: >= 220x220 dp visible surface, official controls:1,
-    // ads untouched, immediate pause whenever hidden or backgrounded.
+    // ads untouched, strict origin/URL/permission allowlists, immediate pause
+    // whenever hidden or backgrounded (zero hidden autoplay).
     // =========================================================================
+
+    private static boolean isAllowedYouTubeOrigin(Uri origin) {
+        if (origin == null) return false;
+        String scheme = origin.getScheme();
+        String host = origin.getHost();
+        int port = origin.getPort();
+        boolean standardPort = (port == -1 || port == 443);
+        return "https".equalsIgnoreCase(scheme)
+                && standardPort
+                && ("www.youtube.com".equalsIgnoreCase(host)
+                    || "www.youtube-nocookie.com".equalsIgnoreCase(host));
+    }
+
+    private static boolean isAllowedYouTubeWebViewUrl(Uri uri) {
+        if (uri == null) return false;
+        String raw = uri.toString();
+        if ("about:blank".equals(raw)) {
+            return true;
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        int port = uri.getPort();
+        boolean standardPort = (port == -1 || port == 443);
+        if (!"https".equalsIgnoreCase(scheme) || !standardPort || host == null) {
+            return false;
+        }
+        if ("ch.zerolog.musicplayer".equalsIgnoreCase(host)) {
+            return true;
+        }
+        if ("www.youtube.com".equalsIgnoreCase(host)
+                || "www.youtube-nocookie.com".equalsIgnoreCase(host)) {
+            String path = uri.getPath();
+            if (path == null) return false;
+            return path.startsWith("/embed/")
+                    || path.equals("/iframe_api")
+                    || path.startsWith("/s/player/");
+        }
+        return false;
+    }
+
+    private boolean handleWebViewNavigation(Uri uri) {
+        if (isAllowedYouTubeWebViewUrl(uri)) {
+            return false;
+        }
+        // Prevent @JavascriptInterface NmpBridge exposure to third-party or arbitrary pages:
+        // open safe HTTPS links externally via ACTION_VIEW and block all non-HTTPS navigations.
+        if (uri != null && "https".equalsIgnoreCase(uri.getScheme())) {
+            openExternalUrlInstance(uri.toString());
+        }
+        return true;
+    }
 
     private void ensureYtPlayerHost() {
         if (ytPlayerView != null) return;
@@ -518,8 +778,19 @@ public class MainActivity extends NativeActivity {
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
             ws.setMediaPlaybackRequiresUserGesture(false);
+            ws.setAllowContentAccess(false);
+            ws.setAllowFileAccess(false);
+            ws.setGeolocationEnabled(false);
+            if (Build.VERSION.SDK_INT >= 26) {
+                ws.setSafeBrowsingEnabled(true);
+            }
 
             wv.addJavascriptInterface(new Object() {
+                @JavascriptInterface
+                public boolean isViewportVisible() {
+                    return ytViewportVisible;
+                }
+
                 @JavascriptInterface
                 public void onState(boolean playing, long posMs, long durMs) {
                     ytIsPlaying = playing;
@@ -531,7 +802,13 @@ public class MainActivity extends NativeActivity {
                         o.put("playing", ytIsPlaying);
                         o.put("position_ms", ytPositionMs);
                         o.put("duration_ms", ytDurationMs);
-                        writePrivateFile("yt_player_state.json", o.toString());
+                        String json = o.toString();
+                        String prev = ytStateJson;
+                        ytStateJson = json;
+                        // Compatibility file write without fsync (zero 400ms flash wear); skip unchanged ticks.
+                        if (!json.equals(prev)) {
+                            writePrivateFileNoSync("yt_player_state.json", json);
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -540,13 +817,49 @@ public class MainActivity extends NativeActivity {
             wv.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onPermissionRequest(PermissionRequest request) {
+                    if (request == null) return;
                     try {
-                        request.grant(request.getResources());
-                    } catch (Throwable ignored) {
+                        if (!isAllowedYouTubeOrigin(request.getOrigin())) {
+                            request.deny();
+                            return;
+                        }
+                        String[] requested = request.getResources();
+                        List<String> granted = new ArrayList<>();
+                        if (requested != null) {
+                            for (String res : requested) {
+                                if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(res)) {
+                                    granted.add(res);
+                                }
+                            }
+                        }
+                        if (!granted.isEmpty()) {
+                            request.grant(granted.toArray(new String[0]));
+                        } else {
+                            request.deny();
+                        }
+                    } catch (Throwable t) {
+                        try {
+                            request.deny();
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             });
-            wv.setWebViewClient(new WebViewClient());
+
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    Uri uri = request != null ? request.getUrl() : null;
+                    return handleWebViewNavigation(uri);
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    Uri uri = url != null ? Uri.parse(url) : null;
+                    return handleWebViewNavigation(uri);
+                }
+            });
 
             ytOverlayHost.addView(wv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -564,6 +877,7 @@ public class MainActivity extends NativeActivity {
 
     private void pauseYtPlayerForVisibility(String reason) {
         ytViewportVisible = false;
+        ytPendingPlayWhenVisible = false;
         ytIsPlaying = false;
         if (ytPlayerView != null) {
             try {
@@ -588,33 +902,42 @@ public class MainActivity extends NativeActivity {
                 ensureYtPlayerHost();
                 if (ytPlayerView == null) return;
                 ytCurrentVideoId = videoId;
-                ytIsPlaying = true;
+                ytIsPlaying = false;
+                ytPendingPlayWhenVisible = true;
                 ytPositionMs = 0L;
                 ytDurationMs = 0L;
-                // Official YouTube IFrame Player API: controls:1, visible player, ads & attribution untouched
-                String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                // Official YouTube IFrame Player API:
+                // - Base URL & origin bound to https://ch.zerolog.musicplayer
+                // - strict-origin-when-cross-origin referrer policy
+                // - autoplay:0 + runtime visibility gate via NmpBridge.isViewportVisible()
+                //   eliminating any hidden-autoplay race while the iframe loads asynchronously.
+                String html = "<!doctype html><html><head>"
+                        + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        + "<meta name='referrer' content='strict-origin-when-cross-origin'>"
                         + "<style>html,body,#p{margin:0;padding:0;width:100%;height:100%;background:#030303;overflow:hidden;}</style>"
                         + "</head><body><div id='p'></div><script>"
                         + "var tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.appendChild(tag);"
                         + "var player=null;"
+                        + "function isVis(){try{return typeof NmpBridge!=='undefined'&&NmpBridge.isViewportVisible();}catch(_){return false;}}"
                         + "function onYouTubeIframeAPIReady(){"
                         + "player=new YT.Player('p',{width:'100%',height:'100%',videoId:'" + videoId + "',"
-                        + "playerVars:{autoplay:1,playsinline:1,controls:1,rel:0},"
-                        + "events:{onReady:function(e){try{e.target.playVideo();}catch(_){}},"
-                        + "onStateChange:function(e){report();}}});"
+                        + "playerVars:{autoplay:0,playsinline:1,controls:1,rel:0,enablejsapi:1,origin:'" + YT_APP_ORIGIN + "'},"
+                        + "events:{onReady:function(e){try{if(isVis()){e.target.playVideo();}}catch(_){}},"
+                        + "onStateChange:function(e){try{if((e.data===1||e.data===3)&&!isVis()){e.target.pauseVideo();}}catch(_){}report();}}});"
                         + "setInterval(report, 400);"
                         + "}"
                         + "function report(){if(!player||!player.getPlayerState)return;"
                         + "var st=player.getPlayerState();"
                         + "var playing=(st===1||st===3);"
+                        + "if(playing&&!isVis()){try{player.pauseVideo();}catch(_){}playing=false;}"
                         + "var pos=Math.floor((player.getCurrentTime?player.getCurrentTime():0)*1000);"
                         + "var dur=Math.floor((player.getDuration?player.getDuration():0)*1000);"
                         + "try{NmpBridge.onState(playing,pos,dur);}catch(_){}}"
-                        + "function nmpSetPlay(p){if(!player)return;try{if(p)player.playVideo();else player.pauseVideo();report();}catch(_){}}"
+                        + "function nmpSetPlay(p){if(!player)return;try{if(p){if(!isVis())return;player.playVideo();}else{player.pauseVideo();}report();}catch(_){}}"
                         + "function nmpSeekMs(ms){if(!player)return;try{player.seekTo(ms/1000.0,true);report();}catch(_){}}"
                         + "function nmpStop(){if(!player)return;try{player.stopVideo();report();}catch(_){}}"
                         + "</script></body></html>";
-                ytPlayerView.loadDataWithBaseURL("https://www.youtube.com/", html, "text/html", "utf-8", null);
+                ytPlayerView.loadDataWithBaseURL(YT_APP_BASE_URL, html, "text/html", "utf-8", null);
             } catch (Throwable t) {
                 Log.e(TAG, "ytPlayVideo failed", t);
             }
@@ -626,6 +949,9 @@ public class MainActivity extends NativeActivity {
             if (playing && !ytViewportVisible) {
                 // Never allow playback while viewport is hidden
                 return;
+            }
+            if (!playing) {
+                ytPendingPlayWhenVisible = false;
             }
             if (ytPlayerView != null) {
                 try {
@@ -651,7 +977,11 @@ public class MainActivity extends NativeActivity {
         runOnUiThread(() -> {
             ytIsPlaying = false;
             ytViewportVisible = false;
+            ytPendingPlayWhenVisible = false;
             ytCurrentVideoId = "";
+            ytPositionMs = 0L;
+            ytDurationMs = 0L;
+            ytStateJson = "";
             if (ytOverlayHost != null) {
                 ytOverlayHost.setVisibility(View.GONE);
             }
@@ -684,6 +1014,13 @@ public class MainActivity extends NativeActivity {
                     ytOverlayHost.setVisibility(View.VISIBLE);
                     ytOverlayHost.bringToFront();
                     ytViewportVisible = true;
+                    if (ytPendingPlayWhenVisible && ytPlayerView != null && !ytCurrentVideoId.isEmpty()) {
+                        ytPendingPlayWhenVisible = false;
+                        try {
+                            ytPlayerView.evaluateJavascript("nmpSetPlay(true);", null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 } else {
                     pauseYtPlayerForVisibility("viewport_hidden");
                     ytOverlayHost.setVisibility(View.GONE);

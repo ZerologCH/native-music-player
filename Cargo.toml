@@ -12,6 +12,13 @@ members = [
     "crates/providers",
     "crates/ui",
     "crates/test-support",
+    "crates/music-power",
+    "crates/music-sdk",
+    "crates/transfer-core",
+    "crates/transfer-formats",
+    "crates/transfer-provider-api",
+    "crates/transfer-spotify",
+    "crates/transfer-youtube",
 ]
 
 [workspace.package]
@@ -34,6 +41,13 @@ nmp-platform = { path = "crates/platform" }
 nmp-providers = { path = "crates/providers", default-features = false }
 nmp-ui = { path = "crates/ui" }
 nmp-test-support = { path = "crates/test-support" }
+music-power = { path = "crates/music-power" }
+music-sdk = { path = "crates/music-sdk" }
+transfer-core = { path = "crates/transfer-core" }
+transfer-formats = { path = "crates/transfer-formats" }
+transfer-provider-api = { path = "crates/transfer-provider-api" }
+transfer-spotify = { path = "crates/transfer-spotify" }
+transfer-youtube = { path = "crates/transfer-youtube" }
 
 anyhow = "1.0"
 async-trait = "0.1"
@@ -42,11 +56,11 @@ bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"
-eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "wgpu", "wayland", "x11"] }
 egui = "0.31.1"
 egui-wgpu = "0.31.1"
 futures = "0.3"
-keyring = "3.6"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 md-5 = "0.10"
 parking_lot = "0.12"
 rand = "0.8"

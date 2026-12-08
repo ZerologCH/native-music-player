@@ -100,7 +100,7 @@ mod tests {
 
         {
             let storage = Storage::open(&db_path).expect("open disk storage");
-            assert_eq!(storage.schema_version().expect("schema version"), 1);
+            assert_eq!(storage.schema_version().expect("schema version"), 2);
             assert_eq!(
                 storage.run_migrations().expect("idempotent re-run"),
                 0,
@@ -121,7 +121,7 @@ mod tests {
         }
 
         let reopened = Storage::open(&db_path).expect("reopen existing disk storage");
-        assert_eq!(reopened.schema_version().expect("schema version"), 1);
+        assert_eq!(reopened.schema_version().expect("schema version"), 2);
         assert_eq!(reopened.run_migrations().expect("idempotent reopen"), 0);
     }
 
@@ -742,5 +742,82 @@ mod tests {
             !restored_after_tamper.autoplay_on_restart,
             "load_session must force autoplay_on_restart = false even if DB JSON has true"
         );
+    }
+
+    #[test]
+    fn fts5_search_syncs_on_upsert_update_purge_and_handles_short_and_special_queries() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        let acc_a = AccountId("alice".to_string());
+        let acc_b = AccountId("bob".to_string());
+
+        let t1 = make_track(
+            ProviderId::Local,
+            &acc_a,
+            "t1",
+            "Nocturne \"OR\" *Star*",
+            "Alpine Consort",
+            "ZX Sessions",
+        );
+        let t2 = make_track(
+            ProviderId::Local,
+            &acc_b,
+            "t2",
+            "Nocturne \"OR\" *Star*",
+            "Alpine Consort",
+            "ZX Sessions",
+        );
+        storage
+            .upsert_tracks(&[t1.clone(), t2.clone()])
+            .expect("upsert initial tracks");
+
+        // FTS5 query (>= 3 chars) with quotes and FTS5 operators must not error or leak across accounts.
+        let special_hits = storage
+            .search_tracks(ProviderId::Local, &acc_a, "\"OR\" *star*", 10)
+            .expect("fts5 special chars");
+        assert_eq!(special_hits, vec![t1.clone()]);
+
+        // Short query (< 3 chars) falls back cleanly to LIKE.
+        let short_hits = storage
+            .search_tracks(ProviderId::Local, &acc_a, "zx", 10)
+            .expect("short fallback search");
+        assert_eq!(short_hits, vec![t1.clone()]);
+
+        // Conflict update syncs FTS5: old text stops matching, new text matches.
+        let mut t1_updated = t1.clone();
+        t1_updated.title = "Solstice Drift".to_string();
+        storage
+            .upsert_tracks(&[t1_updated.clone()])
+            .expect("upsert conflict update");
+
+        assert!(storage
+            .search_tracks(ProviderId::Local, &acc_a, "nocturne", 10)
+            .expect("old title absent")
+            .is_empty());
+        assert_eq!(
+            storage
+                .search_tracks(ProviderId::Local, &acc_a, "solstice", 10)
+                .expect("new title found"),
+            vec![t1_updated]
+        );
+
+        // Purge account A: removes A from FTS5 while keeping B intact.
+        storage
+            .purge_provider_account(ProviderId::Local, &acc_a)
+            .expect("purge acc_a");
+        assert!(storage
+            .search_tracks(ProviderId::Local, &acc_a, "solstice", 10)
+            .expect("purged account empty")
+            .is_empty());
+        assert_eq!(
+            storage
+                .search_tracks(ProviderId::Local, &acc_b, "nocturne", 10)
+                .expect("acc_b preserved"),
+            vec![t2]
+        );
+
+        // Verify FTS5 internal index integrity after insert, conflict update, and purge.
+        storage
+            .execute_sql_for_test("INSERT INTO tracks_fts(tracks_fts) VALUES ('integrity-check');")
+            .expect("fts5 integrity-check must succeed");
     }
 }

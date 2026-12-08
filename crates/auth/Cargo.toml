@@ -11,7 +11,14 @@ description = "Security-first OAuth 2.0 + PKCE (RFC 7636/8252), secret redaction
 
 [features]
 default = []
-os-keyring = ["dep:keyring"]
+os-keyring = [
+    "dep:keyring",
+    "keyring/apple-native",
+    "keyring/windows-native",
+    "keyring/sync-secret-service",
+    "keyring/crypto-rust",
+    "keyring/vendored",
+]
 
 [dependencies]
 nmp-core = { workspace = true }

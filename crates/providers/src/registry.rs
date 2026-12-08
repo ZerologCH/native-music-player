@@ -52,6 +52,16 @@ impl ProviderRegistry {
         ))
     }
 
+    /// Returns `true` if this crate was compiled in standalone YouTube-only mode
+    /// (`--no-default-features --features youtube-standalone`).
+    pub const fn is_youtube_standalone_build() -> bool {
+        cfg!(all(
+            feature = "youtube-standalone",
+            not(feature = "multi-service"),
+            not(feature = "spotify-standalone")
+        ))
+    }
+
     /// Returns `true` if combined multi-service distribution with Spotify has been explicitly
     /// unlocked via the `spotify-approved-combined` Cargo feature.
     pub const fn is_spotify_approved_combined_build() -> bool {
@@ -62,13 +72,20 @@ impl ProviderRegistry {
     ///
     /// - Under the default `multi-service` build, all 14 providers are registered using their
     ///   `::new_default()` constructors (with Spotify in its policy-gated non-mixing posture).
+    /// - Under `--no-default-features` (Core build), only open/non-gated providers are compiled
+    ///   and registered (zero Spotify or YouTube module code).
     /// - Under `--no-default-features --features spotify-standalone`, only
-    ///   [`crate::spotify::SpotifyProvider`] is registered to uphold Spotify Policy III.5/III.11
-    ///   standalone isolation.
+    ///   `SpotifyProvider` is compiled and registered to uphold Spotify Policy III.5/III.11
+    ///   standalone isolation (zero YouTube module code).
+    /// - Under `--no-default-features --features youtube-standalone`, only
+    ///   `YouTubeMusicProvider` is compiled and registered (zero Spotify module code).
     pub fn with_default_providers() -> Self {
         let mut registry = Self::new();
 
-        #[cfg(not(all(feature = "spotify-standalone", not(feature = "multi-service"))))]
+        #[cfg(all(
+            not(all(feature = "spotify-standalone", not(feature = "multi-service"))),
+            not(all(feature = "youtube-standalone", not(feature = "multi-service")))
+        ))]
         {
             registry.register(Arc::new(crate::local::LocalProvider::new_default()));
             registry.register(Arc::new(crate::radio::RadioProvider::new_default()));
@@ -76,7 +93,6 @@ impl ProviderRegistry {
             registry.register(Arc::new(crate::jellyfin::JellyfinProvider::new_default()));
             registry.register(Arc::new(crate::plex::PlexProvider::new_default()));
             registry.register(Arc::new(crate::bandcamp::BandcampProvider::new_default()));
-            registry.register(Arc::new(crate::youtube::YouTubeMusicProvider::new_default()));
             registry.register(Arc::new(crate::apple::AppleMusicProvider::new_default()));
             registry.register(Arc::new(crate::tidal::TidalProvider::new_default()));
             registry.register(Arc::new(
@@ -87,6 +103,16 @@ impl ProviderRegistry {
             registry.register(Arc::new(crate::amazon::AmazonMusicProvider::new_default()));
         }
 
+        #[cfg(all(
+            feature = "provider-youtube",
+            not(all(feature = "spotify-standalone", not(feature = "multi-service")))
+        ))]
+        registry.register(Arc::new(crate::youtube::YouTubeMusicProvider::new_default()));
+
+        #[cfg(all(
+            feature = "provider-spotify",
+            not(all(feature = "youtube-standalone", not(feature = "multi-service")))
+        ))]
         registry.register(Arc::new(crate::spotify::SpotifyProvider::new_default()));
 
         registry
@@ -198,7 +224,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(not(all(feature = "spotify-standalone", not(feature = "multi-service"))))]
+    #[cfg(feature = "multi-service")]
     #[test]
     fn all_14_providers_are_statically_registered() {
         let registry = ProviderRegistry::with_default_providers();
@@ -216,6 +242,18 @@ mod tests {
         }
     }
 
+    #[cfg(all(not(feature = "provider-spotify"), not(feature = "provider-youtube")))]
+    #[test]
+    fn core_build_excludes_spotify_and_youtube_completely() {
+        let registry = ProviderRegistry::with_default_providers();
+
+        assert_eq!(registry.len(), 12);
+        assert!(registry.contains(ProviderId::Local));
+        assert!(registry.contains(ProviderId::Radio));
+        assert!(!registry.contains(ProviderId::Spotify));
+        assert!(!registry.contains(ProviderId::YouTubeMusic));
+    }
+
     #[cfg(all(feature = "spotify-standalone", not(feature = "multi-service")))]
     #[test]
     fn spotify_standalone_registers_only_spotify() {
@@ -223,6 +261,23 @@ mod tests {
 
         assert_eq!(registry.len(), 1);
         assert!(registry.contains(ProviderId::Spotify));
+        assert!(!registry.contains(ProviderId::YouTubeMusic));
+        assert!(!registry.contains(ProviderId::Local));
+    }
+
+    #[cfg(all(
+        feature = "youtube-standalone",
+        not(feature = "multi-service"),
+        not(feature = "spotify-standalone")
+    ))]
+    #[test]
+    fn youtube_standalone_registers_only_youtube() {
+        let registry = ProviderRegistry::with_default_providers();
+
+        assert!(ProviderRegistry::is_youtube_standalone_build());
+        assert_eq!(registry.len(), 1);
+        assert!(registry.contains(ProviderId::YouTubeMusic));
+        assert!(!registry.contains(ProviderId::Spotify));
         assert!(!registry.contains(ProviderId::Local));
     }
 
@@ -230,14 +285,13 @@ mod tests {
     fn youtube_music_and_spotify_never_claim_native_authorized() {
         let registry = ProviderRegistry::with_default_providers();
 
-        let spotify = registry
-            .get(ProviderId::Spotify)
-            .expect("Spotify must be registered");
-        assert_ne!(
-            spotify.capabilities().playback_backend,
-            PlaybackBackend::NativeAuthorized,
-            "Spotify must never falsely claim PlaybackBackend::NativeAuthorized"
-        );
+        if let Some(spotify) = registry.get(ProviderId::Spotify) {
+            assert_ne!(
+                spotify.capabilities().playback_backend,
+                PlaybackBackend::NativeAuthorized,
+                "Spotify must never falsely claim PlaybackBackend::NativeAuthorized"
+            );
+        }
 
         if let Some(youtube) = registry.get(ProviderId::YouTubeMusic) {
             assert_ne!(
@@ -248,7 +302,11 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "spotify-approved-combined"))]
+    #[cfg(all(
+        feature = "provider-spotify",
+        not(feature = "spotify-approved-combined"),
+        not(all(feature = "youtube-standalone", not(feature = "multi-service")))
+    ))]
     #[test]
     fn multi_service_mixing_with_spotify_is_always_rejected_by_default_policy() {
         let registry = ProviderRegistry::with_default_providers();
