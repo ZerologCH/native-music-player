@@ -74,6 +74,22 @@ struct Cli {
     #[arg(long = "bench-10k")]
     bench_10k: bool,
 
+    /// Execute the comprehensive 7-metric reproducible benchmark suite (startup, input-to-render, RAM, CPU/GPU, power, 10k load, low-end readiness).
+    #[arg(long = "bench-full")]
+    bench_full: bool,
+
+    /// Internal/harness fast probe: initialize app + fonts + render Frame 0, print JSON and exit.
+    #[arg(long = "bench-startup-frame")]
+    bench_startup_frame: bool,
+
+    /// Profile label recorded in `--bench-full` output (e.g. `standard`, `low-end-2core`).
+    #[arg(long = "profile-label", default_value = "standard")]
+    profile_label: String,
+
+    /// Output format for `--bench-full`: `both`, `json`, or `markdown`.
+    #[arg(long = "format", default_value = "both")]
+    format: String,
+
     /// Optional local music directory to scan on desktop startup.
     #[arg(long, value_name = "DIR")]
     music_dir: Option<PathBuf>,
@@ -182,6 +198,32 @@ fn main() -> Result<()> {
         let json = serde_json::to_string_pretty(&matrix)
             .context("failed to serialize capabilities matrix JSON")?;
         println!("{json}");
+        return Ok(());
+    }
+
+    if cli.bench_startup_frame {
+        let probe = benchmarks::run_startup_frame_probe()?;
+        println!(
+            "{}",
+            serde_json::to_string(&probe).context("serialize startup probe JSON")?
+        );
+        return Ok(());
+    }
+
+    if cli.bench_full {
+        let report = benchmarks::run_bench_full(&cli.profile_label)?;
+        match cli.format.as_str() {
+            "json" => println!("{}", report.format_json_pretty()?),
+            "markdown" => println!("{}", report.format_markdown()),
+            _ => {
+                println!("{}", report.format_json_pretty()?);
+                println!();
+                println!("{}", report.format_markdown());
+            }
+        }
+        if !report.all_checks_passed {
+            bail!("one or more full benchmark checks failed");
+        }
         return Ok(());
     }
 
