@@ -1,0 +1,602 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "registry_version": "2.0.0",
+  "project": "ZeroLog Music (native-music-player)",
+  "branch": "feat/compliance-security-v021",
+  "maintainer": "ZeroLog (info@zerolog.ch)",
+  "review_date": "2026-12-08",
+  "disclaimer": "Engineering compliance and approval registry only. Not legal advice or third-party certification. External provider permissions remain BLOCKED until explicit written authorization is recorded.",
+  "editions": [
+    {
+      "id": "core",
+      "name": "ZeroLog Music Core",
+      "cargo_profile": "core / local-first",
+      "commercial_streaming_enabled": false,
+      "distribution_status": "READY_PENDING_OWNER_GATE_G8"
+    },
+    {
+      "id": "multi-provider-gated",
+      "name": "ZeroLog Music Multi-Provider [Gated]",
+      "cargo_profile": "multi-service,os-keyring",
+      "commercial_streaming_enabled": false,
+      "distribution_status": "GATED_PENDING_G4_AND_G8"
+    },
+    {
+      "id": "youtube-proposal",
+      "name": "YouTube Music Integration Proposal",
+      "cargo_profile": "youtube-proposal (isolated single-provider evaluation)",
+      "commercial_streaming_enabled": false,
+      "distribution_status": "BLOCKED_PENDING_GOOGLE_YOUTUBE_APPROVAL"
+    },
+    {
+      "id": "spotify-proposal",
+      "name": "Spotify Integration Proposal",
+      "cargo_profile": "spotify-standalone (--no-default-features --features spotify-standalone)",
+      "commercial_streaming_enabled": false,
+      "distribution_status": "BLOCKED_PENDING_SPOTIFY_WRITTEN_APPROVAL"
+    }
+  ],
+  "entries": [
+    {
+      "id": "CMP-LOC-01",
+      "provider": "local",
+      "category": "playback_and_dsp",
+      "editions": ["core", "multi-provider-gated"],
+      "endpoints": [],
+      "scopes": [],
+      "playback_path": "NativeAuthorized (Symphonia 0.5.4 + TenBandEq + ReplayGain -> WASAPI / PipeWire / ALSA / Oboe AAudio)",
+      "cache_rule": "Local SQLite metadata + FTS5 index; SQLite cover cache <= 64 MiB total / 2 MiB item / 7d TTL; GPU LRU <= 96 textures",
+      "brand_assets": ["ZeroLog original geometric marks", "Figtree OFL-1.1", "JetBrains Mono OFL-1.1"],
+      "official_doc_urls": [
+        {
+          "label": "ADR-011 Local & Internet Radio",
+          "url": "docs/adr/ADR-011-internet-radio-and-local.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "OS local filesystem / Android READ_MEDIA_AUDIO permission only; zero telemetry",
+      "implementation_locations": [
+        "crates/audio/src/engine.rs",
+        "crates/audio/src/dsp.rs",
+        "crates/providers/src/local.rs",
+        "apps/desktop/src/app.rs",
+        "apps/mobile/src/lib.rs"
+      ],
+      "evidence": "Offline-first local decode and 10-band EQ verified; startup_network_calls = 0, telemetry_enabled = false.",
+      "owner": "ZeroLog Core Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-RAD-01",
+      "provider": "radio",
+      "category": "playback_and_network",
+      "editions": ["core", "multi-provider-gated"],
+      "endpoints": [
+        "https://stream.srg-ssr.ch/m/rsp/mp3_128",
+        "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+        "https://stream.srg-ssr.ch/m/rsc_de/mp3_128",
+        "https://streams.fluxfm.de/live/mp3-320/audio/",
+        "https://ice1.somafm.com/groovesalad-128-mp3",
+        "https://ice1.somafm.com/defcon-128-mp3",
+        "https://ice1.somafm.com/lush-128-mp3"
+      ],
+      "scopes": [],
+      "playback_path": "NativeAuthorized (Direct public HTTPS MP3 streams via reqwest rustls-tls -> Symphonia -> TenBandEq)",
+      "cache_rule": "Zero offline audio persistence; station bookmarks stored locally in SQLite",
+      "brand_assets": ["Station names used factually for broadcaster identification"],
+      "official_doc_urls": [
+        {
+          "label": "ADR-011 Local & Internet Radio",
+          "url": "docs/adr/ADR-011-internet-radio-and-local.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Direct broadcaster HTTPS streams; SSRF & strict TLS verification",
+      "implementation_locations": [
+        "crates/core/src/playlist_io.rs",
+        "crates/audio/src/http_stream.rs",
+        "apps/desktop/src/app.rs::default_radio_stations"
+      ],
+      "evidence": "validate_remote_audio_url rejects non-http(s), file://, RFC1918, loopback, link-local, and embedded URL credentials.",
+      "owner": "ZeroLog Core Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-SH-01",
+      "provider": "self_hosted",
+      "category": "auth_and_playback",
+      "editions": ["core", "multi-provider-gated"],
+      "endpoints": ["User-configured HTTPS OpenSubsonic / Navidrome, Jellyfin, and Plex server endpoints"],
+      "scopes": ["User-supplied server token/credentials"],
+      "playback_path": "NativeAuthorized (User-authorized HTTPS stream -> Symphonia -> TenBandEq)",
+      "cache_rule": "Partitioned SQLite tables per (provider_id, account_id); Disconnect executes purge_provider_account and TokenStore::delete",
+      "brand_assets": ["Factual protocol names only"],
+      "official_doc_urls": [
+        {
+          "label": "OpenSubsonic API",
+          "url": "https://opensubsonic.netlify.app/",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Jellyfin Docs",
+          "url": "https://jellyfin.org/docs/",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Plex Support",
+          "url": "https://support.plex.tv/",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "User-operated servers only (ADR-012)",
+      "implementation_locations": [
+        "crates/providers/src/subsonic.rs",
+        "crates/providers/src/jellyfin.rs",
+        "crates/providers/src/plex.rs",
+        "crates/auth/src/token_store.rs"
+      ],
+      "evidence": "Credentials stored in OS keyring per (ProviderId, AccountId); zero ZeroLog cloud relay.",
+      "owner": "ZeroLog Core Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-BC-01",
+      "provider": "bandcamp",
+      "category": "playback",
+      "editions": ["core", "multi-provider-gated"],
+      "endpoints": ["https://bandcamp.com/ (ExternalLink handoff only)"],
+      "scopes": [],
+      "playback_path": "ExternalLink (System browser https:// handoff; user-purchased downloads play locally via Local)",
+      "cache_rule": "Zero remote audio caching",
+      "brand_assets": ["Factual attribution link only"],
+      "official_doc_urls": [
+        {
+          "label": "Bandcamp Developer Documentation",
+          "url": "https://bandcamp.com/developer",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "No scraping or unauthorized streaming (ADR-010)",
+      "implementation_locations": [
+        "crates/providers/src/bandcamp.rs",
+        "crates/platform/src/external_open.rs"
+      ],
+      "evidence": "BandcampProvider reports PolicyStatus::ExternalOnly and PlaybackBackend::ExternalLink.",
+      "owner": "ZeroLog Core Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-YT-01",
+      "provider": "youtube_music",
+      "category": "auth_and_scopes",
+      "editions": ["multi-provider-gated", "youtube-proposal"],
+      "endpoints": [
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "https://oauth2.googleapis.com/token"
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/youtube.readonly"
+      ],
+      "playback_path": "N/A (Authentication flow — System Browser / Android Chrome Custom Tabs PKCE S256)",
+      "cache_rule": "Tokens encrypted in Windows Credential Manager / Linux Secret Service / Android Keystore AES-256-GCM (sec_youtube_oauth_token.enc); zero plaintext disk fallback",
+      "brand_assets": ["Factual Google / YouTube attribution"],
+      "official_doc_urls": [
+        {
+          "label": "Google OAuth 2.0 for Mobile & Desktop Apps",
+          "url": "https://developers.google.com/identity/protocols/oauth2/native-app",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Google API Services User Data Policy",
+          "url": "https://developers.google.com/terms/api-services-user-data-policy",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Google OAuth Embedded WebView Prohibition; OAuth Consent Screen Verification for sensitive scopes (youtube.readonly)",
+      "implementation_locations": [
+        "apps/desktop/src/app.rs::start_youtube_one_click_login",
+        "apps/desktop/src/connectors.rs::validate_oauth_callback_strict",
+        "apps/mobile/src/lib.rs::start_youtube_one_click_login",
+        "apps/mobile/android/src/ch/zerolog/musicplayer/MainActivity.java::openExternalUrlInstance"
+      ],
+      "evidence": "Code remediation verified (WebView login, ; wv UA strip, SAPISID capture, /ytm-connect removed). Public multi-user Google OAuth consent screen verification is NOT yet completed.",
+      "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-YT-02",
+      "provider": "youtube_music",
+      "category": "metadata_endpoints",
+      "editions": ["multi-provider-gated", "youtube-proposal"],
+      "endpoints": [
+        "GET https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=25",
+        "GET https://www.googleapis.com/youtube/v3/videos?part=snippet&myRating=like&maxResults=50",
+        "GET https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=50&playlistId={id}",
+        "GET https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=25&q={query}"
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/youtube.readonly"
+      ],
+      "playback_path": "Metadata retrieval only (YouTube Data API v3)",
+      "cache_rule": "Volatile in-memory session storage; max TTL constant YOUTUBE_METADATA_MAX_TTL_SECS = 30 days; purged immediately on Disconnect or HTTP 401",
+      "brand_assets": ["Original channel/video titles and thumbnails preserved unaltered with https://www.youtube.com/watch?v={id} backlinks"],
+      "official_doc_urls": [
+        {
+          "label": "YouTube API Services Terms of Service",
+          "url": "https://developers.google.com/youtube/terms/api-services-terms-of-service",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Data API v3 Overview",
+          "url": "https://developers.google.com/youtube/v3",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Data API Quota Cost",
+          "url": "https://developers.google.com/youtube/v3/determine_quota_cost",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "YouTube Developer Policies §III.E (Official APIs only, 30-day data freshness ceiling, quota audit for multi-user extension)",
+      "implementation_locations": [
+        "apps/desktop/src/connectors.rs::fetch_youtube_my_playlists",
+        "apps/desktop/src/connectors.rs::fetch_youtube_my_liked_videos",
+        "apps/desktop/src/connectors.rs::fetch_youtube_api_playlist_tracks",
+        "apps/desktop/src/connectors.rs::fetch_youtube_api_search",
+        "apps/mobile/src/connectors.rs"
+      ],
+      "evidence": "Only documented YouTube Data API v3 endpoints called; InnerTube, Piped, and yt-dlp removed; bounded 429 Retry-After backoff implemented. Multi-user quota extension requires YouTube API Services Audit.",
+      "owner": "ZeroLog Engineering / Maintainer",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-YT-03",
+      "provider": "youtube_music",
+      "category": "playback_path",
+      "editions": ["multi-provider-gated", "youtube-proposal"],
+      "endpoints": [
+        "https://www.youtube.com/iframe_api",
+        "https://music.youtube.com/"
+      ],
+      "scopes": [],
+      "playback_path": "Visible Official YouTube IFrame Player (controls=1, >= 220x220 dp mobile / >= 480x320 desktop, pauses immediately on hide/background) + Official YouTube Music https:// handoff",
+      "cache_rule": "Zero audio/video stream caching, downloading, or extraction; local EQ/DSP hard-blocked (PlaybackDomain::YouTube)",
+      "brand_assets": ["Official YouTube IFrame controls, ads, and player attribution preserved unmodified"],
+      "official_doc_urls": [
+        {
+          "label": "YouTube API Services Developer Policies",
+          "url": "https://developers.google.com/youtube/terms/developer-policies",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Required Minimum Functionality (RMF)",
+          "url": "https://developers.google.com/youtube/terms/required-minimum-functionality",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube IFrame Player API Reference",
+          "url": "https://developers.google.com/youtube/iframe_api_reference",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "YouTube RMF (>= 200x200 px visible player, no obscured/hidden playback, no audio/video separation, no background playback, ads unmodified)",
+      "implementation_locations": [
+        "apps/desktop/src/local_bridge.rs::handle_connection",
+        "apps/mobile/android/src/ch/zerolog/musicplayer/MainActivity.java::ytSetVideoBoxInstance",
+        "apps/mobile/android/src/ch/zerolog/musicplayer/MainActivity.java::onPause",
+        "apps/mobile/android/src/ch/zerolog/musicplayer/MainActivity.java::onStop",
+        "apps/desktop/src/connectors.rs::PlaybackDomain"
+      ],
+      "evidence": "Hidden alpha=0.01f / View.INVISIBLE Song mode removed; desktop /player pauses on document.hidden; Android pauses on onPause, onStop, and viewport < 220x220 dp.",
+      "owner": "ZeroLog Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-YT-04",
+      "provider": "youtube_music",
+      "category": "partner_authorization_and_ytm_api",
+      "editions": ["youtube-proposal", "multi-provider-gated"],
+      "endpoints": ["Future partner-authorized YouTube Music API / playback SDK (none active)"],
+      "scopes": ["Pending written Google / YouTube partner scope definition"],
+      "playback_path": "BLOCKED — No public YouTube Music native audio streaming API or YTM Home/Quick Picks API exists",
+      "cache_rule": "Subject to partner agreement",
+      "brand_assets": ["Subject to YouTube brand approval"],
+      "official_doc_urls": [
+        {
+          "label": "YouTube API Services Developer Policies",
+          "url": "https://developers.google.com/youtube/terms/developer-policies",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Express written Google / YouTube Music partnership, quota extension, and benchmarking authorization",
+      "implementation_locations": [
+        "docs/adr/ADR-002-youtube-music.md",
+        "docs/partnership/EXECUTIVE_BRIEF.md",
+        "docs/partnership/PILOT_PROPOSAL.md",
+        "docs/partnership/OUTREACH_DRAFTS.md"
+      ],
+      "evidence": "No written permission received from Google/YouTube. Outreach draft prepared and held (DO NOT SEND until owner approves after remediation merge).",
+      "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-SP-01",
+      "provider": "spotify",
+      "category": "auth_and_scopes",
+      "editions": ["multi-provider-gated", "spotify-proposal"],
+      "endpoints": [
+        "https://accounts.spotify.com/authorize",
+        "https://accounts.spotify.com/api/token"
+      ],
+      "scopes": [
+        "playlist-read-private",
+        "user-library-read",
+        "user-read-playback-state",
+        "user-modify-playback-state"
+      ],
+      "playback_path": "N/A (OAuth 2.0 Authorization Code + PKCE S256 via system browser / Chrome Custom Tabs; redirect http://127.0.0.1:<port>/callback or zerologmusic://callback)",
+      "cache_rule": "Tokens encrypted in OS Keyring (service ch.zerolog.native-music-player) or Android Keystore AES-256-GCM (sec_spotify_oauth_token.enc); zero plaintext fallback",
+      "brand_assets": ["Factual Spotify attribution only"],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Authorization Code with PKCE Flow",
+          "url": "https://developer.spotify.com/documentation/web-api/tutorials/code-pkce-flow",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Redirect URI Requirements",
+          "url": "https://developer.spotify.com/documentation/web-api/concepts/redirect_uri",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Auth PKCE & Loopback IP Literal Requirement (localhost rejected); Developer Terms §IV (no sp_dc cookie scraping)",
+      "implementation_locations": [
+        "apps/desktop/src/app.rs:837",
+        "apps/mobile/src/lib.rs:1128",
+        "crates/auth/src/oauth.rs",
+        "crates/auth/src/pkce.rs",
+        "crates/auth/src/token_store.rs"
+      ],
+      "evidence": "Exact 4 minimal scopes requested; sp_dc embedded WebView capture removed; zero client_secret in binaries; state & single-use replay checks verified.",
+      "owner": "ZeroLog Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-SP-02",
+      "provider": "spotify",
+      "category": "endpoints_and_playback",
+      "editions": ["multi-provider-gated", "spotify-proposal"],
+      "endpoints": [
+        "GET https://api.spotify.com/v1/me/playlists?limit=25",
+        "GET https://api.spotify.com/v1/me/tracks?limit=50",
+        "GET https://api.spotify.com/v1/playlists/{id}/tracks?limit=50",
+        "GET https://api.spotify.com/v1/search?type=track&limit=25&q={query}",
+        "PUT https://api.spotify.com/v1/me/player/play"
+      ],
+      "scopes": [
+        "playlist-read-private",
+        "user-library-read",
+        "user-read-playback-state",
+        "user-modify-playback-state"
+      ],
+      "playback_path": "RemoteControl (Spotify Connect device playback via PUT /v1/me/player/play) + ExternalLink handoff (https://open.spotify.com/track/{id}); zero raw audio extraction or local DSP",
+      "cache_rule": "Zero Spotify audio caching; volatile session metadata (SPOTIFY_METADATA_MAX_TTL_SECS = 24h); SQLite CoverCachePolicy cap 24h; GPU LRU <= 96; full wipe on Disconnect or HTTP 401",
+      "brand_assets": ["Spotify track/album attribution and direct https://open.spotify.com/track/{id} backlinks preserved"],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Web API Reference",
+          "url": "https://developer.spotify.com/documentation/web-api",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Start a User's Playback",
+          "url": "https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Developer Policy",
+          "url": "https://developer.spotify.com/policy",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Developer Policy §III.7 (no audio mixing/DSP), §IV.1 (Premium required for Connect), Developer Terms §IV & §V (no audio caching, delete on disconnect)",
+      "implementation_locations": [
+        "apps/desktop/src/connectors.rs",
+        "apps/mobile/src/connectors.rs",
+        "crates/core/src/policy.rs::MultiServicePolicy::can_apply_dsp",
+        "crates/storage/src/cover_cache.rs:17"
+      ],
+      "evidence": "PlaybackDomain::Spotify hard-blocks local EQ/DSP and audio caching; 429 Retry-After backoff implemented; zero librespot or stream capture.",
+      "owner": "ZeroLog Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-SP-03",
+      "provider": "spotify",
+      "category": "written_approval_and_quota",
+      "editions": ["multi-provider-gated", "spotify-proposal"],
+      "endpoints": ["All Spotify Web API v1 & Connect endpoints for public multi-user distribution"],
+      "scopes": [
+        "playlist-read-private",
+        "user-library-read",
+        "user-read-playback-state",
+        "user-modify-playback-state"
+      ],
+      "playback_path": "GATED pending written Spotify policy clearance and Extended Quota Mode approval",
+      "cache_rule": "Subject to written Spotify approval & Policy §I / Terms §V",
+      "brand_assets": ["Spotify Design & Branding Guidelines review pending"],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Developer Policy (§III.5, §III.11, §VII)",
+          "url": "https://developer.spotify.com/policy",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Quota Modes",
+          "url": "https://developer.spotify.com/documentation/web-api/concepts/quota-modes",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "Spotify Design Guidelines",
+          "url": "https://developer.spotify.com/documentation/design",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Developer Policy §III.5 (no multi-service mixing), §III.11 (no replicating core UX without written permission), §VII & Quota Modes (5-user Dev Mode cap + Premium dev account; Extended Quota requires registered business, launched service, and 250,000 MAU eligibility)",
+      "implementation_locations": [
+        "crates/providers/Cargo.toml",
+        "crates/providers/src/registry.rs",
+        "docs/adr/ADR-003-spotify.md",
+        "docs/compliance/permissions.md"
+      ],
+      "evidence": "Compile-time spotify-standalone isolation and runtime ActiveWorkspace separation exist, but NO written Spotify permission or Extended Quota Mode approval has been granted.",
+      "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-SP-04",
+      "provider": "spotify",
+      "category": "competitor_benchmarking_gate_g5",
+      "editions": ["core", "multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": ["N/A — External application benchmarking of Spotify Desktop / YouTube Music Web"],
+      "scopes": [],
+      "playback_path": "N/A — Benchmarking harness compliance gate (Gate G5)",
+      "cache_rule": "N/A",
+      "brand_assets": ["Factual product names only"],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Developer Policy §III (3.13)",
+          "url": "https://developer.spotify.com/policy",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Developer Policy §III (3.13): prohibits benchmarking or analyzing the Spotify Service without written permission",
+      "implementation_locations": [
+        "scripts/bench/run-benchmarks.ps1",
+        "scripts/bench/run-benchmarks.sh",
+        "docs/BENCHMARKS.md",
+        "docs/PERFORMANCE_REPORT.md"
+      ],
+      "evidence": "Default scripts locked to ZeroLog-only + synthetic workloads; competitor mode disabled unless -WrittenProviderPermissionGranted and explicit policy confirmation are supplied; competitor cells explicitly report BLOCKED / NOT VERIFIED.",
+      "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-EXT-01",
+      "provider": "youtube_music",
+      "category": "stream_extractor_prohibition",
+      "editions": ["core", "multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": ["Piped API & BYO local yt-dlp (PURGED)"],
+      "scopes": [],
+      "playback_path": "REMOVED — Zero third-party stream extraction in app, ADRs, or web UI",
+      "cache_rule": "N/A",
+      "brand_assets": [],
+      "official_doc_urls": [
+        {
+          "label": "YouTube Terms of Service",
+          "url": "https://www.youtube.com/t/terms",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Developer Policies",
+          "url": "https://developers.google.com/youtube/terms/developer-policies",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Prohibition on stream extraction, audio-video separation, and circumventing official player/ads",
+      "implementation_locations": [
+        "docs/adr/ADR-002-youtube-music.md",
+        "web/src/data/providers.ts",
+        "web/src/components/PlayerWorkspace.tsx",
+        "crates/providers/src/youtube.rs"
+      ],
+      "evidence": "BYO yt-dlp opt-in text, config, and widgets purged from ADR-002 and web UI (Rust crate purge tracked in Wave 2 Specialist C).",
+      "owner": "ZeroLog Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-BRD-01",
+      "provider": "all",
+      "category": "branding_and_neutral_identity",
+      "editions": ["core", "multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": [],
+      "scopes": [],
+      "playback_path": "N/A — UI Chrome, Themes, Trademarks & Non-Affiliation Disclosures",
+      "cache_rule": "N/A",
+      "brand_assets": [
+        "Concept A ZeroLog Swiss Console neutral surfaces & #633BFF accent",
+        "Neutral layout names: Library, Discovery, Classic",
+        "Original ZeroLog geometric header marks",
+        "Figtree & JetBrains Mono (SIL OFL-1.1)"
+      ],
+      "official_doc_urls": [
+        {
+          "label": "Spotify Design & Branding Guidelines",
+          "url": "https://developer.spotify.com/documentation/design",
+          "verified_date": "2026-12-08"
+        },
+        {
+          "label": "YouTube Brand Resources",
+          "url": "https://www.youtube.com/howyoutubeworks/resources/brand-resources/",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "No brand cloning, no foreign trademarks as app branding, mandatory non-affiliation notice",
+      "implementation_locations": [
+        "docs/design/COUNCIL.md",
+        "README.md",
+        "THIRD_PARTY_SERVICES.md",
+        "LEGAL.md",
+        "TERMS.md"
+      ],
+      "evidence": "Neutral layout names, original Concept A Swiss Console identity, and explicit non-affiliation notices established across docs and UI.",
+      "owner": "ZeroLog Design & Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-OTH-01",
+      "provider": "other_commercial",
+      "category": "commercial_provider_gates",
+      "editions": ["multi-provider-gated"],
+      "endpoints": ["Apple Music, TIDAL, SoundCloud, Deezer, Qobuz, Amazon Music (ALL DISABLED / BLOCKED)"],
+      "scopes": [],
+      "playback_path": "Unavailable / Blocked — zero network requests issued",
+      "cache_rule": "No data cached while blocked",
+      "brand_assets": ["Factual names only in capability matrix"],
+      "official_doc_urls": [
+        {
+          "label": "ADR-004 through ADR-009",
+          "url": "SUPPORT_MATRIX.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Partner agreements, developer registrations, closed APIs (Deezer), or confidential key-signer conflicts (Apple Music)",
+      "implementation_locations": [
+        "crates/providers/src/apple.rs",
+        "crates/providers/src/tidal.rs",
+        "crates/providers/src/soundcloud.rs",
+        "crates/providers/src/deezer.rs",
+        "crates/providers/src/qobuz.rs",
+        "crates/providers/src/amazon.rs"
+      ],
+      "evidence": "All six adapters fail closed with ProviderError::Blocked / RequiresApproval and issue zero network calls.",
+      "owner": "ZeroLog Maintainer",
+      "status": "BLOCKED",
+      "review_date": "2026-12-08"
+    }
+  ]
+}

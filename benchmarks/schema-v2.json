@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zerolog.ch/schemas/native-music-player/benchmarks/schema-v2.json",
+  "title": "ZeroLog Music Benchmark Report Schema v2.0.0",
+  "description": "Machine-readable schema for Section 3.3 statistically rigorous, Section 3.2 compliance-gated ZeroLog Music benchmark runs (ZeroLog-only + synthetic reference workloads by default).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "suite",
+    "timestamp_utc",
+    "git_commit",
+    "compliance_gate",
+    "environment",
+    "protocol",
+    "total_elapsed_ms",
+    "all_checks_passed",
+    "startup",
+    "scale_benchmarks",
+    "input_to_render",
+    "memory",
+    "cpu_gpu_power",
+    "audio_decode_and_eq",
+    "synthetic_provider"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": "2.0.0",
+      "description": "Frozen benchmark schema version."
+    },
+    "suite": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "git_commit": {
+      "type": "string",
+      "minLength": 7
+    },
+    "compliance_gate": {
+      "type": "object",
+      "required": [
+        "gate_g5_competitor_benchmarking_blocked",
+        "competitor_processes_launched",
+        "spotify_policy_3_13_compliant",
+        "zero_fabricated_numbers",
+        "competitor_status_label"
+      ],
+      "properties": {
+        "gate_g5_competitor_benchmarking_blocked": {
+          "type": "boolean"
+        },
+        "competitor_processes_launched": {
+          "type": "boolean"
+        },
+        "spotify_policy_3_13_compliant": {
+          "type": "boolean"
+        },
+        "zero_fabricated_numbers": {
+          "type": "boolean"
+        },
+        "written_permission_reference": {
+          "type": ["string", "null"]
+        },
+        "competitor_status_label": {
+          "type": "string",
+          "description": "MUST be 'BLOCKED / NOT VERIFIED (pending written Spotify & Google/YouTube benchmarking permission)' when G5 permission is not held."
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "profile_label",
+        "os",
+        "arch",
+        "cpu_model",
+        "logical_cpus_total",
+        "app_version"
+      ],
+      "properties": {
+        "profile_label": { "type": "string" },
+        "os": { "type": "string" },
+        "arch": { "type": "string" },
+        "cpu_model": { "type": "string" },
+        "logical_cpus_total": { "type": "integer", "minimum": 1 },
+        "cpu_affinity_list": { "type": ["string", "null"] },
+        "constrained_cores_count": { "type": ["integer", "null"], "minimum": 1 },
+        "ram_total_gb": { "type": ["number", "null"], "minimum": 0 },
+        "gpu_adapter_name": { "type": ["string", "null"] },
+        "gpu_backend": { "type": ["string", "null"] },
+        "gpu_device_type": { "type": ["string", "null"] },
+        "app_version": { "type": "string" },
+        "rust_profile": { "type": "string" }
+      }
+    },
+    "protocol": {
+      "type": "object",
+      "required": [
+        "bootstrap_resamples",
+        "bootstrap_seed",
+        "confidence_level",
+        "all_thread_wakeup_accounting",
+        "single_run_json_to_markdown"
+      ],
+      "properties": {
+        "bootstrap_resamples": { "type": "integer", "const": 10000 },
+        "bootstrap_seed": { "type": "integer" },
+        "confidence_level": { "type": "number", "const": 0.95 },
+        "all_thread_wakeup_accounting": { "type": "boolean" },
+        "single_run_json_to_markdown": { "type": "boolean" },
+        "library_scales": {
+          "type": "array",
+          "items": { "type": "integer", "enum": [1000, 10000, 100000] },
+          "minItems": 3
+        }
+      }
+    },
+    "total_elapsed_ms": { "type": "number", "minimum": 0 },
+    "all_checks_passed": { "type": "boolean" },
+    "startup": {
+      "type": "object",
+      "required": [
+        "cold_first_launch_ms",
+        "warm_launches_ms",
+        "in_process_init_to_frame0_ms"
+      ],
+      "properties": {
+        "cold_first_launch_ms": { "type": "number", "minimum": 0 },
+        "cold_cache_dropped": { "type": "boolean" },
+        "warm_launches_ms": { "$ref": "#/$defs/DistributionStats" },
+        "in_process_init_to_frame0_ms": { "type": "number", "minimum": 0 },
+        "startup_idle_rss_mb": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "scale_benchmarks": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "required": [
+          "track_count",
+          "fixture_generation_ms",
+          "sqlite_bulk_insert_ms",
+          "sqlite_fts5_search_ms",
+          "sqlite_query_load_ms",
+          "ui_first_usable_frame_ms",
+          "total_time_to_usable_ms",
+          "rss_after_load_mb"
+        ],
+        "properties": {
+          "track_count": { "type": "integer", "enum": [1000, 10000, 100000] },
+          "fixture_generation_ms": { "type": "number", "minimum": 0 },
+          "sqlite_bulk_insert_ms": { "type": "number", "minimum": 0 },
+          "sqlite_fts5_index_ms": { "type": ["number", "null"], "minimum": 0 },
+          "sqlite_fts5_search_ms": { "$ref": "#/$defs/DistributionStats" },
+          "in_memory_search_ms": { "$ref": "#/$defs/DistributionStats" },
+          "sqlite_query_load_ms": { "type": "number", "minimum": 0 },
+          "ui_first_usable_frame_ms": { "type": "number", "minimum": 0 },
+          "total_time_to_usable_ms": { "type": "number", "minimum": 0 },
+          "query_count": { "type": "integer", "minimum": 1 },
+          "total_hits": { "type": "integer", "minimum": 0 },
+          "rss_after_load_mb": { "type": ["number", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "input_to_render": {
+      "type": "object",
+      "required": [
+        "viewport",
+        "track_count_loaded",
+        "virtualized_rows",
+        "latency_ms",
+        "avg_vertices_per_frame",
+        "avg_triangles_per_frame",
+        "meets_60hz_budget_p95",
+        "meets_144hz_budget_p95"
+      ],
+      "properties": {
+        "viewport": { "type": "string" },
+        "track_count_loaded": { "type": "integer", "minimum": 1 },
+        "virtualized_rows": { "type": "boolean" },
+        "latency_ms": { "$ref": "#/$defs/DistributionStats" },
+        "avg_vertices_per_frame": { "type": "number", "minimum": 0 },
+        "avg_triangles_per_frame": { "type": "number", "minimum": 0 },
+        "meets_60hz_budget_p95": { "type": "boolean" },
+        "meets_144hz_budget_p95": { "type": "boolean" }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "required": [
+        "startup_idle_rss_mb",
+        "active_10k_ui_rss_mb",
+        "active_100k_ui_rss_mb",
+        "active_playback_rss_mb",
+        "peak_hwm_mb",
+        "source"
+      ],
+      "properties": {
+        "startup_idle_rss_mb": { "type": ["number", "null"], "minimum": 0 },
+        "active_10k_ui_rss_mb": { "type": ["number", "null"], "minimum": 0 },
+        "active_100k_ui_rss_mb": { "type": ["number", "null"], "minimum": 0 },
+        "active_playback_rss_mb": { "type": ["number", "null"], "minimum": 0 },
+        "peak_hwm_mb": { "type": ["number", "null"], "minimum": 0 },
+        "process_tree_count": { "type": ["integer", "null"], "minimum": 1 },
+        "source": { "type": "string" }
+      }
+    },
+    "cpu_gpu_power": {
+      "type": "object",
+      "required": [
+        "idle_window_ms",
+        "idle_cpu_percent",
+        "idle_repaint_count",
+        "idle_all_thread_ctx_switches_per_sec",
+        "active_playback_window_ms",
+        "active_playback_cpu_percent",
+        "active_playback_all_thread_ctx_switches_per_sec",
+        "thread_count_sampled",
+        "wakeup_accounting_source"
+      ],
+      "properties": {
+        "idle_window_ms": { "type": "number", "minimum": 0 },
+        "idle_cpu_percent": { "type": ["number", "null"], "minimum": 0 },
+        "idle_repaint_count": { "type": "integer", "minimum": 0 },
+        "idle_all_thread_ctx_switches_per_sec": { "type": ["number", "null"], "minimum": 0 },
+        "active_playback_window_ms": { "type": "number", "minimum": 0 },
+        "active_playback_cpu_percent": { "type": ["number", "null"], "minimum": 0 },
+        "active_playback_all_thread_ctx_switches_per_sec": { "type": ["number", "null"], "minimum": 0 },
+        "thread_count_sampled": { "type": "integer", "minimum": 1 },
+        "wakeup_accounting_source": { "type": "string" },
+        "active_playback_rapl_watts": { "type": ["number", "null"], "minimum": 0 },
+        "battery_discharge_mw": { "type": ["number", "null"], "minimum": 0 },
+        "power_measurement_note": { "type": "string" },
+        "wgpu_adapter_name": { "type": ["string", "null"] },
+        "wgpu_adapter_backend": { "type": ["string", "null"] },
+        "wgpu_adapter_device_type": { "type": ["string", "null"] },
+        "wgpu_available_adapters": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "audio_decode_and_eq": {
+      "type": "object",
+      "required": [
+        "wav_sample_rate_hz",
+        "wav_channels",
+        "wav_duration_ms",
+        "decode_latency_ms",
+        "eq_latency_ms",
+        "eq_throughput_msamples_per_sec",
+        "eq_realtime_factor",
+        "dsp_policy_local_allowed",
+        "dsp_policy_spotify_blocked",
+        "dsp_policy_youtube_blocked"
+      ],
+      "properties": {
+        "wav_sample_rate_hz": { "type": "integer", "minimum": 8000 },
+        "wav_channels": { "type": "integer", "minimum": 1 },
+        "wav_duration_ms": { "type": "integer", "minimum": 1 },
+        "decode_latency_ms": { "$ref": "#/$defs/DistributionStats" },
+        "eq_latency_ms": { "$ref": "#/$defs/DistributionStats" },
+        "eq_throughput_msamples_per_sec": { "type": "number", "minimum": 0 },
+        "eq_realtime_factor": { "type": "number", "minimum": 0 },
+        "dsp_policy_local_allowed": { "type": "boolean" },
+        "dsp_policy_spotify_blocked": { "type": "boolean" },
+        "dsp_policy_youtube_blocked": { "type": "boolean" }
+      }
+    },
+    "synthetic_provider": {
+      "type": "object",
+      "required": [
+        "switches_completed",
+        "switch_latency_ms",
+        "layout_switches_completed",
+        "layout_switch_latency_us",
+        "stale_callbacks_rejected",
+        "lease_overlaps_detected",
+        "token_leaks_detected",
+        "unexpected_autoplays",
+        "state_loss_incidents",
+        "passed"
+      ],
+      "properties": {
+        "switches_completed": { "type": "integer", "minimum": 1 },
+        "switch_latency_ms": { "$ref": "#/$defs/DistributionStats" },
+        "layout_switches_completed": { "type": "integer", "minimum": 1 },
+        "layout_switch_latency_us": { "$ref": "#/$defs/DistributionStats" },
+        "stale_callbacks_rejected": { "type": "integer", "minimum": 0 },
+        "lease_overlaps_detected": { "type": "integer", "minimum": 0 },
+        "token_leaks_detected": { "type": "integer", "minimum": 0 },
+        "unexpected_autoplays": { "type": "integer", "minimum": 0 },
+        "state_loss_incidents": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "boolean" }
+      }
+    },
+    "competitor_comparison": {
+      "type": "object",
+      "required": ["status", "spotify_desktop", "youtube_music_web"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["BLOCKED_PENDING_WRITTEN_PERMISSION", "AUTHORIZED_MEASURED"]
+        },
+        "spotify_desktop": { "type": ["object", "string"] },
+        "youtube_music_web": { "type": ["object", "string"] }
+      }
+    }
+  },
+  "$defs": {
+    "DistributionStats": {
+      "type": "object",
+      "required": [
+        "n",
+        "warmup_discarded",
+        "min",
+        "median",
+        "mean",
+        "stddev",
+        "iqr",
+        "mad",
+        "p95",
+        "p99",
+        "max",
+        "ci95_low",
+        "ci95_high",
+        "bootstrap_resamples"
+      ],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "warmup_discarded": { "type": "integer", "minimum": 0 },
+        "min": { "type": "number" },
+        "median": { "type": "number" },
+        "mean": { "type": "number" },
+        "stddev": { "type": "number", "minimum": 0 },
+        "iqr": { "type": "number", "minimum": 0 },
+        "mad": { "type": "number", "minimum": 0 },
+        "p95": { "type": "number" },
+        "p99": { "type": "number" },
+        "max": { "type": "number" },
+        "ci95_low": { "type": "number" },
+        "ci95_high": { "type": "number" },
+        "bootstrap_resamples": { "type": "integer", "const": 10000 }
+      }
+    }
+  }
+}
