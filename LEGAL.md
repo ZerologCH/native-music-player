@@ -1,7 +1,15 @@
 # Legal & Compliance Notice — ZeroLog Music
 
-**Effective / Draft Date:** 2026-12-08  
-**Maintainer / Operator Contact:** ZeroLog (`info@zerolog.ch`) — *Maintainer note: confirm registered legal operator name and Swiss postal address before commercial filings, store listings, or formal partner agreements.*
+**Effective Date:** 2026-12-08  
+**Operator:** Gian-Luca Luongo (ZeroLog)  
+**Postal Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland  
+**Legal Status:** Natural person, not entered in the commercial register; not a company. Not liable for Swiss VAT (Art. 10(2)(a) VAT Act).  
+**Contact Email:** `info@zerolog.ch`  
+**Verified Live Public Legal URLs:**  
+- **Imprint / Operator Notice:** <https://zerolog.ch/legal#impressum> (via <https://zerolog.ch/impressum>)  
+- **Privacy Notice:** <https://zerolog.ch/legal#privacy> (via <https://zerolog.ch/privacy>)  
+- **Project Page:** <https://zerolog.ch/music-player/>  
+- **Repository Privacy Notice (`main`):** <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md> *(published on `main` once remediation merges)*
 
 ---
 
@@ -38,7 +46,10 @@ Compliance matrices, architecture decision records (`docs/adr/`), threat models 
 
 ## 5. Rights-Holder, Trademark & Takedown Contact
 
-If you represent a rights holder, streaming service, or open-source project and believe any file, notice, trademark usage, or integration path requires correction or removal, contact us directly:
+If you represent a rights holder, streaming service, or open-source project and believe any file, notice, trademark usage, or integration path requires correction or removal, contact the operator directly:
 
+- **Operator:** Gian-Luca Luongo (ZeroLog — natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act)
+- **Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland
 - **Email:** `info@zerolog.ch`
-- **Repository:** <https://github.com/ZerologCH/native-music-player>
+- **Live Legal Notices:** <https://zerolog.ch/legal#impressum> (<https://zerolog.ch/impressum>) · <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>)
+- **Repository:** <https://github.com/ZerologCH/native-music-player> · [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md)

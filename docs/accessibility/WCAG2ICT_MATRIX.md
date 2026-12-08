@@ -2,21 +2,22 @@
 
 **Date:** 2026-12-08  
 **Branch:** `feat/compliance-security-v021`  
-**Addendum:** 1 GB RAM, 1,000 FPS Renderer, WCAG2ICT Accessibility & Native Desktop SDK Addendum  
-**Acceptance Gate:** **Gate A4** ([`docs/ACCEPTANCE_GATES_A1_A11.md`](../ACCEPTANCE_GATES_A1_A11.md)) · Coupled Master / Transfer Gates: **G2** ([`docs/RELEASE_GATES.md`](../RELEASE_GATES.md)), **T3** ([`docs/transfer/RELEASE_GATES.md`](../transfer/RELEASE_GATES.md))  
+**Addendum:** 1 GiB RAM, 1,000 FPS Renderer, WCAG2ICT Accessibility & Native Desktop SDK Addendum  
+**Acceptance Gate:** **Gate A6** ([`docs/ACCEPTANCE_GATES_A1_A11.md`](../ACCEPTANCE_GATES_A1_A11.md)) · Coupled Master / Transfer Gates: **G2** ([`docs/RELEASE_GATES.md`](../RELEASE_GATES.md)), **T3** ([`docs/transfer/RELEASE_GATES.md`](../transfer/RELEASE_GATES.md))  
 **Normative Standards:**
 - W3C Web Content Accessibility Guidelines (WCAG) 2.2: <https://www.w3.org/TR/WCAG22/>
 - W3C Guidance on Applying WCAG 2.2 to Non-Web Information and Communications Technologies (WCAG2ICT): <https://www.w3.org/TR/wcag2ict-22/>
 
-> ### Honesty & Current Verification Status Banner (Gate A4)
-> - **Overall Gate A4 Status:** **`IN_PROGRESS`** *(Code controls partially implemented; specific code gaps identified directly in source below; all manual Assistive Technology sessions on Windows Narrator/NVDA, macOS VoiceOver, and Linux Orca are **`PENDING MANUAL HARDWARE TEST`** — NEVER `PASS` on a headless CI server!)*
-> - **Audited Code Gaps Blocking Gate A4 `PASS` (Verified Against Source on 2026-12-08):**
->   1. **200% Text Scaling Gap (`SC 1.4.4`):** `apps/desktop/src/theme.rs:49` currently caps `MAX_FONT_SCALE = 1.50` (`150%`), whereas `crates/ui/src/theme.rs:132` allows `2.0` (`200%`). Gate A4 requires **`200%` text scaling** (`MAX_FONT_SCALE = 2.00`) verified without clipping or loss of functionality at `1024x600` and `1920x1080`.
->   2. **Single-Character Shortcut Disable/Remap Gap (`SC 2.1.4`):** `apps/desktop/src/app.rs:3160-3203` binds single-character shortcuts (`Space`, `/`, `M`, `S`, `R`, `Q`) when `!wants_kb`, but lacks a user setting to disable or remap single-character shortcuts and a configurable shortcut conflict checker.
->   3. **Standard-Theme Control Border Contrast Gap (`SC 1.4.11`):** In `apps/desktop/src/theme.rs`, High-Contrast borders exceed `6.5:1` (`#8899B8/#0E1117 = 6.57:1` Dark HC; `#252E3F/#FFFFFF = 13.63:1` Light HC), **but** Standard Dark `DARK_BORDER` (`#2E3545/#15181F = 1.45:1`) and Standard Light `LIGHT_BORDER` (`#C5CDDA/#FFFFFF = 1.60:1`) fall below the `3.0:1` WCAG 2.2 SC 1.4.11 floor for interactive control boundaries (inputs, buttons, sliders) and must be strengthened.
->   4. **Light High-Contrast AAA Status/Accent Gap (`SC 1.4.6`):** Light HC `danger` (`#A61414/#FDE8E8 = 6.55:1`), `warning` (`#804600/#FEF3D8 = 6.81:1`), `accent_library` (`#0B6B59/#FFFFFF = 6.44:1`), and `accent_classic` (`#8A4F00/#FFFFFF = 6.56:1`) pass AA (`>= 4.5:1`) but fall slightly below the `>= 7.0:1` AAA high-contrast target.
->   5. **Legacy Accent Drift in `crates/ui/src/theme.rs:8-12`:** `crates/ui/src/theme.rs` still holds pre-Concept-A accents (`#1ED760`, `#FF3B30`, `#FF9C40`), whereas `apps/desktop/src/theme.rs` uses Concept A Swiss Console (`#36D6B7`, `#6E9BFF`, `#E8A849`). Both must converge.
->   6. **Virtualized 100k List AccessKit Semantics & Live Regions (`SC 4.1.2`, `SC 4.1.3`):** `ScrollArea::show_rows` virtualizes visible rows efficiently, but explicit AccessKit `positionInSet`/`sizeOfSet`, keyboard row-arrow navigation, and live-region status announcements (track changes, search count, errors) require automated AccessKit tree assertions + manual screen-reader verification.
+> ### Honesty & Current Verification Status Banner (Gate A6)
+> - **Overall Gate A6 Status:** **`IN_PROGRESS`** *(Desktop `MAX_FONT_SCALE = 2.00` (`200%`), Concept A Dark/Light/High-Contrast palettes, 2 dp focus rings, `AccessKit`, and Android `48 dp` touch targets are implemented; 5 remaining code gaps are identified directly against source below; all manual Assistive Technology sessions on Windows Narrator/NVDA, macOS VoiceOver, Linux Orca, and Android TalkBack remain **`PENDING MANUAL HARDWARE TEST`** — NEVER `PASS` on a headless CI server!)*
+> - **Implemented Controls Verified Against Source (2026-12-08):**
+>   - **200% Text Scaling (`SC 1.4.4` — Code Implemented; Visual Reflow Pending Manual Test):** `apps/desktop/src/theme.rs:49` now enforces **`MAX_FONT_SCALE = 2.00` (`200%`)**, matching `crates/ui/src/theme.rs:132` and `crates/music-sdk/src/accessibility.rs:12`; `apps/desktop/src/ui_desktop.rs:4098` exposes presets `85% / 100% / 125% / 150% / 175% / 200%`, and `apps/desktop/src/app.rs:3980` unit-tests `2.00x`. Physical `1024x600 @ 200%` and `1920x1080 @ 200%` non-clipping visual verification remains **`PENDING MANUAL HARDWARE TEST`** ([`OWNER_TEST_GUIDE.md`](../../OWNER_TEST_GUIDE.md)).
+> - **Remaining Audited Code Gaps Blocking Gate A6 `PASS` (Verified Against Source on 2026-12-08):**
+>   1. **Single-Character Shortcut Disable/Remap Wiring (`SC 2.1.4`):** `apps/desktop/src/app.rs:3346-3389` still binds single-character shortcuts (`Space`, `/`, `M`, `S`, `R`, `Q`) and `ArrowUp`/`ArrowDown` volume when `!wants_kb` without a desktop Settings toggle to disable or remap them (`crates/music-sdk/src/shortcuts.rs` implements the configurable conflict-checking model and must be wired into `apps/desktop`).
+>   2. **Standard-Theme Control Border Contrast Gap (`SC 1.4.11`):** In `apps/desktop/src/theme.rs`, High-Contrast borders exceed `6.5:1` (`#8899B8/#0E1117 = 6.57:1` Dark HC; `#252E3F/#FFFFFF = 13.63:1` Light HC), **but** Standard Dark `DARK_BORDER` (`#2E3545/#15181F = 1.45:1`) and Standard Light `LIGHT_BORDER` (`#C5CDDA/#FFFFFF = 1.60:1`) fall below the `3.0:1` WCAG 2.2 SC 1.4.11 floor for interactive control boundaries (inputs, buttons, sliders) and must be strengthened.
+>   3. **Light High-Contrast AAA Status/Accent Gap (`SC 1.4.6`):** Light HC `danger` (`#A61414/#FDE8E8 = 6.55:1`), `warning` (`#804600/#FEF3D8 = 6.81:1`), `accent_library` (`#0B6B59/#FFFFFF = 6.44:1`), and `accent_classic` (`#8A4F00/#FFFFFF = 6.56:1`) pass AA (`>= 4.5:1`) but fall slightly below the `>= 7.0:1` AAA high-contrast target.
+>   4. **Legacy Accent Drift in `crates/ui/src/theme.rs:8-12`:** `crates/ui/src/theme.rs` still holds pre-Concept-A accents (`#1ED760`, `#FF3B30`, `#FF9C40`), whereas `apps/desktop/src/theme.rs` and `apps/mobile/src/theme.rs` use Concept A Swiss Console (`#36D6B7`, `#6E9BFF`, `#E8A849`). `crates/ui/src/theme.rs` must converge.
+>   5. **Virtualized 100k List AccessKit Semantics & Live Regions (`SC 4.1.2`, `SC 4.1.3`):** `ScrollArea::show_rows` virtualizes visible rows efficiently, but explicit AccessKit `positionInSet`/`sizeOfSet`, keyboard row-arrow navigation, and live-region status announcements (track changes, search count, errors) require automated AccessKit tree assertions + manual screen-reader verification.
 
 ---
 
@@ -37,7 +38,7 @@ ZeroLog Music enables `eframe` with the `accesskit` feature (`Cargo.toml:45`) so
 
 ### 1.1 Virtualized 100,000-Track List Accessibility Semantics Contract
 
-Materializing 100,000 offscreen AccessKit nodes simultaneously would violate the 1 GB RAM budget (`<= 60 MiB` loaded). ZeroLog Music therefore defines a strict **Virtualized Accessible List Contract** over `egui::ScrollArea::vertical().show_rows(...)`:
+Materializing 100,000 offscreen AccessKit nodes simultaneously would violate the 1 GiB RAM budget (Gate `A4`: `<= 60 MiB` loaded). ZeroLog Music therefore defines a strict **Virtualized Accessible List Contract** over `egui::ScrollArea::vertical().show_rows(...)`:
 
 1. **Container Node:** Exposes `Role::List` (or `Role::Table` with `Role::ColumnHeader` for Title, Artist, Album, Duration) with an accessible name (e.g., `"Track list, 100,000 tracks"` or `"Search results, 1,240 tracks"`) and total item count (`size_of_set` / `row_count`).
 2. **Visible Row Nodes Only (`O(visible_rows)`):** Only rows inside `row_range` (plus focused/active row if scrolled off-viewport) are emitted into the AccessKit tree per frame, each carrying:
@@ -93,7 +94,7 @@ Every WCAG 2.2 Level A and Level AA criterion is mapped below with its official 
 | **1.4.1** | Use of Color (A) | Applies directly | Active track, playing status, error/warning states, and `PlaybackDomain` badges pair color with text labels, icons, or borders — never color alone. | **`CODE IMPLEMENTED`** *(Pending visual audit)* |
 | **1.4.2** | Audio Control (A) | Applies directly | **`autoplay_on_restart == false`** permanently enforced (`nmp-storage`); zero unprompted autoplay on launch or provider switch; immediate `Space`/Mute/Pause controls. | **`PASS (CODE)`** *(Automated test + Manual check)* |
 | **1.4.3** | Contrast (Minimum) (AA) | Applies directly (`>= 4.5:1` normal text, `>= 3.0:1` large text) | Verified mathematically in **Section 2**: all Standard Dark & Light text tokens in `apps/desktop/src/theme.rs` exceed `5.14:1` (`>= 4.5:1`). Opt-in OKLCH artwork tint strictly clamped (`L <= 0.24`, `C <= 0.05` dark) so contrast never drops below `4.5:1`. | **`PASS (MATH — desktop/theme.rs)`** *(Sync `crates/ui/src/theme.rs` + OKLCH test required)* |
-| **1.4.4** | Resize Text (AA) | Applies directly (**`200%` text scaling** without loss of content or functionality) | **CODE GAP IDENTIFIED:** `apps/desktop/src/theme.rs:49` currently caps `MAX_FONT_SCALE = 1.50` (`150%`). Must raise to `2.00` (`200%`), add `200%` preset alongside `100%/125%/150%`, and verify zero text clipping/overlap at `1024x600` & `1920x1080`. | **`FAIL / GAP IDENTIFIED`** *(Raise cap `1.50 -> 2.00` + visual test)* |
+| **1.4.4** | Resize Text (AA) | Applies directly (**`200%` text scaling** without loss of content or functionality) | **CODE IMPLEMENTED (`200%`):** `apps/desktop/src/theme.rs:49` sets `MAX_FONT_SCALE = 2.00` (`200%`) with presets `85%/100%/125%/150%/175%/200%` (`ui_desktop.rs:4098`) and unit test (`app.rs:3980`). Visual non-clipping reflow check at `1024x600 @ 200%` and `1920x1080 @ 200%` remains pending on physical hardware (`OWNER_TEST_GUIDE.md`). | **`CODE IMPLEMENTED`** *(Visual check `PENDING MANUAL HARDWARE TEST`)* |
 | **1.4.5** | Images of Text (AA) | Applies directly | 100% vector TTF typography (`Figtree` + `JetBrains Mono`); zero rasterized UI text images. | **`PASS (CODE)`** |
 | **1.4.10** | Reflow (AA) | WCAG2ICT notes desktop software evaluates minimum supported viewport (`1024x600` per Addendum + `200%` scale) without 2D horizontal scrolling for primary content | `apps/desktop/src/main.rs:653` sets `with_min_inner_size([840.0, 560.0])`; Queue Drawer collapses cleanly; must verify full non-clipping reflow at **`1024x600 @ 100%` and `200%` scale**. | **`NOT TESTED`** *(Requires desktop visual verification)* |
 | **1.4.11** | Non-text Contrast (AA) | Applies directly (`>= 3.0:1` for interactive UI component boundaries & focus/state indicators) | **CODE GAP IDENTIFIED:** Focus rings pass (`10.15–12.56:1` dark, `5.37–7.97:1` light) and HC borders pass (`6.57:1`, `13.63:1`), **but** Standard `DARK_BORDER` (`1.45:1`) and `LIGHT_BORDER` (`1.60:1`) fail `>= 3.0:1` on interactive inputs/buttons/sliders. | **`FAIL / GAP IDENTIFIED`** *(Strengthen interactive control borders >= 3.0:1)* |
@@ -101,7 +102,7 @@ Every WCAG 2.2 Level A and Level AA criterion is mapped below with its official 
 | **1.4.13** | Content on Hover or Focus (AA) | Applies directly (tooltips dismissible via `Esc`, hoverable, persistent) | `tooltip_delay = 0.35 s` (`theme.rs:339`); verify `Esc` dismisses active tooltips and no tooltip obscures focused control. | **`NOT TESTED`** *(Requires desktop interactive check)* |
 | **2.1.1** | Keyboard (A) | Applies directly (100% functionality operable via keyboard without timing) | Every nav tab, workspace switch, layout switch, search bar, track row, transport button, seek slider, volume slider, 10-band EQ slider, modal, and transfer wizard step must be fully keyboard-operable (`Tab`/`Shift+Tab`/`Enter`/`Space`/Arrows). | **`IN_PROGRESS`** *(Pending full keyboard walkthrough + custom slider check)* |
 | **2.1.2** | No Keyboard Trap (A) | Applies directly | Modals (Settings, EQ, Privacy, Profile, Transfer) trap focus cleanly while open and ALWAYS release via `Esc` (`app.rs:3119-3138`), restoring focus to the triggering control. | **`IN_PROGRESS`** *(Verify focus return on `Esc`)* |
-| **2.1.4** | Character Key Shortcuts (A) | Applies directly (single-character shortcuts must be turn-off-able, remappable, or active only on focus) | **CODE GAP IDENTIFIED:** `app.rs:3160-3203` defines single-character shortcuts (`Space`, `/`, `M`, `S`, `R`, `Q`) whenever `!wants_kb`, with no setting to disable or remap them. Must add configurable shortcut table, conflict checker, and "Disable single-key shortcuts" toggle (see Section 4). | **`FAIL / GAP IDENTIFIED`** *(Add disable/remap + conflict check)* |
+| **2.1.4** | Character Key Shortcuts (A) | Applies directly (single-character shortcuts must be turn-off-able, remappable, or active only on focus) | **CODE GAP IDENTIFIED:** `apps/desktop/src/app.rs:3346-3389` defines single-character shortcuts (`Space`, `/`, `M`, `S`, `R`, `Q`) whenever `!wants_kb`, with no desktop UI setting yet to disable or remap them (`crates/music-sdk/src/shortcuts.rs` implements the conflict checker and must be wired into `apps/desktop`; see Section 4). | **`FAIL / GAP IDENTIFIED`** *(Wire disable/remap + conflict check into desktop)* |
 | **2.2.1 / 2.2.2** | Timing Adjustable / Pause, Stop, Hide (A) | Applies directly | Zero auto-expiring UI sessions; no auto-scrolling carousels or decorative tickers; `reduced_motion` disables cover fade-in animations (`app.rs:1312`). | **`CODE IMPLEMENTED`** *(Verify OS reduced-motion auto-detect)* |
 | **2.3.1** | Three Flashes or Below Threshold (A) | Applies directly | Zero flashing animations or strobe visualizers; Concept A Swiss Console uses static surfaces and `0 Hz` idle rendering. | **`PASS (CODE)`** |
 | **2.3.3** *(AAA, Addendum Required)* | Animation from Interactions / Reduced Motion | Addendum mandatory requirement | `app.reduced_motion` toggle implemented (`app.rs:1518`, `ui_desktop.rs:3839`); must also auto-initialize from OS setting (`SPI_GETCLIENTAREAANIMATION` on Windows, `org.freedesktop.portal.Settings` `enable-animations` on Linux, `NSWorkspace.accessibilityDisplayShouldReduceMotion` on macOS). | **`IN_PROGRESS`** *(Manual toggle exists; OS auto-detect pending)* |
@@ -129,22 +130,23 @@ Every WCAG 2.2 Level A and Level AA criterion is mapped below with its official 
 
 ## 4. Configurable Keyboard Shortcut Inventory & OS / AT Conflict Audit
 
-### 4.1 Current Implemented Shortcuts (`apps/desktop/src/app.rs:3097-3204`)
+### 4.1 Current Implemented Shortcuts (`apps/desktop/src/app.rs:3270-3390`)
 
-| Shortcut | Action | Scope | OS / Window Manager / Screen Reader Conflict Audit | Remediation Required for Gate A4 (`SC 2.1.4`) |
+| Shortcut | Action | Scope | OS / Window Manager / Screen Reader Conflict Audit | Remediation Required for Gate A6 (`SC 2.1.4`) |
 | --- | --- | --- | --- | --- |
 | `Esc` | Close active modal / drawer / clear search | Global | Safe — standard dialog dismissal on Windows/macOS/Linux and AT | Keep; ensure focus restores to opener widget |
 | `Ctrl+F` / `Cmd+F` | Focus Search tab & search input | Global | Safe — universal Find convention | Keep |
 | `Ctrl+,` / `Cmd+,` | Toggle Settings modal | Global | Safe — universal Settings convention (macOS/VS Code/desktop) | Keep |
+| `Ctrl+Shift+T` / `Cmd+Shift+T` | Open Transfer Workbench (lazy init) | Global | Safe — explicit two-modifier chord | Keep |
 | `Ctrl+1/2/3` / `Cmd+1/2/3` / `Alt+1/2/3` | Switch Layout (`Library` / `Discovery` / `Classic`) | Global | **Note:** `Alt+1/2/3` can conflict with some Linux tiling WMs (i3/Sway workspace switch) or screen-reader review commands | Make remappable; keep `Ctrl/Cmd+1/2/3` primary and allow disabling `Alt+1/2/3` |
 | `Space` | Toggle Play / Pause | When `!wants_kb` | **CONFLICT RISK:** In standard keyboard/AT navigation, `Space` activates the currently focused button/checkbox! Intercepting `Space` globally when a button has focus breaks native button activation. | **FIX REQUIRED:** Never hijack `Space` when an interactive control (button, checkbox, slider, list row) holds focus; allow remapping / disabling |
 | `/` | Jump to Search | When `!wants_kb` | **SC 2.1.4 single-character key** (conflicts with NVDA/Orca quick-nav or speech-input dictation) | **FIX REQUIRED:** Gate behind configurable single-key shortcuts setting (default remappable / turn-off-able) |
 | `Left` / `Right` | Seek `-5 s` / `+5 s` | When `!wants_kb` | **CONFLICT RISK:** Conflicts with focused sliders (EQ, volume, seek) and horizontal nav | **FIX REQUIRED:** Only fire global seek when no slider/tab/input has focus |
 | `Ctrl+Left` / `Ctrl+Right` | Previous / Next track | When `!wants_kb` | Safe when no text input is focused | Keep (configurable) |
 | `Up` / `Down` | Volume `+5%` / `-5%` | When `!wants_kb` | **CONFLICT RISK:** Directly collides with **ArrowUp/ArrowDown track list scrolling & screen-reader item navigation**! | **FIX REQUIRED:** Reserve plain `Up`/`Down` for list/menu navigation; rebind global volume to `Ctrl+Up`/`Ctrl+Down` (or configurable) |
-| `M` / `S` / `R` / `Q` | Mute / Shuffle / Repeat / Queue Drawer | When `!wants_kb` | **SC 2.1.4 single-character keys** — collide with speech-input commands and screen-reader quick keys | **FIX REQUIRED:** Add configurable keymap with automatic conflict detector + one-click **"Disable single-character shortcuts"** toggle (requiring `Ctrl`/`Alt` modifiers when enabled) |
+| `M` / `S` / `R` / `Q` | Mute / Shuffle / Repeat / Queue Drawer | When `!wants_kb` | **SC 2.1.4 single-character keys** — collide with speech-input commands and screen-reader quick keys | **FIX REQUIRED:** Wire `crates/music-sdk/src/shortcuts.rs` conflict detector into desktop Settings + add one-click **"Disable single-character shortcuts"** toggle |
 
-### 4.2 Configurable Shortcut Conflict Checker Specification (Gate A4)
+### 4.2 Configurable Shortcut Conflict Checker Specification (Gate A6)
 
 The Settings -> Keyboard & Accessibility panel MUST provide:
 1. **Master Toggle:** `"Enable single-character media shortcuts (/, M, S, R, Q)"` (turning it OFF satisfies WCAG 2.2 SC 2.1.4 immediately for voice-control and AT users).
@@ -155,7 +157,7 @@ The Settings -> Keyboard & Accessibility panel MUST provide:
 
 ## 5. Manual Assistive Technology (AT) Verification Script (`PENDING MANUAL HARDWARE TEST`)
 
-Automated AccessKit tree checks catch regressions in CI, **but CANNOT replace live human assistive-technology testing**. Gate A4 requires executing all 12 tasks below on **every target screen reader** and recording exact pass/fail observations, screen-reader versions, and OS builds:
+Automated AccessKit tree checks catch regressions in CI, **but CANNOT replace live human assistive-technology testing**. Gate A6 requires executing all 12 tasks below on **every target screen reader** (plus Android TalkBack & `48 dp` target verification per [`OWNER_TEST_GUIDE.md`](../../OWNER_TEST_GUIDE.md)) and recording exact pass/fail observations, screen-reader versions, and OS builds:
 
 ### 5.1 Target Screen Reader Test Matrix
 
@@ -165,6 +167,7 @@ Automated AccessKit tree checks catch regressions in CI, **but CANNOT replace li
 | **Windows 11 x64** | **NVDA** (latest stable release) | UI Automation (UIA) | Physical Windows 11 desktop/laptop | **`PENDING MANUAL HARDWARE TEST`** |
 | **macOS ARM64** | **Apple VoiceOver** (built-in) | NSAccessibility | Physical Apple Silicon Mac | **`PENDING MANUAL HARDWARE TEST`** |
 | **Linux x64 (Wayland & X11)** | **GNOME Orca** (latest distro stable + `at-spi2-core`) | AT-SPI2 over D-Bus | Physical Linux desktop (Wayland + X11 session) | **`PENDING MANUAL HARDWARE TEST`** |
+| **Android 16 (`arm64-v8a`)** | **Android TalkBack** | Android AccessibilityNodeInfo | Physical Android smartphone (`OWNER_TEST_GUIDE.md` §7.2) | **`PENDING MANUAL HARDWARE TEST`** |
 
 ### 5.2 Mandatory 12-Task Manual AT & Keyboard Test Script (Run per Screen Reader)
 

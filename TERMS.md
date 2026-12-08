@@ -1,7 +1,15 @@
 # Terms of Use — ZeroLog Music
 
-**Effective / Draft Date:** 2026-12-08  
-**Maintainer / Contact:** ZeroLog (`info@zerolog.ch`) — *Maintainer note: confirm legal operator details and jurisdiction notice before public store distribution.*
+**Effective Date:** 2026-12-08  
+**Operator:** Gian-Luca Luongo (ZeroLog)  
+**Postal Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland  
+**Legal Status:** Natural person, not entered in the commercial register; not a company. Not liable for Swiss VAT (Art. 10(2)(a) VAT Act).  
+**Contact Email:** `info@zerolog.ch`  
+**Verified Live Public Legal URLs:**  
+- **Imprint / Operator Notice:** <https://zerolog.ch/legal#impressum> (via <https://zerolog.ch/impressum>)  
+- **Privacy Notice:** <https://zerolog.ch/legal#privacy> (via <https://zerolog.ch/privacy>)  
+- **Project Page:** <https://zerolog.ch/music-player/>  
+- **Repository Privacy Notice (`main`):** <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md> *(published on `main` once remediation merges)*
 
 ---
 
@@ -29,7 +37,7 @@ ZeroLog Music (`native-music-player`, including desktop builds for Windows/Linux
 
 ## 4. Privacy & Zero Telemetry
 
-ZeroLog Music collects **zero telemetry** and operates no ZeroLog user-tracking backend. Full details of local storage, OS-backed encrypted credentials, cache bounds, Disconnect wipes, and direct third-party connections are documented in [`PRIVACY.md`](PRIVACY.md).
+ZeroLog Music collects **zero telemetry** and operates no ZeroLog user-tracking backend. Full details of local storage, OS-backed encrypted credentials, cache bounds, Disconnect wipes, and direct third-party connections are documented in [`PRIVACY.md`](PRIVACY.md) and published live at <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>).
 
 ---
 
@@ -43,5 +51,8 @@ THE SOFTWARE AND ACCOMPANYING DOCUMENTATION ARE PROVIDED **"AS IS"**, WITHOUT WA
 
 For questions regarding these Terms, licensing, or compliance:
 
+- **Operator:** Gian-Luca Luongo (ZeroLog — natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act)
+- **Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland
 - **Email:** `info@zerolog.ch`
-- **Legal & Third-Party Notices:** [`LEGAL.md`](LEGAL.md) · [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md)
+- **Live Legal Notices:** <https://zerolog.ch/legal#impressum> (<https://zerolog.ch/impressum>) · <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>)
+- **Repository Legal & Third-Party Notices:** [`LEGAL.md`](LEGAL.md) · [`PRIVACY.md`](PRIVACY.md) · [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md)

@@ -1,7 +1,14 @@
 # Privacy Notice — ZeroLog Music
 
-**Effective / Draft Date:** 2026-12-08  
-**Maintainer / Contact:** ZeroLog (`info@zerolog.ch`) — *Maintainer note: verify legal operator name, postal address, and live published URL (`https://zerolog.ch/music-player/privacy`) before submitting Google OAuth consent screens, Spotify reviews, or store listings.*
+**Effective Date:** 2026-12-08  
+**Operator / Data Controller:** Gian-Luca Luongo (ZeroLog — natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act)  
+**Postal Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland  
+**Contact Email:** `info@zerolog.ch`  
+**Verified Live Public Legal URLs:**  
+- **Privacy Notice:** <https://zerolog.ch/legal#privacy> (via <https://zerolog.ch/privacy>)  
+- **Imprint / Operator Details:** <https://zerolog.ch/legal#impressum> (via <https://zerolog.ch/impressum>)  
+- **Project Page:** <https://zerolog.ch/music-player/>  
+- **Repository Privacy Notice (`main`):** <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md> *(published on `main` once remediation merges)*
 
 ---
 
@@ -80,6 +87,9 @@ ZeroLog Music is an independent, open-source (MIT-licensed) native music player 
 
 ## 4. Rights Holders, Privacy, Compliance & Security Contact
 
+- **Operator:** Gian-Luca Luongo (ZeroLog — natural person, not entered in the commercial register; not a company; not liable for Swiss VAT per Art. 10(2)(a) VAT Act)
+- **Address:** Dorfstrasse 77, 5430 Wettingen, Switzerland
 - **Email:** `info@zerolog.ch`
-- **Repository:** <https://github.com/ZerologCH/native-music-player>
+- **Live Public Legal URLs:** <https://zerolog.ch/legal#privacy> (<https://zerolog.ch/privacy>) · <https://zerolog.ch/legal#impressum> (<https://zerolog.ch/impressum>) · <https://zerolog.ch/music-player/>
+- **Repository:** <https://github.com/ZerologCH/native-music-player> · <https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md> *(once merged to `main`)*
 - **Related Documents:** [`LEGAL.md`](LEGAL.md) · [`TERMS.md`](TERMS.md) · [`SECURITY.md`](SECURITY.md) · [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md)

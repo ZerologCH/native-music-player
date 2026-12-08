@@ -5,10 +5,10 @@
 //!
 //! # Spreadsheet Formula Injection Sanitization
 //! By default (`CsvExportOptions::sanitize_formulas = true`), any text cell beginning with
-//! `=`, `+`, `-`, `@`, `\t`, or `\r` (the OWASP CSV/Formula Injection trigger set) is prefixed
-//! with a single apostrophe (`'`) before RFC 4180 quoting so spreadsheet applications
-//! (Excel, LibreOffice Calc, Google Sheets) never interpret untrusted track/playlist metadata
-//! as executable formulas.
+//! `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or Unicode full-width formula triggers
+//! (`＝` U+FF1D, `＋` U+FF0B, `－` U+FF0D, `＠` U+FF20) is prefixed with a single
+//! apostrophe (`'`) before RFC 4180 quoting so spreadsheet applications (Excel, LibreOffice Calc,
+//! Google Sheets) never interpret untrusted track/playlist metadata as executable formulas.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -45,7 +45,8 @@ impl Default for CsvLimits {
 /// Options for CSV export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsvExportOptions {
-    /// Prefix cells starting with `=`, `+`, `-`, `@`, `\t`, `\r` with `'` (default `true`).
+    /// Prefix cells starting with `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or full-width
+    /// `＝`/`＋`/`－`/`＠` with `'` (default `true`).
     pub sanitize_formulas: bool,
     /// Use CRLF (`\r\n`) per RFC 4180 (default `false` -> LF `\n` for Unix/cross-platform clarity).
     pub use_crlf: bool,
@@ -62,10 +63,24 @@ impl Default for CsvExportOptions {
 
 /// Sanitizes a text cell against spreadsheet formula injection (CSV Injection / DDE).
 ///
-/// Any string whose first character is `=`, `+`, `-`, `@`, `\t`, or `\r` is prefixed with `'`.
+/// Any string whose first character is `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or a Unicode
+/// full-width formula trigger (`＝` U+FF1D, `＋` U+FF0B, `－` U+FF0D, `＠` U+FF20) is prefixed
+/// with `'`.
 pub fn sanitize_csv_cell(value: &str) -> Cow<'_, str> {
     if let Some(first) = value.chars().next() {
-        if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+        if matches!(
+            first,
+            '=' | '+'
+                | '-'
+                | '@'
+                | '\t'
+                | '\r'
+                | '\n'
+                | '\u{FF1D}' // ＝ FULLWIDTH EQUALS SIGN
+                | '\u{FF0B}' // ＋ FULLWIDTH PLUS SIGN
+                | '\u{FF0D}' // － FULLWIDTH HYPHEN-MINUS
+                | '\u{FF20}' // ＠ FULLWIDTH COMMERCIAL AT
+        ) {
             let mut sanitized = String::with_capacity(value.len() + 1);
             sanitized.push('\'');
             sanitized.push_str(value);
@@ -667,5 +682,71 @@ mod tests {
                 max_bytes: 256
             }
         ));
+    }
+
+    #[test]
+    fn neutralizes_leading_newline_and_fullwidth_formula_triggers() {
+        // Direct cell sanitization checks for leading LF and Unicode full-width formula triggers.
+        assert_eq!(sanitize_csv_cell("\n=1+1").as_ref(), "'\n=1+1");
+        assert_eq!(
+            sanitize_csv_cell("\u{FF1D}HYPERLINK(\"https://evil.example\")").as_ref(),
+            "'\u{FF1D}HYPERLINK(\"https://evil.example\")"
+        );
+        assert_eq!(sanitize_csv_cell("\u{FF0B}1+1").as_ref(), "'\u{FF0B}1+1");
+        assert_eq!(sanitize_csv_cell("\u{FF0D}2+3").as_ref(), "'\u{FF0D}2+3");
+        assert_eq!(
+            sanitize_csv_cell("\u{FF20}SUM(A1:A2)").as_ref(),
+            "'\u{FF20}SUM(A1:A2)"
+        );
+
+        // Safe non-trigger values stay borrowed and unaltered.
+        assert!(matches!(
+            sanitize_csv_cell("Alpine Echoes"),
+            Cow::Borrowed("Alpine Echoes")
+        ));
+        assert!(matches!(
+            sanitize_csv_cell("日本語トラック"),
+            Cow::Borrowed("日本語トラック")
+        ));
+        assert!(matches!(sanitize_csv_cell(""), Cow::Borrowed("")));
+
+        // Full write_csv -> read_csv verification with leading '\n' and all 4 full-width triggers.
+        let mut export = LibraryExport::new(ExportSource::new(ProviderKind::CsvFile, "test"));
+        let mut pl = TransferPlaylist::new("\u{FF1D}SUM(1,2)");
+        pl.tracks.push(
+            TransferTrack::new("\n=CMD|' /C calc'!A0", vec!["\u{FF0B}Artist".into()])
+                .with_album("\u{FF0D}Album")
+                .with_isrc("\u{FF20}ISRC")
+                .with_occurrence_index(0),
+        );
+        export.playlists.push(pl);
+
+        let mut buf = Vec::new();
+        let rows = write_csv(&mut buf, &export, &CsvExportOptions::default()).unwrap();
+        assert_eq!(rows, 1);
+
+        let csv_str = String::from_utf8(buf.clone()).unwrap();
+        assert!(csv_str.contains("'\u{FF1D}SUM(1,2)"));
+        assert!(csv_str.contains("\"'\n=CMD|' /C calc'!A0\""));
+        assert!(csv_str.contains("'\u{FF0B}Artist"));
+        assert!(csv_str.contains("'\u{FF0D}Album"));
+        assert!(csv_str.contains("'\u{FF20}ISRC"));
+
+        let parsed = read_csv(buf.as_slice(), &CsvLimits::default()).unwrap();
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.playlists[0].name, "'\u{FF1D}SUM(1,2)");
+        assert_eq!(parsed.playlists[0].tracks[0].title, "'\n=CMD|' /C calc'!A0");
+        assert_eq!(
+            parsed.playlists[0].tracks[0].artists,
+            vec!["'\u{FF0B}Artist"]
+        );
+        assert_eq!(
+            parsed.playlists[0].tracks[0].album.as_deref(),
+            Some("'\u{FF0D}Album")
+        );
+        assert_eq!(
+            parsed.playlists[0].tracks[0].isrc.as_deref(),
+            Some("'\u{FF20}ISRC")
+        );
     }
 }

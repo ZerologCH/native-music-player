@@ -1,9 +1,24 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "registry_version": "2.0.0",
+  "registry_version": "2.1.0",
   "project": "ZeroLog Music (native-music-player)",
   "branch": "feat/compliance-security-v021",
-  "maintainer": "ZeroLog (info@zerolog.ch)",
+  "maintainer": "Gian-Luca Luongo (ZeroLog, info@zerolog.ch)",
+  "operator_identity": {
+    "name": "Gian-Luca Luongo",
+    "brand": "ZeroLog",
+    "address": "Dorfstrasse 77, 5430 Wettingen, Switzerland",
+    "email": "info@zerolog.ch",
+    "legal_status": "Natural person, not entered in the commercial register; not a company. Not liable for Swiss VAT (Art. 10(2)(a) VAT Act).",
+    "verified_public_urls": {
+      "privacy": "https://zerolog.ch/legal#privacy",
+      "privacy_redirect": "https://zerolog.ch/privacy",
+      "impressum": "https://zerolog.ch/legal#impressum",
+      "impressum_redirect": "https://zerolog.ch/impressum",
+      "project_page": "https://zerolog.ch/music-player/",
+      "repo_privacy_main": "https://github.com/ZerologCH/native-music-player/blob/main/PRIVACY.md"
+    }
+  },
   "review_date": "2026-12-08",
   "disclaimer": "Engineering compliance and approval registry only. Not legal advice or third-party certification. External provider permissions remain BLOCKED until explicit written authorization is recorded.",
   "editions": [
@@ -520,9 +535,12 @@
         "docs/adr/ADR-002-youtube-music.md",
         "web/src/data/providers.ts",
         "web/src/components/PlayerWorkspace.tsx",
-        "crates/providers/src/youtube.rs"
+        "crates/providers/src/youtube.rs",
+        "crates/ui/src/layouts.rs",
+        "apps/desktop/src/main.rs",
+        "apps/mobile/src/lib.rs"
       ],
-      "evidence": "BYO yt-dlp opt-in text, config, and widgets purged from ADR-002 and web UI (Rust crate purge tracked in Wave 2 Specialist C).",
+      "evidence": "Piped, InnerTube, and BYO yt-dlp opt-in code, config, UI, ADRs, and web surfaces fully purged across all Rust crates, desktop, Android, and web (strings & git tree scan confirm 0 active runtime hits).",
       "owner": "ZeroLog Engineering",
       "status": "PASS",
       "review_date": "2026-12-08"
@@ -537,7 +555,8 @@
       "playback_path": "N/A — UI Chrome, Themes, Trademarks & Non-Affiliation Disclosures",
       "cache_rule": "N/A",
       "brand_assets": [
-        "Concept A ZeroLog Swiss Console neutral surfaces & #633BFF accent",
+        "Concept A ZeroLog Swiss Console neutral surfaces with native layout accents Alpine Mint-Teal (#36D6B7), Alpine Cobalt (#6E9BFF), and Warm Copper-Gold (#E8A849) in apps/desktop & apps/mobile",
+        "ZeroLog brand violet (#633BFF) on web companion (zerolog.ch/music-player/)",
         "Neutral layout names: Library, Discovery, Classic",
         "Original ZeroLog geometric header marks",
         "Figtree & JetBrains Mono (SIL OFL-1.1)"
@@ -556,15 +575,79 @@
       ],
       "policy_clause": "No brand cloning, no foreign trademarks as app branding, mandatory non-affiliation notice",
       "implementation_locations": [
+        "apps/desktop/src/theme.rs",
+        "apps/mobile/src/theme.rs",
         "docs/design/COUNCIL.md",
         "README.md",
         "THIRD_PARTY_SERVICES.md",
         "LEGAL.md",
         "TERMS.md"
       ],
-      "evidence": "Neutral layout names, original Concept A Swiss Console identity, and explicit non-affiliation notices established across docs and UI.",
+      "evidence": "Neutral layout names, Concept A Swiss Console identity (#36D6B7 / #6E9BFF / #E8A849 in native apps; #633BFF on web companion), verified operator identity (Gian-Luca Luongo), and explicit non-affiliation notices established across docs and native apps (legacy crates/ui/src/theme.rs convergence tracked under Gate A6).",
       "owner": "ZeroLog Design & Engineering",
       "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-TRF-01",
+      "provider": "local_transfer",
+      "category": "offline_portability_and_format_hardening",
+      "editions": ["core", "multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": [],
+      "scopes": [],
+      "playback_path": "N/A — Transfer-only offline metadata import/export (zero playback engine dependency)",
+      "cache_rule": "Atomic 0o600 local resumable journals containing zero OAuth tokens/cookies/secrets; optional ring PBKDF2 + AES-256-GCM export encryption",
+      "brand_assets": ["Canonical LibraryExport v1.0.0 schema"],
+      "official_doc_urls": [
+        {
+          "label": "Transfer Architecture & Compliance",
+          "url": "docs/transfer/COMPLIANCE.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "100% offline user-owned metadata files; OWASP CSV formula neutralization (=, +, -, @, \\t, \\r, \\n, full-width ＝/＋/－/＠); Takeout ZIP-slip/symlink/zip-bomb rejection; M3U8 SSRF & traversal guards",
+      "implementation_locations": [
+        "crates/transfer-core/src/schema.rs",
+        "crates/transfer-core/src/matcher.rs",
+        "crates/transfer-core/src/job.rs",
+        "crates/transfer-formats/src/csv_fmt.rs",
+        "crates/transfer-formats/src/takeout.rs",
+        "crates/transfer-formats/src/m3u_fmt.rs"
+      ],
+      "evidence": "transfer-core (21/21, 100% golden precision, 0.735s 100k match) and transfer-formats (13/13 including leading newline and Unicode full-width formula triggers) passing; Gate T1/T2/A8 verified.",
+      "owner": "ZeroLog Transfer Engineering",
+      "status": "PASS",
+      "review_date": "2026-12-08"
+    },
+    {
+      "id": "CMP-TRF-02",
+      "provider": "commercial_direct_transfer",
+      "category": "live_provider_transfer_gate_t5",
+      "editions": ["multi-provider-gated", "youtube-proposal", "spotify-proposal"],
+      "endpoints": [
+        "Spotify Feb 2026 /v1/playlists/{id}/items & /v1/me/library (GATED)",
+        "YouTube Data API v3 playlist write / Google Data Portability API (GATED)"
+      ],
+      "scopes": ["Pending written Spotify §III.9 / Google OAuth write & Data Portability approval"],
+      "playback_path": "N/A — Live direct commercial transfer (BLOCKED under Gate T5 / G4 / A11)",
+      "cache_rule": "Zero-secret journals; live commercial routes fail-closed until written provider approvals recorded",
+      "brand_assets": ["Subject to provider approval"],
+      "official_doc_urls": [
+        {
+          "label": "Transfer Release Gates (T0-T7)",
+          "url": "docs/transfer/RELEASE_GATES.md",
+          "verified_date": "2026-12-08"
+        }
+      ],
+      "policy_clause": "Spotify Policy §III.5/§III.9/§III.11 + Extended Quota Mode; Google OAuth write-scope verification + YouTube API Services Audit + Google Data Portability App Verification",
+      "implementation_locations": [
+        "crates/transfer-spotify/src/client.rs",
+        "crates/transfer-youtube/src/api.rs",
+        "crates/transfer-youtube/src/portability.rs"
+      ],
+      "evidence": "Mock unit tests pass (transfer-spotify 3/3, transfer-youtube 5/5), but zero written Spotify or Google approvals exist; live commercial transfer remains strictly BLOCKED under Gate T5 / G4 / A11.",
+      "owner": "Gian-Luca Luongo (ZeroLog)",
+      "status": "BLOCKED",
       "review_date": "2026-12-08"
     },
     {
