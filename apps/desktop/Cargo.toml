@@ -35,6 +35,14 @@ nmp-test-support = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
+futures = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+symphonia = { workspace = true }
+url = { workspace = true }
+walkdir = { workspace = true }
+webbrowser = "1.0"
 wgpu = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

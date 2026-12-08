@@ -16,8 +16,20 @@
 //! shell ([`app::NativeMusicPlayerApp`]) configured for low-power integrated GPU
 //! preference with safe hardware/software fallback.
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
+mod artwork;
 mod benchmarks;
+mod connectors;
+mod innertube;
+mod local_bridge;
+mod theme;
+mod ui_desktop;
+mod widgets;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -500,6 +512,7 @@ fn launch_desktop_gui(initial_music_dir: Option<PathBuf>) -> Result<()> {
         APP_NAME,
         native_options,
         Box::new(move |cc| {
+            theme::install_mobile_fonts(&cc.egui_ctx);
             let app = NativeMusicPlayerApp::new(cc, storage, single_instance, initial_music_dir)
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
             Ok(Box::new(app))
