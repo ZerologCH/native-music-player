@@ -2482,6 +2482,7 @@ dependencies = [
  "eframe",
  "egui",
  "futures",
+ "jni 0.21.1",
  "log",
  "nmp-audio",
  "nmp-auth",
@@ -2491,9 +2492,12 @@ dependencies = [
  "nmp-ui",
  "parking_lot",
  "reqwest",
+ "serde",
+ "serde_json",
  "symphonia",
  "tokio",
  "tracing",
+ "url",
  "wgpu",
 ]
 

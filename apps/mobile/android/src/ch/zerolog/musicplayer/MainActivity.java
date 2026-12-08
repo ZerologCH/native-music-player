@@ -40,8 +40,8 @@ public class MainActivity extends NativeActivity {
 
         super.onCreate(savedInstanceState);
         activeInstance = this;
+        captureOAuthIntent(getIntent());
 
-        // Edge-to-edge is enforced on Android 15/16 (API 35+); only tint system bars on API < 35.
         if (Build.VERSION.SDK_INT < 35) {
             try {
                 Window window = getWindow();
@@ -54,9 +54,31 @@ public class MainActivity extends NativeActivity {
                 Log.w(TAG, "System bar tint skipped: " + t.getMessage());
             }
         }
-        // NOTE: Never call requestPermissions() inside onCreate() of a NativeActivity!
-        // Launching GrantPermissionsActivity synchronously during onCreate triggers a
-        // SurfaceDestroyed/TerminateWindow race before the native renderer finishes startup.
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureOAuthIntent(intent);
+    }
+
+    private void captureOAuthIntent(Intent intent) {
+        try {
+            if (intent == null) return;
+            Uri data = intent.getData();
+            if (data != null && "zerologmusic".equalsIgnoreCase(data.getScheme())) {
+                File dir = getFilesDir();
+                if (dir != null) {
+                    File out = new File(dir, "oauth_callback.txt");
+                    try (FileOutputStream fos = new FileOutputStream(out, false)) {
+                        fos.write(data.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "OAuth intent capture skipped: " + t.getMessage());
+        }
     }
 
     @Override
@@ -117,18 +139,15 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    public static void requestAudioPermission() {
-        MainActivity act = activeInstance;
-        if (act == null) {
-            return;
-        }
-        act.runOnUiThread(() -> {
+    // Instance methods called safely via JNI on the NativeActivity object reference.
+    public void requestAudioPermissionInstance() {
+        runOnUiThread(() -> {
             try {
                 String perm = (Build.VERSION.SDK_INT >= 33)
                         ? Manifest.permission.READ_MEDIA_AUDIO
                         : Manifest.permission.READ_EXTERNAL_STORAGE;
-                if (act.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                    act.requestPermissions(new String[]{perm}, REQ_MEDIA_PERMISSION);
+                if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{perm}, REQ_MEDIA_PERMISSION);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Permission request skipped: " + t.getMessage());
@@ -136,18 +155,32 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    public static void openExternalUrl(String url) {
-        MainActivity act = activeInstance;
-        if (act == null || url == null || !url.startsWith("https://")) {
+    public void openExternalUrlInstance(String url) {
+        if (url == null || !url.startsWith("https://")) {
             return;
         }
-        act.runOnUiThread(() -> {
+        runOnUiThread(() -> {
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                act.startActivity(intent);
-            } catch (Throwable ignored) {
+                startActivity(intent);
+            } catch (Throwable t) {
+                Log.w(TAG, "openExternalUrl failed: " + t.getMessage());
             }
         });
+    }
+
+    public static void requestAudioPermission() {
+        MainActivity act = activeInstance;
+        if (act != null) {
+            act.requestAudioPermissionInstance();
+        }
+    }
+
+    public static void openExternalUrl(String url) {
+        MainActivity act = activeInstance;
+        if (act != null) {
+            act.openExternalUrlInstance(url);
+        }
     }
 }

@@ -31,9 +31,12 @@ egui = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 symphonia = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 anyhow = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -41,6 +44,7 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 wgpu = { version = "24.0", default-features = false, features = ["wgsl"] }
 android-activity = { version = "0.6.0", features = ["native-activity"] }
 android_logger = "0.14"
+jni = "0.21"
 log = "0.4"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
