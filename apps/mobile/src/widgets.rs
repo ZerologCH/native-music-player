@@ -1,20 +1,25 @@
-//! Custom `egui::Painter` Mobile Widget Kit (144 Hz Vulkan, Zero Default-egui Chrome).
+//! Custom `egui::Painter` ZeroLog Swiss Console Mobile Widget Kit (WCAG AA/AAA, >= 48 dp Touch Targets).
 //!
-//! Every visual primitive here is drawn directly with `egui::Painter` and `egui::Mesh`:
-//! - Single-draw-call rounded cover art (`RectShape::filled().with_texture`)
-//! - Smooth multi-stop vertical gradients & ambient glows (`egui::Mesh`, zero custom shaders)
-//! - Razor-sharp geometric vector icons (no broken Unicode glyphs or stock text buttons)
-//! - Provider-authentic chips (Spotify pill, YouTube Music glass chip, VLC underline tab)
-//! - Thin scrubbers with generous 40 dp mobile touch targets
-//! - Circular Play/Pause buttons, Spotify emerald FAB, VLC orange rounded-square FAB
+//! - Single-draw-call rounded cover art with zero redundant placeholder overdraw when opaque
+//! - Smooth multi-stop vertical gradients (`egui::Mesh`)
+//! - Original geometric vector icons & ZeroLog acoustic-wave Favorites emblem
+//! - Accessible `>= 48x48 dp` interactive hit targets with `WidgetInfo` labels & focus rings
+//! - Single-pass `LayoutJob` ellipsis truncation (zero binary-search layout loops)
 
 use eframe::egui::{
-    self, epaint::Vertex, pos2, vec2, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect,
-    Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    self,
+    epaint::Vertex,
+    pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
 use crate::artwork::ResolvedArt;
-use crate::theme::{fallback_art_colors, font_bold, font_medium, font_semibold};
+use crate::theme::{fallback_art_colors, sfont_bold, sfont_medium, sfont_semibold, LookPalette};
+
+/// Minimum WCAG/Android touch-target size in density-independent pixels (dp).
+pub const MIN_TOUCH_TARGET_DP: f32 = 48.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -40,16 +45,33 @@ pub enum Icon {
     Check,
     Close,
     Equalizer,
-    VlcCone,
     MusicNote,
     Radio,
     User,
     Video,
     Plus,
     Refresh,
+    Settings,
+    Queue,
 }
 
-/// Paints a smooth 2-stop vertical gradient rectangle using an `egui::Mesh` (zero custom shaders).
+/// Paints a keyboard/accessibility focus ring around `rect`.
+#[inline]
+pub fn paint_focus_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    focus_ring: Color32,
+) {
+    painter.rect_stroke(
+        rect.expand(1.5),
+        corner_radius,
+        Stroke::new(2.0_f32, focus_ring),
+        StrokeKind::Outside,
+    );
+}
+
+/// Paints a smooth 2-stop vertical gradient rectangle using an `egui::Mesh`.
 pub fn paint_vertical_gradient_2(
     painter: &egui::Painter,
     rect: Rect,
@@ -61,10 +83,26 @@ pub fn paint_vertical_gradient_2(
     }
     let mut mesh = Mesh::default();
     let uv = egui::epaint::WHITE_UV;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv, color: top });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv, color: top });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv, color: bottom });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv, color: bottom });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_top(),
+        uv,
+        color: top,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_top(),
+        uv,
+        color: top,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_bottom(),
+        uv,
+        color: bottom,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_bottom(),
+        uv,
+        color: bottom,
+    });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(Shape::mesh(mesh));
 }
@@ -84,18 +122,86 @@ pub fn paint_vertical_gradient_3(
     let mid_y = rect.top() + rect.height() * mid_ratio.clamp(0.05, 0.95);
     let mut mesh = Mesh::default();
     let uv = egui::epaint::WHITE_UV;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv, color: top });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv, color: top });
-    mesh.vertices.push(Vertex { pos: pos2(rect.right(), mid_y), uv, color: mid });
-    mesh.vertices.push(Vertex { pos: pos2(rect.left(), mid_y), uv, color: mid });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv, color: bottom });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv, color: bottom });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3, 3, 2, 4, 3, 4, 5]);
+    mesh.vertices.push(Vertex {
+        pos: rect.left_top(),
+        uv,
+        color: top,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_top(),
+        uv,
+        color: top,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(rect.right(), mid_y),
+        uv,
+        color: mid,
+    });
+    mesh.vertices.push(Vertex {
+        pos: pos2(rect.left(), mid_y),
+        uv,
+        color: mid,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.right_bottom(),
+        uv,
+        color: bottom,
+    });
+    mesh.vertices.push(Vertex {
+        pos: rect.left_bottom(),
+        uv,
+        color: bottom,
+    });
+    mesh.indices
+        .extend_from_slice(&[0, 1, 2, 0, 2, 3, 3, 2, 4, 3, 4, 5]);
     painter.add(Shape::mesh(mesh));
 }
 
-/// Paints album cover art in a single draw call with rounded corners (or circular when radius >= size/2).
-/// Falls back to a tasteful deterministic dark gradient + subtle vector note when art is loading or missing.
+/// Paints album cover art in a single draw call when loaded & opaque (zero placeholder overdraw!).
+/// Uses `fallback_icon` when art is loading or absent so radio/track cards never double-paint icons.
+pub fn paint_cover_art_with_fallback(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    art: Option<&ResolvedArt>,
+    seed: &str,
+    fallback_icon: Icon,
+) {
+    let cr = CornerRadius::same(radius);
+
+    if let Some(a) = art {
+        if a.alpha < 255 {
+            let (_, c_bot) = fallback_art_colors(seed);
+            painter.rect_filled(rect, cr, c_bot);
+        }
+        let shape = egui::epaint::RectShape::filled(rect, cr, Color32::from_white_alpha(a.alpha))
+            .with_texture(a.tex_id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+        painter.add(shape);
+        return;
+    }
+
+    let (c_top, c_bot) = fallback_art_colors(seed);
+    painter.rect_filled(rect, cr, c_bot);
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(c_top.r(), c_top.g(), c_top.b(), 140),
+        ),
+        StrokeKind::Inside,
+    );
+    let icon_size = (rect.width().min(rect.height()) * 0.38).clamp(16.0, 48.0);
+    paint_icon(
+        painter,
+        rect.center(),
+        icon_size,
+        fallback_icon,
+        Color32::from_rgba_unmultiplied(243, 245, 248, 175),
+    );
+}
+
+/// Convenience wrapper for music track/playlist covers using [`Icon::MusicNote`] as fallback.
 pub fn paint_cover_art(
     painter: &egui::Painter,
     rect: Rect,
@@ -103,62 +209,64 @@ pub fn paint_cover_art(
     art: Option<&ResolvedArt>,
     seed: &str,
 ) {
-    let (c_top, c_bot) = fallback_art_colors(seed);
-    let cr = CornerRadius::same(radius);
+    paint_cover_art_with_fallback(painter, rect, radius, art, seed, Icon::MusicNote);
+}
 
-    // Base placeholder surface (always painted underneath so fade-in looks silky)
-    painter.rect_filled(rect, cr, c_bot);
-    let inner_glow = Rect::from_min_max(
+/// Original ZeroLog acoustic-wave Favorites emblem (`#193A39 -> #0E1C22`).
+pub fn paint_favorites_emblem(painter: &egui::Painter, rect: Rect, radius: u8) {
+    let cr = CornerRadius::same(radius);
+    let top_col = Color32::from_rgb(0x19, 0x3A, 0x39);
+    let bot_col = Color32::from_rgb(0x0E, 0x1C, 0x22);
+    painter.rect_filled(rect, cr, bot_col);
+    let top_band = Rect::from_min_max(
         rect.left_top(),
-        pos2(rect.right(), rect.top() + rect.height() * 0.62),
+        pos2(rect.right(), rect.top() + rect.height() * 0.56),
     );
     painter.rect_filled(
-        inner_glow,
-        CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
-        Color32::from_rgba_unmultiplied(c_top.r(), c_top.g(), c_top.b(), 155),
+        top_band,
+        CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        },
+        top_col,
+    );
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0_f32, Color32::from_rgb(0x2D, 0x61, 0x5E)),
+        StrokeKind::Inside,
     );
 
-    if let Some(a) = art {
-        let shape = egui::epaint::RectShape::filled(
-            rect,
-            cr,
-            Color32::from_white_alpha(a.alpha),
-        )
-        .with_texture(
-            a.tex_id,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        );
-        painter.add(shape);
-    } else {
-        let icon_size = (rect.width().min(rect.height()) * 0.36).clamp(14.0, 48.0);
-        paint_icon(
-            painter,
-            rect.center(),
-            icon_size,
-            Icon::MusicNote,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+    // 5 symmetric ZeroLog acoustic-wave bars centered inside the tile
+    let c = rect.center();
+    let unit = rect.width().min(rect.height());
+    let bar_w = (unit * 0.085).clamp(2.5, 6.0);
+    let gap = bar_w * 0.85;
+    let heights = [0.22_f32, 0.42, 0.60, 0.42, 0.22];
+    let colors = [
+        Color32::from_rgb(0x36, 0xD6, 0xB7),
+        Color32::from_rgb(0x6C, 0xE5, 0xCE),
+        Color32::from_rgb(0xF3, 0xF5, 0xF8),
+        Color32::from_rgb(0x6C, 0xE5, 0xCE),
+        Color32::from_rgb(0x36, 0xD6, 0xB7),
+    ];
+    let total_w = 5.0 * bar_w + 4.0 * gap;
+    let start_x = c.x - total_w * 0.5;
+    for i in 0..5 {
+        let h = (unit * heights[i]).max(6.0);
+        let x0 = start_x + (i as f32) * (bar_w + gap);
+        let bar = Rect::from_min_size(pos2(x0, c.y - h * 0.5), vec2(bar_w, h));
+        painter.rect_filled(
+            bar,
+            CornerRadius::same((bar_w * 0.5).ceil() as u8),
+            colors[i],
         );
     }
 }
 
-/// Signature Spotify "Lieblingssongs" purple-to-cyan gradient heart cover tile.
-pub fn paint_liked_songs_art(painter: &egui::Painter, rect: Rect, radius: u8) {
-    let cr = CornerRadius::same(radius);
-    painter.rect_filled(rect, cr, Color32::from_rgb(0x45, 0x0A, 0xF5));
-    let bottom_half = Rect::from_min_max(
-        pos2(rect.left(), rect.top() + rect.height() * 0.45),
-        rect.right_bottom(),
-    );
-    painter.rect_filled(
-        bottom_half,
-        CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
-        Color32::from_rgba_unmultiplied(0xC4, 0xEF, 0xD9, 130),
-    );
-    let heart_size = (rect.width().min(rect.height()) * 0.40).clamp(14.0, 44.0);
-    paint_icon(painter, rect.center(), heart_size, Icon::HeartFilled, Color32::WHITE);
-}
-
-/// Paints crisp geometric vector icons at any display density (3.25× RedMagic 11 Pro ready).
+/// Paints crisp geometric vector icons at any display density.
 pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color: Color32) {
     let r = size * 0.5;
     let sw = (size * 0.095).clamp(1.4, 2.8);
@@ -181,12 +289,6 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             ];
             if filled {
                 painter.add(Shape::convex_polygon(house, color, Stroke::NONE));
-                // Door cutout
-                let door = Rect::from_min_max(
-                    pos2(c.x - r * 0.22, c.y + r * 0.14),
-                    pos2(c.x + r * 0.22, c.y + r * 0.78),
-                );
-                painter.rect_filled(door, CornerRadius::same(2), Color32::from_rgb(0x12, 0x12, 0x12));
             } else {
                 painter.add(Shape::line(roof, stroke));
                 painter.add(Shape::line(
@@ -224,19 +326,46 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
         }
         Icon::Library | Icon::LibraryFilled => {
             let w = r * 0.24;
-            let bar1 = Rect::from_min_max(pos2(c.x - r * 0.72, c.y - r * 0.74), pos2(c.x - r * 0.72 + w, c.y + r * 0.76));
-            let bar2 = Rect::from_min_max(pos2(c.x - r * 0.22, c.y - r * 0.74), pos2(c.x - r * 0.22 + w, c.y + r * 0.76));
+            let bar1 = Rect::from_min_max(
+                pos2(c.x - r * 0.72, c.y - r * 0.74),
+                pos2(c.x - r * 0.72 + w, c.y + r * 0.76),
+            );
+            let bar2 = Rect::from_min_max(
+                pos2(c.x - r * 0.22, c.y - r * 0.74),
+                pos2(c.x - r * 0.22 + w, c.y + r * 0.76),
+            );
             if matches!(icon, Icon::LibraryFilled) {
                 painter.rect_filled(bar1, CornerRadius::same(1), color);
                 painter.rect_filled(bar2, CornerRadius::same(1), color);
                 painter.line_segment(
-                    [pos2(c.x + r * 0.26, c.y - r * 0.68), pos2(c.x + r * 0.68, c.y + r * 0.72)],
+                    [
+                        pos2(c.x + r * 0.26, c.y - r * 0.68),
+                        pos2(c.x + r * 0.68, c.y + r * 0.72),
+                    ],
                     Stroke::new(w * 1.15, color),
                 );
             } else {
-                painter.line_segment([pos2(c.x - r * 0.64, c.y - r * 0.74), pos2(c.x - r * 0.64, c.y + r * 0.74)], stroke);
-                painter.line_segment([pos2(c.x - r * 0.16, c.y - r * 0.74), pos2(c.x - r * 0.16, c.y + r * 0.74)], stroke);
-                painter.line_segment([pos2(c.x + r * 0.26, c.y - r * 0.68), pos2(c.x + r * 0.68, c.y + r * 0.72)], stroke);
+                painter.line_segment(
+                    [
+                        pos2(c.x - r * 0.64, c.y - r * 0.74),
+                        pos2(c.x - r * 0.64, c.y + r * 0.74),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(c.x - r * 0.16, c.y - r * 0.74),
+                        pos2(c.x - r * 0.16, c.y + r * 0.74),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(c.x + r * 0.26, c.y - r * 0.68),
+                        pos2(c.x + r * 0.68, c.y + r * 0.72),
+                    ],
+                    stroke,
+                );
             }
         }
         Icon::Play => {
@@ -250,13 +379,22 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
         Icon::Pause => {
             let bw = r * 0.34;
             let gap = r * 0.22;
-            let left = Rect::from_min_max(pos2(c.x - gap - bw, c.y - r * 0.66), pos2(c.x - gap, c.y + r * 0.66));
-            let right = Rect::from_min_max(pos2(c.x + gap, c.y - r * 0.66), pos2(c.x + gap + bw, c.y + r * 0.66));
+            let left = Rect::from_min_max(
+                pos2(c.x - gap - bw, c.y - r * 0.66),
+                pos2(c.x - gap, c.y + r * 0.66),
+            );
+            let right = Rect::from_min_max(
+                pos2(c.x + gap, c.y - r * 0.66),
+                pos2(c.x + gap + bw, c.y + r * 0.66),
+            );
             painter.rect_filled(left, CornerRadius::same(2), color);
             painter.rect_filled(right, CornerRadius::same(2), color);
         }
         Icon::Prev => {
-            let bar = Rect::from_min_max(pos2(c.x - r * 0.68, c.y - r * 0.60), pos2(c.x - r * 0.46, c.y + r * 0.60));
+            let bar = Rect::from_min_max(
+                pos2(c.x - r * 0.68, c.y - r * 0.60),
+                pos2(c.x - r * 0.46, c.y + r * 0.60),
+            );
             painter.rect_filled(bar, CornerRadius::same(1), color);
             let tri = vec![
                 pos2(c.x + r * 0.62, c.y - r * 0.60),
@@ -266,7 +404,10 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
         }
         Icon::Next => {
-            let bar = Rect::from_min_max(pos2(c.x + r * 0.46, c.y - r * 0.60), pos2(c.x + r * 0.68, c.y + r * 0.60));
+            let bar = Rect::from_min_max(
+                pos2(c.x + r * 0.46, c.y - r * 0.60),
+                pos2(c.x + r * 0.68, c.y + r * 0.60),
+            );
             painter.rect_filled(bar, CornerRadius::same(1), color);
             let tri = vec![
                 pos2(c.x - r * 0.62, c.y - r * 0.60),
@@ -276,10 +417,34 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
         }
         Icon::Shuffle => {
-            painter.line_segment([pos2(c.x - r * 0.72, c.y - r * 0.44), pos2(c.x + r * 0.56, c.y + r * 0.44)], stroke);
-            painter.line_segment([pos2(c.x - r * 0.72, c.y + r * 0.44), pos2(c.x + r * 0.56, c.y - r * 0.44)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.28, c.y - r * 0.62), pos2(c.x + r * 0.66, c.y - r * 0.44)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.28, c.y + r * 0.62), pos2(c.x + r * 0.66, c.y + r * 0.44)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.72, c.y - r * 0.44),
+                    pos2(c.x + r * 0.56, c.y + r * 0.44),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.72, c.y + r * 0.44),
+                    pos2(c.x + r * 0.56, c.y - r * 0.44),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.28, c.y - r * 0.62),
+                    pos2(c.x + r * 0.66, c.y - r * 0.44),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.28, c.y + r * 0.62),
+                    pos2(c.x + r * 0.66, c.y + r * 0.44),
+                ],
+                stroke,
+            );
         }
         Icon::Repeat => {
             let box_rect = Rect::from_center_size(c, vec2(size * 0.74, size * 0.52));
@@ -321,11 +486,23 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             }
         }
         Icon::ThumbUp => {
-            let palm = Rect::from_min_max(pos2(c.x - r * 0.24, c.y - r * 0.14), pos2(c.x + r * 0.68, c.y + r * 0.66));
+            let palm = Rect::from_min_max(
+                pos2(c.x - r * 0.24, c.y - r * 0.14),
+                pos2(c.x + r * 0.68, c.y + r * 0.66),
+            );
             painter.rect_stroke(palm, CornerRadius::same(3), stroke, StrokeKind::Middle);
-            let cuff = Rect::from_min_max(pos2(c.x - r * 0.70, c.y - r * 0.06), pos2(c.x - r * 0.38, c.y + r * 0.66));
+            let cuff = Rect::from_min_max(
+                pos2(c.x - r * 0.70, c.y - r * 0.06),
+                pos2(c.x - r * 0.38, c.y + r * 0.66),
+            );
             painter.rect_filled(cuff, CornerRadius::same(1), color);
-            painter.line_segment([pos2(c.x - r * 0.16, c.y - r * 0.14), pos2(c.x + r * 0.08, c.y - r * 0.72)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.16, c.y - r * 0.14),
+                    pos2(c.x + r * 0.08, c.y - r * 0.72),
+                ],
+                stroke,
+            );
         }
         Icon::MoreVert => {
             let dr = (size * 0.10).clamp(1.5, 2.6);
@@ -374,51 +551,74 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             ));
         }
         Icon::Close => {
-            painter.line_segment([pos2(c.x - r * 0.52, c.y - r * 0.52), pos2(c.x + r * 0.52, c.y + r * 0.52)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.52, c.y - r * 0.52), pos2(c.x - r * 0.52, c.y + r * 0.52)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.52, c.y - r * 0.52),
+                    pos2(c.x + r * 0.52, c.y + r * 0.52),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.52, c.y - r * 0.52),
+                    pos2(c.x - r * 0.52, c.y + r * 0.52),
+                ],
+                stroke,
+            );
         }
         Icon::Equalizer => {
             let bw = r * 0.28;
-            let b1 = Rect::from_min_max(pos2(c.x - r * 0.72, c.y + r * 0.04), pos2(c.x - r * 0.72 + bw, c.y + r * 0.72));
-            let b2 = Rect::from_min_max(pos2(c.x - bw * 0.5, c.y - r * 0.72), pos2(c.x + bw * 0.5, c.y + r * 0.72));
-            let b3 = Rect::from_min_max(pos2(c.x + r * 0.72 - bw, c.y - r * 0.26), pos2(c.x + r * 0.72, c.y + r * 0.72));
+            let b1 = Rect::from_min_max(
+                pos2(c.x - r * 0.72, c.y + r * 0.04),
+                pos2(c.x - r * 0.72 + bw, c.y + r * 0.72),
+            );
+            let b2 = Rect::from_min_max(
+                pos2(c.x - bw * 0.5, c.y - r * 0.72),
+                pos2(c.x + bw * 0.5, c.y + r * 0.72),
+            );
+            let b3 = Rect::from_min_max(
+                pos2(c.x + r * 0.72 - bw, c.y - r * 0.26),
+                pos2(c.x + r * 0.72, c.y + r * 0.72),
+            );
             painter.rect_filled(b1, CornerRadius::same(1), color);
             painter.rect_filled(b2, CornerRadius::same(1), color);
             painter.rect_filled(b3, CornerRadius::same(1), color);
         }
-        Icon::VlcCone => {
-            // Iconic VLC geometric traffic cone in orange + two white stripes
-            let cone = vec![
-                pos2(c.x - r * 0.18, c.y - r * 0.78),
-                pos2(c.x + r * 0.18, c.y - r * 0.78),
-                pos2(c.x + r * 0.62, c.y + r * 0.58),
-                pos2(c.x - r * 0.62, c.y + r * 0.58),
-            ];
-            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
-            let base = Rect::from_min_max(pos2(c.x - r * 0.80, c.y + r * 0.52), pos2(c.x + r * 0.80, c.y + r * 0.78));
-            painter.rect_filled(base, CornerRadius::same(2), color);
-            painter.line_segment(
-                [pos2(c.x - r * 0.30, c.y - r * 0.24), pos2(c.x + r * 0.30, c.y - r * 0.24)],
-                Stroke::new((size * 0.12).clamp(1.5, 3.0), Color32::WHITE),
-            );
-            painter.line_segment(
-                [pos2(c.x - r * 0.46, c.y + r * 0.18), pos2(c.x + r * 0.46, c.y + r * 0.18)],
-                Stroke::new((size * 0.12).clamp(1.5, 3.0), Color32::WHITE),
-            );
-        }
         Icon::MusicNote => {
-            painter.line_segment([pos2(c.x + r * 0.16, c.y - r * 0.66), pos2(c.x + r * 0.16, c.y + r * 0.36)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.16, c.y - r * 0.66), pos2(c.x + r * 0.68, c.y - r * 0.44)], Stroke::new(sw * 1.4, color));
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.16, c.y - r * 0.66),
+                    pos2(c.x + r * 0.16, c.y + r * 0.36),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.16, c.y - r * 0.66),
+                    pos2(c.x + r * 0.68, c.y - r * 0.44),
+                ],
+                Stroke::new(sw * 1.4, color),
+            );
             painter.circle_filled(pos2(c.x - r * 0.14, c.y + r * 0.42), r * 0.30, color);
         }
         Icon::Radio => {
             painter.circle_filled(c, r * 0.20, color);
             painter.circle_stroke(c, r * 0.48, stroke);
-            painter.circle_stroke(c, r * 0.78, Stroke::new(sw * 0.85, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)));
+            painter.circle_stroke(
+                c,
+                r * 0.78,
+                Stroke::new(
+                    sw * 0.85,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150),
+                ),
+            );
         }
         Icon::User => {
             painter.circle_filled(pos2(c.x, c.y - r * 0.26), r * 0.32, color);
-            let body = Rect::from_min_max(pos2(c.x - r * 0.56, c.y + r * 0.18), pos2(c.x + r * 0.56, c.y + r * 0.72));
+            let body = Rect::from_min_max(
+                pos2(c.x - r * 0.56, c.y + r * 0.18),
+                pos2(c.x + r * 0.56, c.y + r * 0.72),
+            );
             painter.rect_filled(body, CornerRadius::same(8), color);
         }
         Icon::Video => {
@@ -427,8 +627,14 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             paint_icon(painter, c, size * 0.36, Icon::Play, color);
         }
         Icon::Plus => {
-            painter.line_segment([pos2(c.x - r * 0.56, c.y), pos2(c.x + r * 0.56, c.y)], stroke);
-            painter.line_segment([pos2(c.x, c.y - r * 0.56), pos2(c.x, c.y + r * 0.56)], stroke);
+            painter.line_segment(
+                [pos2(c.x - r * 0.56, c.y), pos2(c.x + r * 0.56, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y - r * 0.56), pos2(c.x, c.y + r * 0.56)],
+                stroke,
+            );
         }
         Icon::Refresh => {
             painter.circle_stroke(c, r * 0.64, stroke);
@@ -439,35 +645,87 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
             ];
             painter.add(Shape::convex_polygon(arrow, color, Stroke::NONE));
         }
+        Icon::Settings => {
+            // Precision Swiss Console horizontal sliders mark
+            let y_top = c.y - r * 0.44;
+            let y_mid = c.y;
+            let y_bot = c.y + r * 0.44;
+            painter.line_segment(
+                [pos2(c.x - r * 0.72, y_top), pos2(c.x + r * 0.72, y_top)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - r * 0.72, y_mid), pos2(c.x + r * 0.72, y_mid)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - r * 0.72, y_bot), pos2(c.x + r * 0.72, y_bot)],
+                stroke,
+            );
+            let kr = (r * 0.20).max(2.0);
+            painter.circle_filled(pos2(c.x - r * 0.24, y_top), kr, color);
+            painter.circle_filled(pos2(c.x + r * 0.28, y_mid), kr, color);
+            painter.circle_filled(pos2(c.x - r * 0.12, y_bot), kr, color);
+        }
+        Icon::Queue => {
+            let y1 = c.y - r * 0.48;
+            let y2 = c.y;
+            let y3 = c.y + r * 0.48;
+            painter.line_segment([pos2(c.x - r * 0.70, y1), pos2(c.x + r * 0.70, y1)], stroke);
+            painter.line_segment([pos2(c.x - r * 0.70, y2), pos2(c.x + r * 0.70, y2)], stroke);
+            painter.line_segment([pos2(c.x - r * 0.70, y3), pos2(c.x + r * 0.28, y3)], stroke);
+            let tri = vec![
+                pos2(c.x + r * 0.42, y3 - r * 0.24),
+                pos2(c.x + r * 0.78, y3),
+                pos2(c.x + r * 0.42, y3 + r * 0.24),
+            ];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
     }
 }
 
-/// Circular icon button (e.g. 64dp Spotify Play circle, 52dp Spotify emerald FAB, 44dp transport hit target).
+/// Circular icon button with strictly `>= 48x48 dp` touch target, `WidgetInfo`, and focus ring.
+#[allow(clippy::too_many_arguments)]
 pub fn circle_icon_button(
     ui: &mut Ui,
-    diameter: f32,
+    visual_diameter: f32,
     fill: Color32,
     icon: Icon,
     icon_size: f32,
     icon_color: Color32,
+    a11y_label: &str,
+    focus_ring: Color32,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
+    let hit = visual_diameter.max(MIN_TOUCH_TARGET_DP);
+    let (rect, resp) = ui.allocate_exact_size(vec2(hit, hit), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), a11y_label));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let draw_r = (visual_diameter * 0.5).min(hit * 0.5);
         if fill.a() > 0 {
             let draw_fill = if resp.is_pointer_button_down_on() {
-                Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), fill.a().saturating_sub(36))
+                Color32::from_rgba_unmultiplied(
+                    fill.r(),
+                    fill.g(),
+                    fill.b(),
+                    fill.a().saturating_sub(36),
+                )
             } else {
                 fill
             };
-            p.circle_filled(rect.center(), diameter * 0.5, draw_fill);
+            p.circle_filled(rect.center(), draw_r, draw_fill);
         }
         paint_icon(p, rect.center(), icon_size, icon, icon_color);
+        if resp.has_focus() {
+            let ring_r = Rect::from_center_size(rect.center(), vec2(draw_r * 2.0, draw_r * 2.0));
+            paint_focus_ring(p, ring_r, CornerRadius::same(255), focus_ring);
+        }
     }
     resp
 }
 
-/// Rounded-square FAB (VLC `#FF8800` Shuffle FAB, `56×56 dp`, `r=16`).
+/// Rounded-square FAB (`56x56 dp`, `r=16`) with `WidgetInfo` and focus ring.
+#[allow(clippy::too_many_arguments)]
 pub fn rounded_fab(
     ui: &mut Ui,
     rect: Rect,
@@ -475,80 +733,120 @@ pub fn rounded_fab(
     fill: Color32,
     icon: Icon,
     icon_color: Color32,
+    a11y_label: &str,
+    focus_ring: Color32,
 ) -> Response {
     let resp = ui.interact(rect, ui.id().with("fab"), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), a11y_label));
     let p = ui.painter();
-    // Subtle dark elevation halo (no harsh drop shadow)
     p.rect_filled(
         rect.expand(1.5).translate(vec2(0.0, 2.0)),
         CornerRadius::same(radius.saturating_add(1)),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 100),
     );
     p.rect_filled(rect, CornerRadius::same(radius), fill);
     paint_icon(p, rect.center(), rect.width() * 0.42, icon, icon_color);
+    if resp.has_focus() {
+        paint_focus_ring(p, rect, CornerRadius::same(radius), focus_ring);
+    }
     resp
 }
 
-/// Pill chip for Spotify (`r=255`, borderless) or YouTube Music (`r=8`, translucent glass + subtle hairline).
+/// Swiss Console chip style: solid pill (`SolidPill`) or bordered surface (`OutlinedSurface`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChipStyle {
-    Spotify,
-    YtGlass,
+    SolidPill,
+    OutlinedSurface,
 }
 
+/// Filter / workspace chip with `>= 48x48 dp` touch target, WCAG contrast tokens, `WidgetInfo`, and focus ring.
 pub fn filter_chip(
     ui: &mut Ui,
     label: &str,
     selected: bool,
     style: ChipStyle,
-    accent: Color32,
+    p: LookPalette,
+    font_scale: f32,
 ) -> Response {
-    let font = if selected { font_semibold(13.0) } else { font_medium(13.0) };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let font = if selected {
+        sfont_semibold(13.0, font_scale)
+    } else {
+        sfont_medium(13.0, font_scale)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
     let pad_x = match style {
-        ChipStyle::Spotify => 16.0,
-        ChipStyle::YtGlass => 14.0,
+        ChipStyle::SolidPill => 16.0,
+        ChipStyle::OutlinedSurface => 14.0,
     };
-    let h = match style {
-        ChipStyle::Spotify => 32.0,
-        ChipStyle::YtGlass => 34.0,
-    };
-    let size = vec2(galley.size().x + pad_x * 2.0, h);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hit_w = (galley.size().x + pad_x * 2.0).max(MIN_TOUCH_TARGET_DP);
+    let hit_h = (galley.size().y + 18.0).max(MIN_TOUCH_TARGET_DP);
+    let (rect, resp) = ui.allocate_exact_size(vec2(hit_w, hit_h), Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        match style {
-            ChipStyle::Spotify => {
-                let fill = if selected {
-                    accent
-                } else {
-                    Color32::from_rgb(0x28, 0x28, 0x28)
-                };
-                let text_col = if selected { Color32::BLACK } else { Color32::WHITE };
-                p.rect_filled(rect, CornerRadius::same(255), fill);
-                p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
-            }
-            ChipStyle::YtGlass => {
-                let fill = if selected {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-                };
+        let painter = ui.painter();
+        let vis_h = (galley.size().y + 16.0).clamp(36.0, hit_h);
+        let vis_rect = Rect::from_center_size(rect.center(), vec2(hit_w, vis_h));
+        let (cr, fill, stroke, text_col) = match style {
+            ChipStyle::SolidPill => {
+                let fill = if selected { p.accent } else { p.surface_2 };
                 let stroke = if selected {
                     Stroke::NONE
                 } else {
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34))
+                    p.border_stroke()
                 };
-                let text_col = if selected { Color32::from_rgb(0x03, 0x03, 0x03) } else { Color32::WHITE };
-                p.rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
-                p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+                let text_col = if selected {
+                    p.on_accent
+                } else {
+                    p.text_primary
+                };
+                (CornerRadius::same(255), fill, stroke, text_col)
             }
+            ChipStyle::OutlinedSurface => {
+                let fill = if selected { p.accent } else { p.surface_1 };
+                let stroke = if selected {
+                    Stroke::NONE
+                } else {
+                    p.border_stroke()
+                };
+                let text_col = if selected {
+                    p.on_accent
+                } else {
+                    p.text_primary
+                };
+                (CornerRadius::same(10), fill, stroke, text_col)
+            }
+        };
+        if stroke != Stroke::NONE {
+            painter.rect(vis_rect, cr, fill, stroke, StrokeKind::Inside);
+        } else {
+            painter.rect_filled(vis_rect, cr, fill);
+        }
+        painter.text(
+            vis_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            text_col,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(painter, vis_rect, cr, p.focus_ring);
         }
     }
     resp
 }
 
-/// Full-width minimalist 1-click pill button (e.g. "Mit YouTube Music anmelden", "Mit Spotify anmelden").
+/// Full-width 1-click pill action button (`>= 48 dp` height) with `WidgetInfo` and focus ring.
+#[allow(clippy::too_many_arguments)]
 pub fn pill_action_button(
     ui: &mut Ui,
     width: f32,
@@ -557,62 +855,118 @@ pub fn pill_action_button(
     fill: Color32,
     text_color: Color32,
     outline: Option<Stroke>,
+    focus_ring: Color32,
+    font_scale: f32,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let w = width.max(MIN_TOUCH_TARGET_DP);
+    let h = height.max(MIN_TOUCH_TARGET_DP);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
+        let painter = ui.painter();
         let draw_fill = if resp.is_pointer_button_down_on() && fill.a() > 0 {
-            Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), fill.a().saturating_sub(32))
+            Color32::from_rgba_unmultiplied(
+                fill.r(),
+                fill.g(),
+                fill.b(),
+                fill.a().saturating_sub(32),
+            )
         } else {
             fill
         };
-        let cr = CornerRadius::same((height * 0.5).min(255.0) as u8);
+        let cr = CornerRadius::same((h * 0.5).min(255.0) as u8);
         if let Some(st) = outline {
-            p.rect(rect, cr, draw_fill, st, StrokeKind::Inside);
+            painter.rect(rect, cr, draw_fill, st, StrokeKind::Inside);
         } else {
-            p.rect_filled(rect, cr, draw_fill);
+            painter.rect_filled(rect, cr, draw_fill);
         }
-        p.text(rect.center(), Align2::CENTER_CENTER, label, font_bold(15.0), text_color);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            sfont_bold(15.0, font_scale),
+            text_color,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(painter, rect, cr, focus_ring);
+        }
     }
     resp
 }
 
-/// Compact pill button for header actions ("Alle abspielen", "Anmelden", "Sync").
+/// Compact pill button with strictly `>= 48x48 dp` touch target, `WidgetInfo`, and focus ring.
+#[allow(clippy::too_many_arguments)]
 pub fn small_pill_button(
     ui: &mut Ui,
     label: &str,
     fill: Color32,
     text_color: Color32,
     outline: Option<Stroke>,
+    focus_ring: Color32,
+    font_scale: f32,
 ) -> Response {
-    let font = font_semibold(12.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), text_color);
-    let size = vec2((galley.size().x + 24.0).max(68.0), 30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let font = sfont_semibold(12.5, font_scale);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text_color);
+    let hit_w = (galley.size().x + 28.0).max(MIN_TOUCH_TARGET_DP);
+    let hit_h = (galley.size().y + 18.0).max(MIN_TOUCH_TARGET_DP);
+    let (rect, resp) = ui.allocate_exact_size(vec2(hit_w, hit_h), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        if let Some(st) = outline {
-            p.rect(rect, CornerRadius::same(15), fill, st, StrokeKind::Inside);
+        let painter = ui.painter();
+        let vis_h = (galley.size().y + 16.0).clamp(36.0, hit_h);
+        let vis_rect = Rect::from_center_size(rect.center(), vec2(hit_w, vis_h));
+        let cr = CornerRadius::same((vis_h * 0.5).min(255.0) as u8);
+        let draw_fill = if resp.is_pointer_button_down_on() && fill.a() > 0 {
+            Color32::from_rgba_unmultiplied(
+                fill.r(),
+                fill.g(),
+                fill.b(),
+                fill.a().saturating_sub(28),
+            )
         } else {
-            p.rect_filled(rect, CornerRadius::same(15), fill);
+            fill
+        };
+        if let Some(st) = outline {
+            painter.rect(vis_rect, cr, draw_fill, st, StrokeKind::Inside);
+        } else {
+            painter.rect_filled(vis_rect, cr, draw_fill);
         }
-        p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_color);
+        painter.text(
+            vis_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            text_color,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(painter, vis_rect, cr, focus_ring);
+        }
     }
     resp
 }
 
-/// Interactive thin mobile scrubber (3.5 dp track + 12 dp thumb inside a generous 36 dp touch zone).
+/// Interactive thin mobile scrubber (4 dp track + 12/16 dp thumb inside a `>= 48 dp` touch zone).
 /// Returns `Some(new_fraction)` when the user taps or drags the scrubber.
+#[allow(clippy::too_many_arguments)]
 pub fn interactive_scrubber(
     ui: &mut Ui,
     width: f32,
     fraction: f32,
     active_color: Color32,
     track_color: Color32,
+    focus_ring: Color32,
+    a11y_label: &str,
 ) -> Option<f32> {
     let frac = fraction.clamp(0.0, 1.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click_and_drag());
-    let track_h = 3.5;
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width.max(MIN_TOUCH_TARGET_DP), MIN_TOUCH_TARGET_DP),
+        Sense::click_and_drag(),
+    );
+    resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), (frac * 100.0) as f64, a11y_label));
+
+    let track_h = 4.0;
     let cy = rect.center().y;
     let track = Rect::from_min_max(
         pos2(rect.left(), cy - track_h * 0.5),
@@ -635,13 +989,16 @@ pub fn interactive_scrubber(
         let fill_x = rect.left() + rect.width() * display_frac;
         let fill_rect = Rect::from_min_max(track.left_top(), pos2(fill_x, track.bottom()));
         p.rect_filled(fill_rect, CornerRadius::same(2), active_color);
-        let thumb_r = if resp.dragged() { 7.5 } else { 5.5 };
+        let thumb_r = if resp.dragged() { 8.0 } else { 6.0 };
         p.circle_filled(pos2(fill_x, cy), thumb_r, active_color);
+        if resp.has_focus() {
+            paint_focus_ring(p, rect.shrink(2.0), CornerRadius::same(8), focus_ring);
+        }
     }
     sought
 }
 
-/// Truncates text cleanly to a single line with `…` so titles never wrap awkwardly or overflow.
+/// Truncates text in a single `LayoutJob` pass to 1 line with `…` (zero binary search).
 pub fn paint_single_line_ellipsis(
     painter: &egui::Painter,
     pos: Pos2,
@@ -653,36 +1010,18 @@ pub fn paint_single_line_ellipsis(
     if max_width <= 8.0 || text.is_empty() {
         return;
     }
-    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
-    if full.size().x <= max_width {
-        painter.galley(pos, full, color);
-        return;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 1usize;
-    let mut hi = chars.len();
-    let mut best = 1usize;
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        let mut cand: String = chars[..mid].iter().collect();
-        cand.push('…');
-        let g = painter.layout_no_wrap(cand, font.clone(), color);
-        if g.size().x <= max_width {
-            best = mid;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let mut truncated: String = chars[..best].iter().collect();
-    truncated.push('…');
-    let g = painter.layout_no_wrap(truncated, font, color);
-    painter.galley(pos, g, color);
+    let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = TextWrapping {
+        max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    painter.galley(pos, galley, color);
 }
 
-/// Paints up to 2 lines of text inside `rect` (used for Spotify 2×4 shortcut tiles & card titles).
+/// Paints up to 2 lines of text inside `rect` in a single `LayoutJob` pass with clean `…` truncation.
 pub fn paint_two_line_text(
     painter: &egui::Painter,
     rect: Rect,
@@ -693,35 +1032,47 @@ pub fn paint_two_line_text(
     if rect.width() <= 8.0 || text.is_empty() {
         return;
     }
-    let galley = painter.layout(text.to_string(), font, color, rect.width());
+    let mut job = LayoutJob::simple(text.to_string(), font, color, rect.width());
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
     let clipped = painter.with_clip_rect(rect);
     let y = rect.top() + ((rect.height() - galley.size().y).max(0.0) * 0.5).min(4.0);
     clipped.galley(pos2(rect.left(), y), galley, color);
 }
 
-/// Circular profile avatar button (Spotify top-left, YT Music top-right, VLC top-right).
+/// Circular profile avatar button with `>= 48x48 dp` touch target, `WidgetInfo`, and focus ring.
 pub fn avatar_button(
     ui: &mut Ui,
-    diameter: f32,
+    visual_diameter: f32,
     initial: &str,
-    accent: Color32,
+    p: LookPalette,
     connected_dot: bool,
+    a11y_label: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
+    let hit = visual_diameter.max(MIN_TOUCH_TARGET_DP);
+    let (rect, resp) = ui.allocate_exact_size(vec2(hit, hit), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), a11y_label));
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        p.circle_filled(rect.center(), diameter * 0.5, accent);
-        p.text(
+        let painter = ui.painter();
+        let draw_d = visual_diameter.clamp(32.0, hit);
+        let r = draw_d * 0.5;
+        painter.circle_filled(rect.center(), r, p.accent);
+        painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             initial,
-            font_bold(diameter * 0.44),
-            Color32::BLACK,
+            sfont_bold((draw_d * 0.42).max(13.0), 1.0),
+            p.on_accent,
         );
         if connected_dot {
-            let dot_c = pos2(rect.right() - 4.0, rect.bottom() - 4.0);
-            p.circle_filled(dot_c, 5.0, Color32::from_rgb(0x12, 0x12, 0x12));
-            p.circle_filled(dot_c, 3.5, Color32::from_rgb(0x1E, 0xD7, 0x60));
+            let dot_c = pos2(rect.center().x + r * 0.72, rect.center().y + r * 0.72);
+            painter.circle_filled(dot_c, 5.5, p.bg);
+            painter.circle_filled(dot_c, 3.8, p.success);
+        }
+        if resp.has_focus() {
+            let vis = Rect::from_center_size(rect.center(), vec2(draw_d, draw_d));
+            paint_focus_ring(painter, vis, CornerRadius::same(255), p.focus_ring);
         }
     }
     resp
@@ -729,5 +1080,5 @@ pub fn avatar_button(
 
 /// Subtle space helper so layout code stays readable on the strict 4 dp grid.
 pub fn vspace(ui: &mut Ui, dp: f32) {
-    ui.allocate_exact_size(Vec2::new(1.0, dp), Sense::hover());
+    ui.allocate_exact_size(Vec2::new(1.0, dp.max(0.0)), Sense::hover());
 }

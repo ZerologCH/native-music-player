@@ -17,10 +17,13 @@ path = "src/lib.rs"
 [features]
 default = ["multi-service", "cpal-output"]
 multi-service = ["nmp-providers/multi-service"]
+spotify-standalone = ["nmp-providers/spotify-standalone"]
+spotify-approved-combined = ["nmp-providers/spotify-approved-combined"]
 cpal-output = ["nmp-audio/cpal-output"]
 
 [dependencies]
 nmp-core = { workspace = true }
+nmp-gpu = { workspace = true }
 nmp-audio = { workspace = true }
 nmp-auth = { workspace = true }
 nmp-storage = { workspace = true }

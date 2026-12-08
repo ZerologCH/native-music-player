@@ -142,9 +142,6 @@ pub struct AppViewModel {
     pub accounts: Vec<ProviderAccountView>,
     pub gpu_diagnostics: GpuDiagnostics,
     pub status_banner: Option<String>,
-    pub youtube_opt_in_enabled: bool,
-    pub youtube_opt_in_risk_checked: bool,
-    pub youtube_resolver_binary: String,
 }
 
 impl Default for AppViewModel {
@@ -176,9 +173,6 @@ impl Default for AppViewModel {
             accounts: Vec::new(),
             gpu_diagnostics: GpuDiagnostics::default(),
             status_banner: None,
-            youtube_opt_in_enabled: false,
-            youtube_opt_in_risk_checked: false,
-            youtube_resolver_binary: "yt-dlp".to_string(),
         }
     }
 }
@@ -310,20 +304,12 @@ pub enum UiAction {
     SetDensity(UiDensity),
     SetFontScale(f32),
     SetEqEnabled(bool),
-    SetEqBand {
-        band: usize,
-        gain_db: f32,
-    },
+    SetEqBand { band: usize, gain_db: f32 },
     SetGpuPreference(GpuPreference),
     DisconnectAccount(ProviderId),
     ClearProviderCache(ProviderId),
     OpenExternalUrl(String),
     ScanLocalFolder,
-    SetYouTubeOptIn {
-        enabled: bool,
-        risk_acknowledged: bool,
-        resolver_binary: String,
-    },
 }
 
 /// Returns a human-readable honest badge label for a [`PlaybackBackend`].

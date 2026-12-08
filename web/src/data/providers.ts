@@ -668,12 +668,12 @@ export const PROVIDERS: readonly ProviderRecord[] = [
       },
     ],
     plannedPath: {
-      en: 'Default: blocked for native streaming (system-browser handoff to music.youtube.com). Optional desktop opt-in ("Connect at your own risk"): user-supplied local yt-dlp binary after explicit ToS risk acknowledgement (zero bundled extraction/DRM bypass).',
-      de: 'Standard: blockiert für natives Streaming (Systembrowser-Übergabe an music.youtube.com). Optionales Desktop-Opt-In („Auf eigene Gefahr verbinden“): nutzereigenes lokales yt-dlp-Binary nach ausdrücklicher ToS-Risikobestätigung (kein gebündelter Extraktor-/DRM-Bypass).',
+      en: 'Native audio streaming is blocked. Only documented official paths are permitted: verified Google OAuth 2.0 PKCE (youtube.readonly) + YouTube Data API v3 metadata, visible official YouTube IFrame Player (controls=1, pauses on hide/background), and official system-browser handoff to music.youtube.com.',
+      de: 'Natives Audiostreaming ist blockiert. Ausschliesslich dokumentierte offizielle Pfade sind zulässig: verifiziertes Google OAuth 2.0 PKCE (youtube.readonly) + YouTube Data API v3 Metadaten, sichtbarer offizieller YouTube IFrame Player (controls=1, pausiert beim Ausblenden/Hintergrund) sowie offizielle Systembrowser-Übergabe an music.youtube.com.',
     },
     gateSummary: {
-      en: 'BLOCKED by default for native audio streaming (ADR-002). YouTube Music offers no official public native streaming API — optionally connect at your own risk in the desktop app with your own locally installed yt-dlp binary.',
-      de: 'Standardmässig BLOCKIERT für natives Audiostreaming (ADR-002). YouTube Music bietet kein öffentliches offizielles Streaming-API — optional in der Desktop-App auf eigene Gefahr mit eigenem lokalem yt-dlp-Binary verbindbar.',
+      en: 'BLOCKED for native audio streaming (ADR-002). YouTube Music offers no public native streaming API; ZeroLog excludes all stream extractors and supports official YouTube Music browser handoff plus verification-gated Data API v3 / visible IFrame playback only.',
+      de: 'BLOCKIERT für natives Audiostreaming (ADR-002). YouTube Music bietet kein öffentliches natives Streaming-API; ZeroLog schliesst jegliche Stream-Extraktoren aus und unterstützt ausschliesslich offizielle YouTube-Music-Browser-Übergabe sowie verifizierungsgebundene Data-API-v3- und sichtbare IFrame-Wiedergabe.',
     },
     authModel: {
       en: 'OAuth 2.0 Authorization Code + PKCE in system browser with minimal scopes once configured; never asks for Google passwords or reads browser cookies.',
