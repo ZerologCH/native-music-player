@@ -25,7 +25,6 @@ mod app;
 mod artwork;
 mod benchmarks;
 mod connectors;
-mod innertube;
 mod local_bridge;
 mod theme;
 mod ui_desktop;
