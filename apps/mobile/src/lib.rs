@@ -71,6 +71,9 @@ const COMPILED_YOUTUBE_CLIENT_ID: Option<&str> = option_env!("NMP_YOUTUBE_CLIENT
 
 const SECURE_KEY_SPOTIFY_TOKEN: &str = "spotify_oauth_token";
 const SECURE_KEY_YOUTUBE_TOKEN: &str = "youtube_oauth_token";
+const SECURE_KEY_YOUTUBE_CLIENT_ID: &str = "dev_youtube_oauth_client_id";
+#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+const SECURE_KEY_SPOTIFY_CLIENT_ID: &str = "dev_spotify_oauth_client_id";
 
 /// Maximum tracks copied into an active playback queue window when starting playback from a 100k catalog.
 const MAX_PLAYBACK_QUEUE_WINDOW: usize = 250;
@@ -811,12 +814,29 @@ fn jni_get_display_metrics() -> (SafeInsets, f32, f32) {
     }
 }
 
+#[cfg(all(test, not(target_os = "android")))]
+thread_local! {
+    static TEST_SECURE_STORE: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    static TEST_LAST_OPENED_URL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn save_secure_token(key: &str, token: &str) -> bool {
     #[cfg(target_os = "android")]
     {
         android_bridge::save_secure_secret(key, token)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
+    {
+        TEST_SECURE_STORE.with(|store| {
+            store
+                .borrow_mut()
+                .insert(key.to_string(), token.to_string());
+        });
+        true
+    }
+    #[cfg(all(not(test), not(target_os = "android")))]
     {
         let _ = (key, token);
         false
@@ -828,7 +848,11 @@ fn load_secure_token(key: &str) -> Option<SecretString> {
     {
         android_bridge::load_secure_secret(key).map(SecretString::new)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
+    {
+        TEST_SECURE_STORE.with(|store| store.borrow().get(key).cloned().map(SecretString::new))
+    }
+    #[cfg(all(not(test), not(target_os = "android")))]
     {
         let _ = key;
         None
@@ -838,14 +862,26 @@ fn load_secure_token(key: &str) -> Option<SecretString> {
 fn delete_secure_token(key: &str) {
     #[cfg(target_os = "android")]
     android_bridge::delete_secure_secret(key);
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
+    {
+        TEST_SECURE_STORE.with(|store| {
+            store.borrow_mut().remove(key);
+        });
+    }
+    #[cfg(all(not(test), not(target_os = "android")))]
     let _ = key;
 }
 
 pub fn open_external_url(url: &str) {
     #[cfg(target_os = "android")]
     android_bridge::open_external_url(url);
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
+    {
+        TEST_LAST_OPENED_URL.with(|last| {
+            *last.borrow_mut() = Some(url.to_string());
+        });
+    }
+    #[cfg(all(not(test), not(target_os = "android")))]
     let _ = url;
 }
 
@@ -1294,6 +1330,10 @@ pub struct MobileMusicApp {
     pub now_playing_open: bool,
     pub dismiss_welcome: bool,
     pub disclosure_seen: bool,
+    pub oauth_setup_highlight: bool,
+    pub youtube_client_id_input: String,
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    pub spotify_client_id_input: String,
     pub open_playlist_index: Option<usize>,
     pub active_playlist_tracks: Vec<Track>,
 
@@ -1434,6 +1474,27 @@ impl MobileMusicApp {
             None
         };
         let youtube_token = load_secure_token(SECURE_KEY_YOUTUBE_TOKEN);
+        let youtube_client_id_input = load_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID)
+            .map(|s| s.expose_secret().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                COMPILED_YOUTUBE_CLIENT_ID
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+        let spotify_client_id_input = load_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID)
+            .map(|s| s.expose_secret().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                COMPILED_SPOTIFY_CLIENT_ID
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
 
         let spotify_state = if !SPOTIFY_LIVE_API_ENABLED {
             ConnectionState::Unavailable(
@@ -1486,6 +1547,10 @@ impl MobileMusicApp {
             now_playing_open: false,
             dismiss_welcome: prefs.dismiss_welcome,
             disclosure_seen: prefs.disclosure_seen,
+            oauth_setup_highlight: false,
+            youtube_client_id_input,
+            #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+            spotify_client_id_input,
             open_playlist_index: None,
             active_playlist_tracks: Vec::new(),
             search_query: String::new(),
@@ -1849,6 +1914,94 @@ impl MobileMusicApp {
     }
 
     // ========================================================================
+    // Keystore-Backed Personal Developer/Test OAuth 2.0 PKCE Client IDs
+    // (NEVER persisted to `mobile_prefs.json`!)
+    // ========================================================================
+
+    pub fn effective_youtube_client_id(&self) -> Option<String> {
+        let typed = self.youtube_client_id_input.trim();
+        if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some(typed.to_string());
+        }
+        COMPILED_YOUTUBE_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn save_youtube_client_id(&mut self) -> bool {
+        let trimmed = self.youtube_client_id_input.trim().to_string();
+        self.youtube_client_id_input = trimmed.clone();
+        if trimmed.is_empty() {
+            delete_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID);
+            self.notify("YouTube OAuth Client ID geleert.");
+            return false;
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            self.notify("Ungültige OAuth Client ID (keine Leer- oder Steuerzeichen erlaubt).");
+            return false;
+        }
+        let stored = save_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID, &trimmed);
+        if stored {
+            self.notify("YouTube OAuth Client ID sicher im Android Keystore gespeichert.");
+        } else {
+            self.notify(
+                "Android Keystore nicht verfügbar — Client ID nur im RAM für diese Sitzung aktiv (kein Klartext gespeichert).",
+            );
+        }
+        true
+    }
+
+    pub fn clear_youtube_client_id(&mut self) {
+        self.youtube_client_id_input.clear();
+        delete_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID);
+        self.notify("YouTube OAuth Client ID aus dem Android Keystore entfernt.");
+    }
+
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    pub fn effective_spotify_client_id(&self) -> Option<String> {
+        let typed = self.spotify_client_id_input.trim();
+        if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some(typed.to_string());
+        }
+        COMPILED_SPOTIFY_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    pub fn save_spotify_client_id(&mut self) -> bool {
+        let trimmed = self.spotify_client_id_input.trim().to_string();
+        self.spotify_client_id_input = trimmed.clone();
+        if trimmed.is_empty() {
+            delete_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID);
+            self.notify("Spotify OAuth Client ID geleert.");
+            return false;
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            self.notify("Ungültige OAuth Client ID (keine Leer- oder Steuerzeichen erlaubt).");
+            return false;
+        }
+        let stored = save_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID, &trimmed);
+        if stored {
+            self.notify("Spotify OAuth Client ID sicher im Android Keystore gespeichert.");
+        } else {
+            self.notify(
+                "Android Keystore nicht verfügbar — Client ID nur im RAM für diese Sitzung aktiv (kein Klartext gespeichert).",
+            );
+        }
+        true
+    }
+
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    pub fn clear_spotify_client_id(&mut self) {
+        self.spotify_client_id_input.clear();
+        delete_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID);
+        self.notify("Spotify OAuth Client ID aus dem Android Keystore entfernt.");
+    }
+
+    // ========================================================================
     // 1-Click Official System-Browser OAuth 2.0 PKCE + Truthful Service Handoff
     // ========================================================================
 
@@ -1859,11 +2012,11 @@ impl MobileMusicApp {
         self.workspace = ActiveWorkspace::YouTube;
         self.persist_prefs();
 
-        if let Some(cid) = COMPILED_YOUTUBE_CLIENT_ID.filter(|s| !s.trim().is_empty()) {
+        if let Some(cid) = self.effective_youtube_client_id() {
             let pkce = PkceChallenge::generate();
             if let Ok(mut url) = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
                 url.query_pairs_mut()
-                    .append_pair("client_id", cid)
+                    .append_pair("client_id", &cid)
                     .append_pair("response_type", "code")
                     .append_pair("redirect_uri", MOBILE_OAUTH_REDIRECT_URI)
                     .append_pair("code_challenge_method", "S256")
@@ -1872,23 +2025,29 @@ impl MobileMusicApp {
                     .append_pair("scope", "https://www.googleapis.com/auth/youtube.readonly");
                 self.pending_oauth = Some(PendingOAuth {
                     provider: ProviderId::YouTubeMusic,
-                    client_id: cid.to_string(),
+                    client_id: cid,
                     token_url: "https://oauth2.googleapis.com/token".to_string(),
                     pkce,
                     created_at: Instant::now(),
                 });
+                self.settings_sheet_open = false;
+                self.oauth_setup_highlight = false;
                 open_external_url(url.as_str());
-                self.notify("Google OAuth im System-Browser geöffnet…");
+                self.notify("Google OAuth (PKCE S256) im System-Browser geöffnet…");
                 return;
             }
         }
 
-        self.youtube_state = ConnectionState::Unavailable(
-            "Öffentliche Google OAuth-Freigabe ausstehend — offizieller YouTube-Music-Dienst im Browser geöffnet."
-                .to_string(),
-        );
-        open_external_url("https://music.youtube.com/");
-        self.notify("Offizielles YouTube Music im Browser geöffnet (OAuth-Freigabe ausstehend).");
+        // Live YouTube API is enabled, but no Client ID is set yet:
+        // DO NOT blindly launch music.youtube.com — open Settings directly on the OAuth Client ID setup!
+        self.settings_sheet_open = true;
+        self.oauth_setup_highlight = true;
+        self.youtube_state = ConnectionState::Unavailable(format!(
+            "Google OAuth Client ID fehlt — bitte in den Einstellungen eintragen & Redirect URI {MOBILE_OAUTH_REDIRECT_URI} registrieren."
+        ));
+        self.notify(format!(
+            "Bitte Google OAuth Client ID in den Einstellungen eintragen (Redirect URI: {MOBILE_OAUTH_REDIRECT_URI})."
+        ));
     }
 
     pub fn start_spotify_one_click_login(&mut self) {
@@ -1900,12 +2059,12 @@ impl MobileMusicApp {
 
         #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
         {
-            if let Some(cid) = COMPILED_SPOTIFY_CLIENT_ID.filter(|s| !s.trim().is_empty()) {
+            if let Some(cid) = self.effective_spotify_client_id() {
                 let pkce = PkceChallenge::generate();
                 let scopes = "playlist-read-private user-library-read user-read-playback-state user-modify-playback-state";
                 if let Ok(mut url) = url::Url::parse("https://accounts.spotify.com/authorize") {
                     url.query_pairs_mut()
-                        .append_pair("client_id", cid)
+                        .append_pair("client_id", &cid)
                         .append_pair("response_type", "code")
                         .append_pair("redirect_uri", MOBILE_OAUTH_REDIRECT_URI)
                         .append_pair("code_challenge_method", "S256")
@@ -1914,26 +2073,42 @@ impl MobileMusicApp {
                         .append_pair("scope", scopes);
                     self.pending_oauth = Some(PendingOAuth {
                         provider: ProviderId::Spotify,
-                        client_id: cid.to_string(),
+                        client_id: cid,
                         token_url: "https://accounts.spotify.com/api/token".to_string(),
                         pkce,
                         created_at: Instant::now(),
                     });
+                    self.settings_sheet_open = false;
+                    self.oauth_setup_highlight = false;
                     open_external_url(url.as_str());
-                    self.notify("Spotify OAuth im System-Browser geöffnet…");
+                    self.notify("Spotify OAuth (PKCE S256) im System-Browser geöffnet…");
                     return;
                 }
             }
+
+            // Live Spotify API is enabled (`spotify-standalone` / `spotify-approved-combined`),
+            // but no Client ID is set yet: open Settings on the OAuth Client ID input!
+            self.settings_sheet_open = true;
+            self.oauth_setup_highlight = true;
+            self.spotify_state = ConnectionState::Unavailable(format!(
+                "Spotify Developer Client ID fehlt — bitte in den Einstellungen eintragen & Redirect URI {MOBILE_OAUTH_REDIRECT_URI} registrieren."
+            ));
+            self.notify(format!(
+                "Bitte Spotify Developer Client ID in den Einstellungen eintragen (Redirect URI: {MOBILE_OAUTH_REDIRECT_URI})."
+            ));
         }
 
-        // Default multi-service builds & builds pending Extended Quota preserve the 1-click button
-        // with truthful Approval Pending status + official Spotify handoff.
-        self.spotify_state = ConnectionState::Unavailable(
-            "Spotify-API-Freigabe ausstehend (Policy III.5) — offizieller Spotify-Dienst im Browser geöffnet."
-                .to_string(),
-        );
-        open_external_url("https://open.spotify.com/");
-        self.notify("Offizielles Spotify im Browser geöffnet (Freigabe ausstehend).");
+        // Default multi-service builds (`!SPOTIFY_LIVE_API_ENABLED`):
+        // preserve truthful Policy III.5 Approval Pending status + official Spotify handoff.
+        #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+        {
+            self.spotify_state = ConnectionState::Unavailable(
+                "Spotify-API-Freigabe ausstehend (Policy III.5) — offizieller Spotify-Dienst im Browser geöffnet."
+                    .to_string(),
+            );
+            open_external_url("https://open.spotify.com/");
+            self.notify("Offizielles Spotify im Browser geöffnet (Freigabe ausstehend).");
+        }
     }
 
     fn clear_provider_session_state(&mut self, provider: ProviderId, next_state: ConnectionState) {
@@ -4112,6 +4287,168 @@ mod tests {
         assert_eq!(
             app.compute_background_service_state(Some(true)),
             (false, String::new(), String::new(), false)
+        );
+    }
+
+    #[test]
+    fn mobile_youtube_dev_oauth_client_id_keystore_and_settings_redirect() {
+        #[cfg(not(target_os = "android"))]
+        {
+            TEST_SECURE_STORE.with(|s| s.borrow_mut().clear());
+            TEST_LAST_OPENED_URL.with(|u| *u.borrow_mut() = None);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nmp_mobile_yt_dev_oauth_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut app = MobileMusicApp::new(Some(dir.clone()));
+        app.youtube_client_id_input.clear();
+
+        if COMPILED_YOUTUBE_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert!(app.effective_youtube_client_id().is_none());
+            app.start_youtube_one_click_login();
+            assert!(app.settings_sheet_open);
+            assert!(app.oauth_setup_highlight);
+            assert!(app.pending_oauth.is_none());
+            #[cfg(not(target_os = "android"))]
+            assert!(
+                TEST_LAST_OPENED_URL.with(|u| u.borrow().is_none()),
+                "missing Client ID MUST NOT auto-launch music.youtube.com"
+            );
+        }
+
+        // Save valid personal Developer OAuth Client ID into Android Keystore (NEVER mobile_prefs.json!)
+        let test_cid = "9876543210-android.apps.googleusercontent.com";
+        app.youtube_client_id_input = format!("  {test_cid}  ");
+        assert!(app.save_youtube_client_id());
+        assert_eq!(app.effective_youtube_client_id().as_deref(), Some(test_cid));
+        app.persist_prefs();
+
+        let prefs_raw =
+            std::fs::read_to_string(dir.join("mobile_prefs.json")).expect("mobile prefs written");
+        assert!(!prefs_raw.contains("youtube_client_id"));
+        assert!(!prefs_raw.contains(test_cid));
+
+        // Startup restore from Keystore into fresh instance
+        let mut app2 = MobileMusicApp::new(Some(dir.clone()));
+        assert_eq!(app2.effective_youtube_client_id().as_deref(), Some(test_cid));
+
+        app2.start_youtube_one_click_login();
+        assert!(app2.pending_oauth.is_some());
+        assert!(!app2.settings_sheet_open);
+        #[cfg(not(target_os = "android"))]
+        {
+            let opened = TEST_LAST_OPENED_URL
+                .with(|u| u.borrow().clone())
+                .expect("Google OAuth PKCE URL opened");
+            assert!(opened.starts_with("https://accounts.google.com/o/oauth2/v2/auth"));
+            assert!(opened.contains("code_challenge_method=S256"));
+            assert!(opened.contains("zerologmusic%3A%2F%2Fcallback"));
+            assert!(opened.contains(test_cid));
+            assert!(!opened.contains("client_secret"));
+        }
+
+        // Clear wipes Keystore entry
+        app2.clear_youtube_client_id();
+        assert!(load_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[test]
+    fn mobile_spotify_dev_oauth_client_id_keystore_and_settings_redirect() {
+        #[cfg(not(target_os = "android"))]
+        {
+            TEST_SECURE_STORE.with(|s| s.borrow_mut().clear());
+            TEST_LAST_OPENED_URL.with(|u| *u.borrow_mut() = None);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nmp_mobile_sp_dev_oauth_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut app = MobileMusicApp::new(Some(dir.clone()));
+        app.spotify_client_id_input.clear();
+
+        if COMPILED_SPOTIFY_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert!(app.effective_spotify_client_id().is_none());
+            app.start_spotify_one_click_login();
+            assert!(app.settings_sheet_open);
+            assert!(app.oauth_setup_highlight);
+            assert!(app.pending_oauth.is_none());
+            #[cfg(not(target_os = "android"))]
+            assert!(
+                TEST_LAST_OPENED_URL.with(|u| u.borrow().is_none()),
+                "missing Client ID MUST NOT auto-launch open.spotify.com"
+            );
+        }
+
+        let test_cid = "abcdef0123456789abcdef0123456789";
+        app.spotify_client_id_input = format!("  {test_cid}  ");
+        assert!(app.save_spotify_client_id());
+        assert_eq!(app.effective_spotify_client_id().as_deref(), Some(test_cid));
+        app.persist_prefs();
+
+        let prefs_raw =
+            std::fs::read_to_string(dir.join("mobile_prefs.json")).expect("mobile prefs written");
+        assert!(!prefs_raw.contains("spotify_client_id"));
+        assert!(!prefs_raw.contains(test_cid));
+
+        let mut app2 = MobileMusicApp::new(Some(dir.clone()));
+        assert_eq!(app2.effective_spotify_client_id().as_deref(), Some(test_cid));
+
+        app2.start_spotify_one_click_login();
+        assert!(app2.pending_oauth.is_some());
+        assert!(!app2.settings_sheet_open);
+        #[cfg(not(target_os = "android"))]
+        {
+            let opened = TEST_LAST_OPENED_URL
+                .with(|u| u.borrow().clone())
+                .expect("Spotify OAuth PKCE URL opened");
+            assert!(opened.starts_with("https://accounts.spotify.com/authorize"));
+            assert!(opened.contains("code_challenge_method=S256"));
+            assert!(opened.contains("zerologmusic%3A%2F%2Fcallback"));
+            assert!(opened.contains(test_cid));
+            assert!(!opened.contains("client_secret"));
+        }
+
+        app2.clear_spotify_client_id();
+        assert!(load_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+    #[test]
+    fn mobile_multi_service_preserves_spotify_policy_handoff() {
+        #[cfg(not(target_os = "android"))]
+        TEST_LAST_OPENED_URL.with(|u| *u.borrow_mut() = None);
+
+        let mut app = MobileMusicApp::new(None);
+        app.start_spotify_one_click_login();
+        assert!(matches!(app.spotify_state, ConnectionState::Unavailable(_)));
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(
+            TEST_LAST_OPENED_URL.with(|u| u.borrow().clone()).as_deref(),
+            Some("https://open.spotify.com/")
         );
     }
 }
