@@ -466,10 +466,68 @@ pub fn reject_symlinks_under(root: &Path, target: &Path) -> Result<(), OfflineEr
 
 /// Returns `true` if `path` belongs to a ZeroLog offline vault or protected exclusion zone.
 ///
+/// Resolves symlink indirection (canonicalizing existing paths, symlink targets, and deepest
+/// existing ancestors for not-yet-created export targets) before checking vault extensions,
+/// directory names, and `.zerolog-no-export` markers so symlinks cannot bypass
+/// [`ensure_export_allowed`].
+///
 /// Transfer and export crates (`transfer-*`) call this helper to guarantee offline vault
 /// audio containers are never exported or exposed to playlist transfer workbenches.
 #[must_use]
 pub fn is_vault_path(path: &Path) -> bool {
+    if is_vault_path_direct(path) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if is_vault_path_direct(&canon) {
+            return true;
+        }
+    }
+    // Check direct symlink target (including dangling symlinks pointing into a vault).
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(target) = fs::read_link(path) {
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                path.parent()
+                    .map_or_else(|| target.clone(), |parent| parent.join(&target))
+            };
+            if is_vault_path_direct(&resolved) || is_vault_path_via_existing_ancestor(&resolved) {
+                return true;
+            }
+        }
+    }
+    // Check deepest existing ancestor canonicalization (covers non-existent files under a
+    // symlinked directory pointing into a protected vault).
+    is_vault_path_via_existing_ancestor(path)
+}
+
+fn is_vault_path_via_existing_ancestor(path: &Path) -> bool {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        cur = parent;
+    }
+    let Ok(mut canon) = fs::canonicalize(cur) else {
+        return false;
+    };
+    for part in suffix.into_iter().rev() {
+        canon.push(part);
+    }
+    is_vault_path_direct(&canon)
+}
+
+fn is_vault_path_direct(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         if ext.eq_ignore_ascii_case(VAULT_FILE_EXT) {
             return true;
@@ -670,6 +728,48 @@ fn create_private_dir_all(root: &Path, dir: &Path) -> Result<(), OfflineError> {
     }
     reject_symlinks_under(root, dir)?;
     Ok(())
+}
+
+fn open_read_nofollow(path: &Path, object_id: &str) -> Result<File, OfflineError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    OfflineError::NotFound {
+                        item_id: object_id.to_owned(),
+                    }
+                } else if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    OfflineError::SymlinkRejected {
+                        path: redact_path(path),
+                    }
+                } else {
+                    OfflineError::Io {
+                        operation: "open_vault_object".to_owned(),
+                        message: redact_path(Path::new(&e.to_string())),
+                    }
+                }
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                OfflineError::NotFound {
+                    item_id: object_id.to_owned(),
+                }
+            } else {
+                OfflineError::Io {
+                    operation: "open_vault_object".to_owned(),
+                    message: redact_path(Path::new(&e.to_string())),
+                }
+            }
+        })
+    }
 }
 
 pub(crate) fn create_private_new_file(path: &Path) -> Result<File, OfflineError> {
@@ -986,18 +1086,7 @@ impl EncryptedVault {
                 message: "vault key not found for requested account scope".to_owned(),
             })?;
 
-        let mut file = File::open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                OfflineError::NotFound {
-                    item_id: object_id.to_owned(),
-                }
-            } else {
-                OfflineError::Io {
-                    operation: "open_vault_object".to_owned(),
-                    message: redact_path(Path::new(&e.to_string())),
-                }
-            }
-        })?;
+        let mut file = open_read_nofollow(&path, object_id)?;
 
         let mut raw_header = [0u8; VAULT_HEADER_LEN];
         file.read_exact(&mut raw_header).map_err(|_| {
@@ -1515,22 +1604,24 @@ impl VaultDecryptReader {
             final_totals,
         );
 
-        // Verify AES-256-GCM tag BEFORE exposing plaintext to caller!
-        let plaintext = self
-            .cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "AES-256-GCM authentication tag verification failed (tampered ciphertext, header, AAD, or wrong account key)",
+        // Verify AES-256-GCM tag BEFORE exposing plaintext to caller, and wrap immediately
+        // in `Zeroizing` so every early-return/error path wipes plaintext bytes on drop.
+        let plaintext = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: &aad,
+                    },
                 )
-            })?;
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "AES-256-GCM authentication tag verification failed (tampered ciphertext, header, AAD, or wrong account key)",
+                    )
+                })?,
+        );
 
         self.plaintext_yielded = self.plaintext_yielded.saturating_add(plaintext.len() as u64);
         self.next_chunk_index = self.next_chunk_index.saturating_add(1);
@@ -1557,7 +1648,7 @@ impl VaultDecryptReader {
             self.finished = true;
         }
 
-        self.buf = Zeroizing::new(plaintext);
+        self.buf = plaintext;
         self.buf_pos = 0;
         Ok(true)
     }
@@ -1578,5 +1669,117 @@ impl Read for VaultDecryptReader {
         out[..to_copy].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + to_copy]);
         self.buf_pos += to_copy;
         Ok(to_copy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_decrypt_reader_and_nofollow_reject_symlinked_zlof() {
+        use std::io::Cursor;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let edition = ActiveEdition::current();
+        let ks = Arc::new(InMemoryTestKeyStore::new());
+        let vault = EncryptedVault::new(
+            tmp.path(),
+            edition,
+            ks,
+            DEFAULT_CHUNK_SIZE,
+            VaultRuntimeMode::TestFixture,
+        )
+        .expect("vault init");
+        let scope = KeyScope::new(edition, "synthetic-unit", "acct-nofollow").expect("scope");
+
+        // Write a real encrypted object, then relocate it and replace the vault path with a symlink.
+        vault
+            .write_from_reader(&scope, "target-obj", Cursor::new(b"secret audio payload"))
+            .expect("write");
+        let zlof_path = vault.object_path(&scope, "target-obj").expect("object path");
+        let outside_copy = tmp.path().join("outside_real.zlof");
+        fs::rename(&zlof_path, &outside_copy).expect("move zlof outside");
+        symlink(&outside_copy, &zlof_path).expect("plant symlink");
+
+        // 1. Atomic O_NOFOLLOW helper itself rejects the symlink without TOCTOU.
+        let direct_err = open_read_nofollow(&zlof_path, "target-obj")
+            .expect_err("O_NOFOLLOW must reject symlinked .zlof");
+        assert!(
+            matches!(direct_err, OfflineError::SymlinkRejected { .. }),
+            "expected SymlinkRejected from O_NOFOLLOW, got {direct_err:?}"
+        );
+
+        // 2. High-level open_decrypt_reader rejects the symlinked .zlof.
+        let reader_err = vault
+            .open_decrypt_reader(&scope, "target-obj")
+            .err()
+            .expect("open_decrypt_reader must reject symlinked .zlof");
+        assert!(
+            matches!(reader_err, OfflineError::SymlinkRejected { .. }),
+            "expected SymlinkRejected from open_decrypt_reader, got {reader_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_vault_path_blocks_symlink_indirection_into_vault_and_zlof() {
+        use std::io::Cursor;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let edition = ActiveEdition::current();
+        let ks = Arc::new(InMemoryTestKeyStore::new());
+        let vault = EncryptedVault::new(
+            tmp.path(),
+            edition,
+            ks,
+            DEFAULT_CHUNK_SIZE,
+            VaultRuntimeMode::TestFixture,
+        )
+        .expect("vault init");
+        let scope = KeyScope::new(edition, "synthetic-unit", "acct-export-sym").expect("scope");
+        vault
+            .write_from_reader(&scope, "track-1", Cursor::new(b"protected bytes"))
+            .expect("write");
+        let zlof_path = vault.object_path(&scope, "track-1").expect("object path");
+
+        let external_dir = tmp.path().join("user_exports");
+        fs::create_dir_all(&external_dir).expect("create external dir");
+
+        // 1. Harmless-looking symlink filename pointing directly to a `.zlof` file.
+        let symlink_file = external_dir.join("playlist_export.json");
+        symlink(&zlof_path, &symlink_file).expect("symlink to zlof");
+        assert!(
+            is_vault_path(&symlink_file),
+            "symlink to .zlof MUST be detected as a vault path"
+        );
+        assert!(ensure_export_allowed(&symlink_file).is_err());
+
+        // 2. Harmless-looking symlink directory pointing into `offline-vault`, targeting a new file.
+        let symlink_dir = external_dir.join("innocent_dir");
+        symlink(vault.vault_dir(), &symlink_dir).expect("symlink to vault dir");
+        let new_file_via_symlink_dir = symlink_dir.join("new_export.json");
+        assert!(
+            is_vault_path(&new_file_via_symlink_dir),
+            "non-existent path under symlinked vault dir MUST be blocked"
+        );
+        assert!(ensure_export_allowed(&new_file_via_symlink_dir).is_err());
+
+        // 3. Dangling symlink pointing to a future `.zlof` inside vault.
+        let dangling = external_dir.join("future_export.csv");
+        symlink(vault.vault_dir().join("future.zlof"), &dangling).expect("dangling symlink");
+        assert!(
+            is_vault_path(&dangling),
+            "dangling symlink targeting vault MUST be blocked"
+        );
+        assert!(ensure_export_allowed(&dangling).is_err());
+
+        // 4. Legitimate normal user export file stays allowed.
+        let safe_export = external_dir.join("legit_playlist.json");
+        assert!(!is_vault_path(&safe_export));
+        assert!(ensure_export_allowed(&safe_export).is_ok());
     }
 }

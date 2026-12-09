@@ -2754,6 +2754,8 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "log",
+ "music-offline",
+ "music-power",
  "nmp-audio",
  "nmp-auth",
  "nmp-core",
@@ -2768,6 +2770,9 @@ dependencies = [
  "symphonia",
  "tokio",
  "tracing",
+ "transfer-core",
+ "transfer-formats",
+ "transfer-provider-api",
  "url",
  "wgpu",
 ]

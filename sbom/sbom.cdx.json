@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:2ea2ccd8-a50c-5e63-b6a6-9fbd47011613",
+  "serialNumber": "urn:uuid:91dce516-350a-5afa-b261-e814fbec4294",
   "version": 1,
   "metadata": {
     "tools": {
@@ -25528,6 +25528,8 @@
         "pkg:cargo/image@0.25.10",
         "pkg:cargo/jni@0.21.1",
         "pkg:cargo/log@0.4.35",
+        "pkg:cargo/music-offline@0.2.1",
+        "pkg:cargo/music-power@0.2.1",
         "pkg:cargo/nmp-audio@0.2.1",
         "pkg:cargo/nmp-auth@0.2.1",
         "pkg:cargo/nmp-core@0.2.1",
@@ -25542,6 +25544,9 @@
         "pkg:cargo/symphonia@0.5.5",
         "pkg:cargo/tokio@1.54.1",
         "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/transfer-core@0.2.1",
+        "pkg:cargo/transfer-formats@0.2.1",
+        "pkg:cargo/transfer-provider-api@0.2.1",
         "pkg:cargo/url@2.5.9",
         "pkg:cargo/wgpu@24.0.5"
       ]

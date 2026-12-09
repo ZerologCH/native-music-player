@@ -4846,10 +4846,10 @@ fn render_settings_modal(
                         open_transfer = true;
                     }
 
-                    // 3. Reduced Motion
+                    // 3. Reduced Motion & Keyboard Shortcuts (WCAG 2.2 SC 2.1.4)
                     vspace(ui, 18.0);
                     ui.label(
-                        egui::RichText::new("Barrierefreiheit & Bewegung")
+                        egui::RichText::new("Barrierefreiheit, Bewegung & Tastatur")
                             .font(font_semibold(14.5))
                             .color(p.text_primary),
                     );
@@ -4869,6 +4869,33 @@ fn render_settings_modal(
                     {
                         app.set_reduced_motion(!app.reduced_motion);
                     }
+                    vspace(ui, 8.0);
+                    if filter_chip(
+                        ui,
+                        if app.single_char_shortcuts_enabled {
+                            "Einzelzeichen-Kürzel aktivieren (/, M, S, R, Q): Ein"
+                        } else {
+                            "Einzelzeichen-Kürzel aktivieren (/, M, S, R, Q): Aus"
+                        },
+                        app.single_char_shortcuts_enabled,
+                        ChipStyle::OutlinedSurface,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        app.set_single_char_shortcuts_enabled(!app.single_char_shortcuts_enabled);
+                    }
+                    vspace(ui, 4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "WCAG 2.2 SC 2.1.4: Deaktivieren schaltet /, M, S, R und Q sofort ab. Leertaste löst bei fokussierten Schaltflächen keinen globalen Play/Pause aus; Lautstärke liegt auf Ctrl+↑/↓.",
+                            )
+                            .font(font_regular(11.0))
+                            .color(p.text_muted),
+                        )
+                        .wrap(),
+                    );
 
                     // 3b. Background Playback & Explicit Quit
                     vspace(ui, 18.0);
@@ -4993,7 +5020,7 @@ fn render_settings_modal(
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "Build-Edition: {} · Tastenkürzel: Leertaste (Play/Pause), Q (Queue), Ctrl+F oder / (Suche), Ctrl+Shift+T (Import & Export), Ctrl+1/2/3 & Alt+1/2/3 (Layout), Ctrl+, (Einstellungen), Ctrl+Q (Beenden), Esc (Schliessen)",
+                                "Build-Edition: {} · Tastenkürzel: Leertaste (Play/Pause ohne Widget-Fokus), Ctrl+↑/↓ (Lautstärke), Ctrl+←/→ (Titel), Ctrl+F (Suche), Ctrl+Shift+T (Import & Export), Ctrl+Shift+D (Downloads), Ctrl+1/2/3 & Alt+1/2/3 (Layout), Ctrl+, (Einstellungen), Ctrl+Q (Beenden), Esc (Schliessen) · Einzelzeichen (/, M, S, R, Q) in Einstellungen abschaltbar",
                                 current_edition_name()
                             ))
                             .font(font_regular(11.5))

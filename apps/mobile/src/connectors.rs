@@ -1,37 +1,51 @@
-//! Compliance-Hardened Official Provider Connectors (Spotify Web API v1 + YouTube Data API v3).
+//! Compliance-Hardened Official Provider Connectors with Compile-Time Edition Isolation.
 //!
-//! - Uses ONLY documented official APIs:
-//!   - Spotify Web API v1 (`https://api.spotify.com/v1/...`) + OAuth 2.0 PKCE (S256) + Spotify Connect
-//!     (strictly compile-time gated behind `spotify-standalone` or `spotify-approved-combined` per Policy III.5)
-//!   - YouTube Data API v3 (`https://www.googleapis.com/youtube/v3/...`) + Google OAuth 2.0 PKCE (S256)
-//! - Zero third-party stream extractors (Piped / yt-dlp removed from executable connector paths).
+//! - `edition-core`: ZERO commercial provider code or strings compiled.
+//! - `edition-youtube-proposal`: Official YouTube Data API v3 ONLY (ZERO Spotify code/strings).
+//! - `spotify-standalone` (`edition-spotify-proposal`): Official Spotify Web API v1 + Connect ONLY
+//!   (ZERO YouTube code/strings).
+//! - `multi-service`: YouTube Data API v3 + gated Spotify handoff (Spotify live API/Connect requires
+//!   explicit `spotify-approved-combined` feature attestation per Spotify Policy III.5).
+//! - Zero third-party stream extractors.
 //! - Enforces backend playback domain capability isolation (`PlaybackDomain`).
 //! - Validates OAuth `state` BEFORE `?error=` and BEFORE consuming pending login state; enforces 5-minute TTL.
-//! - Validates Spotify base62 IDs and surfaces HTTP 401 distinctly so callers wipe tokens & mark sessions `Expired`.
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use std::collections::HashSet;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use std::fmt;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use std::sync::OnceLock;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use std::time::Duration;
 
-use nmp_core::{AccountId, ArtworkRef, Playlist, ProviderId, Track, TrackRef};
+use nmp_core::ProviderId;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+use nmp_core::{AccountId, ArtworkRef, Playlist, Track, TrackRef};
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use reqwest::header::RETRY_AFTER;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use serde_json::Value;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use url::Url;
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 pub const MOBILE_OAUTH_REDIRECT_URI: &str = "zerologmusic://callback";
+#[cfg(feature = "provider-youtube")]
 pub const YOUTUBE_METADATA_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+#[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
 pub const SPOTIFY_METADATA_MAX_TTL_SECS: u64 = 24 * 60 * 60;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 pub const OAUTH_PENDING_TTL: Duration = Duration::from_secs(5 * 60);
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 const MAX_CONSUMED_STATES: usize = 256;
 
 /// Compile-time Spotify Policy III.5 / III.11 gate matching `nmp-providers`.
-/// False in default `multi-service` builds; true only in `spotify-standalone` or `spotify-approved-combined`.
-pub const SPOTIFY_LIVE_API_ENABLED: bool = cfg!(any(
-    feature = "spotify-standalone",
-    feature = "spotify-approved-combined"
-));
+/// False in default `multi-service` builds; true only when `provider-spotify-live` is enabled.
+#[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+pub const SPOTIFY_LIVE_API_ENABLED: bool = cfg!(feature = "provider-spotify-live");
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 const CONNECTOR_USER_AGENT: &str = concat!(
     "ZeroLogMusic/",
     env!("CARGO_PKG_VERSION"),
@@ -39,6 +53,7 @@ const CONNECTOR_USER_AGENT: &str = concat!(
 );
 
 /// Structured provider connector error distinguishing HTTP 401 session expiry.
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectorError {
     Unauthorized(String),
@@ -46,6 +61,7 @@ pub enum ConnectorError {
     Message(String),
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 impl ConnectorError {
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Unauthorized(_))
@@ -58,6 +74,7 @@ impl ConnectorError {
     }
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 impl fmt::Display for ConnectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.message())
@@ -65,6 +82,7 @@ impl fmt::Display for ConnectorError {
 }
 
 /// Validates a Spotify base62 resource ID (`playlist_id`, `track_id`) before URL interpolation.
+#[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
 pub fn is_valid_spotify_base62_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
@@ -75,15 +93,19 @@ pub enum PlaybackDomain {
     /// User-owned local files and public non-DRM radio streams -> native Rust Symphonia + EQ.
     Local,
     /// Official Spotify Connect / external official Spotify app -> zero local audio extraction or DSP.
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     Spotify,
     /// Official visible YouTube IFrame Player (`>=220x220`) or official service handoff -> zero DSP/background hide.
+    #[cfg(feature = "provider-youtube")]
     YouTube,
 }
 
 impl PlaybackDomain {
     pub fn from_provider(provider: ProviderId) -> Self {
         match provider {
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ProviderId::Spotify => Self::Spotify,
+            #[cfg(feature = "provider-youtube")]
             ProviderId::YouTubeMusic => Self::YouTube,
             _ => Self::Local,
         }
@@ -102,12 +124,14 @@ impl PlaybackDomain {
     }
 }
 
-/// Active isolated workspace namespace (prevents mixing Spotify and YouTube catalogues/queues).
+/// Active isolated workspace namespace (prevents mixing commercial provider catalogues/queues).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum ActiveWorkspace {
     #[default]
     LocalAndRadio,
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     Spotify,
+    #[cfg(feature = "provider-youtube")]
     YouTube,
 }
 
@@ -115,13 +139,20 @@ impl ActiveWorkspace {
     pub fn provider_id(self) -> ProviderId {
         match self {
             Self::LocalAndRadio => ProviderId::Local,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             Self::Spotify => ProviderId::Spotify,
+            #[cfg(feature = "provider-youtube")]
             Self::YouTube => ProviderId::YouTubeMusic,
         }
     }
 }
 
 /// Explicit OAuth connection lifecycle state shown honestly in UI.
+#[cfg(any(
+    feature = "provider-youtube",
+    feature = "provider-spotify-gated",
+    feature = "provider-spotify-live"
+))]
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ConnectionState {
     #[default]
@@ -134,6 +165,7 @@ pub enum ConnectionState {
 }
 
 /// Outcome of validating an OAuth 2.0 PKCE callback URL.
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OAuthCallbackResult {
     Authorized { code: String },
@@ -144,6 +176,7 @@ pub enum OAuthCallbackResult {
 
 /// Validates exact redirect URI base, verifies `state` FIRST (before `?error=` and before replay
 /// recording), and blocks single-use callback replay.
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 pub fn validate_oauth_callback_strict(
     callback_url: &str,
     expected_redirect_uri: &str,
@@ -231,8 +264,10 @@ pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
     (base + jitter).min(10_000)
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 fn shared_client() -> Result<&'static reqwest::Client, ConnectorError> {
     SHARED_HTTP_CLIENT
         .get_or_init(|| {
@@ -249,6 +284,7 @@ fn shared_client() -> Result<&'static reqwest::Client, ConnectorError> {
         .map_err(|e| ConnectorError::Message(e.clone()))
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 async fn send_with_backoff<F>(make_req: F) -> Result<reqwest::Response, ConnectorError>
 where
     F: Fn() -> reqwest::RequestBuilder,
@@ -292,8 +328,12 @@ where
 // Official YouTube Data API v3 Connector (Google OAuth 2.0 PKCE, youtube.readonly)
 // ============================================================================
 
-/// Fetches authenticated user's playlists via official YouTube Data API v3 (`mine=true`).
-pub async fn fetch_youtube_my_playlists(
+#[cfg(feature = "provider-youtube")]
+mod youtube_api {
+    use super::*;
+
+    /// Fetches authenticated user's playlists via official YouTube Data API v3 (`mine=true`).
+    pub async fn fetch_youtube_my_playlists(
     oauth_token: &str,
 ) -> Result<(Vec<Playlist>, Vec<(String, String)>), ConnectorError> {
     let token = oauth_token.trim().trim_start_matches("Bearer ").trim();
@@ -805,13 +845,21 @@ pub fn parse_youtube_search_json(json: &Value) -> Vec<Track> {
     }
     out
 }
+}
+
+#[cfg(feature = "provider-youtube")]
+pub use youtube_api::*;
 
 // ============================================================================
 // Official Spotify Web API v1 + Spotify Connect Connector
-// (Strictly compile-time gated by `spotify-standalone` or `spotify-approved-combined`)
+// (Strictly compile-time gated by `provider-spotify-live`)
 // ============================================================================
 
-pub fn parse_spotify_playlists_with_covers(json: &Value) -> (Vec<Playlist>, Vec<(String, String)>) {
+#[cfg(feature = "provider-spotify-live")]
+mod spotify_api {
+    use super::*;
+
+    pub fn parse_spotify_playlists_with_covers(json: &Value) -> (Vec<Playlist>, Vec<(String, String)>) {
     let mut out = Vec::new();
     let mut covers = Vec::new();
     let Some(items) = json.get("items").and_then(Value::as_array) else {
@@ -948,7 +996,6 @@ pub fn parse_spotify_wrapped_tracks_json(json: &Value) -> Vec<Track> {
 }
 
 /// Fetches the user's Spotify playlists (with cover URLs) and Liked Songs via official Web API v1.
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
 pub async fn fetch_spotify_library(
     access_token: &str,
 ) -> Result<(Vec<Playlist>, Vec<(String, String)>, Vec<Track>), ConnectorError> {
@@ -1011,17 +1058,6 @@ pub async fn fetch_spotify_library(
     Ok((playlists, covers, tracks))
 }
 
-#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
-pub async fn fetch_spotify_library(
-    _access_token: &str,
-) -> Result<(Vec<Playlist>, Vec<(String, String)>, Vec<Track>), ConnectorError> {
-    Err(ConnectorError::Unavailable(
-        "Spotify-API in Multi-Service-Builds deaktiviert (Policy III.5) — bitte im offiziellen Spotify öffnen."
-            .to_string(),
-    ))
-}
-
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
 pub async fn fetch_spotify_playlist_tracks(
     access_token: &str,
     playlist_id: &str,
@@ -1065,22 +1101,6 @@ pub async fn fetch_spotify_playlist_tracks(
     Ok(parse_spotify_wrapped_tracks_json(&json))
 }
 
-#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
-pub async fn fetch_spotify_playlist_tracks(
-    _access_token: &str,
-    playlist_id: &str,
-) -> Result<Vec<Track>, ConnectorError> {
-    if !is_valid_spotify_base62_id(playlist_id) {
-        return Err(ConnectorError::Message(
-            "Ungültige Spotify Playlist-ID (Base62 erforderlich).".to_string(),
-        ));
-    }
-    Err(ConnectorError::Unavailable(
-        "Spotify-API in Multi-Service-Builds deaktiviert (Policy III.5).".to_string(),
-    ))
-}
-
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
 pub async fn fetch_spotify_search(
     access_token: &str,
     query: &str,
@@ -1124,17 +1144,6 @@ pub async fn fetch_spotify_search(
         .collect())
 }
 
-#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
-pub async fn fetch_spotify_search(
-    _access_token: &str,
-    _query: &str,
-) -> Result<Vec<Track>, ConnectorError> {
-    Err(ConnectorError::Unavailable(
-        "Spotify-Suche in Multi-Service-Builds deaktiviert (Policy III.5).".to_string(),
-    ))
-}
-
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
 pub async fn spotify_connect_play(
     access_token: &str,
     track_id: &str,
@@ -1182,23 +1191,13 @@ pub async fn spotify_connect_play(
         )))
     }
 }
-
-#[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
-pub async fn spotify_connect_play(
-    _access_token: &str,
-    track_id: &str,
-) -> Result<(), ConnectorError> {
-    if !is_valid_spotify_base62_id(track_id) {
-        return Err(ConnectorError::Message(
-            "Ungültige Spotify Track-ID (Base62 erforderlich).".to_string(),
-        ));
-    }
-    Err(ConnectorError::Unavailable(
-        "Spotify Connect erfordert Freigabe (Policy III.5) — öffne Track in Spotify.".to_string(),
-    ))
 }
 
+#[cfg(feature = "provider-spotify-live")]
+pub use spotify_api::*;
+
 /// Exchanges an OAuth 2.0 PKCE authorization code for an access token (public client, zero client_secret).
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 pub async fn exchange_oauth_pkce_token(
     token_url: &str,
     client_id: &str,
@@ -1239,6 +1238,7 @@ pub async fn exchange_oauth_pkce_token(
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     #[test]
     fn oauth_callback_normalizes_root_slash_and_rejects_evil_subpath() {
         let mut seen = HashSet::new();
@@ -1267,29 +1267,33 @@ mod tests {
         assert!(matches!(evil, OAuthCallbackResult::Rejected(_)));
 
         // Non-root expected path (Google reverse-client-ID) MUST still match exactly
-        let google_redirect = "com.googleusercontent.apps.123456-abc:/oauth2redirect";
-        let ok_google = validate_oauth_callback_strict(
-            "com.googleusercontent.apps.123456-abc:/oauth2redirect?code=g123&state=st_g1",
-            google_redirect,
-            "st_g1",
-            &mut seen,
-        );
-        assert_eq!(
-            ok_google,
-            OAuthCallbackResult::Authorized {
-                code: "g123".to_string()
-            }
-        );
+        #[cfg(feature = "provider-youtube")]
+        {
+            let google_redirect = "com.googleusercontent.apps.123456-abc:/oauth2redirect";
+            let ok_google = validate_oauth_callback_strict(
+                "com.googleusercontent.apps.123456-abc:/oauth2redirect?code=g123&state=st_g1",
+                google_redirect,
+                "st_g1",
+                &mut seen,
+            );
+            assert_eq!(
+                ok_google,
+                OAuthCallbackResult::Authorized {
+                    code: "g123".to_string()
+                }
+            );
 
-        let bad_google = validate_oauth_callback_strict(
-            "com.googleusercontent.apps.123456-abc:/oauth2redirect/evil?code=g123&state=st_g2",
-            google_redirect,
-            "st_g2",
-            &mut seen,
-        );
-        assert!(matches!(bad_google, OAuthCallbackResult::Rejected(_)));
+            let bad_google = validate_oauth_callback_strict(
+                "com.googleusercontent.apps.123456-abc:/oauth2redirect/evil?code=g123&state=st_g2",
+                google_redirect,
+                "st_g2",
+                &mut seen,
+            );
+            assert!(matches!(bad_google, OAuthCallbackResult::Rejected(_)));
+        }
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn parse_iso8601_duration_ms_handles_standard_and_edge_cases() {
         assert_eq!(parse_iso8601_duration_ms("PT3M42S"), 222_000);
@@ -1304,6 +1308,7 @@ mod tests {
         assert_eq!(parse_iso8601_duration_ms("PT3M42"), 0);
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn youtube_liked_videos_filters_music_only_and_falls_back_when_none_match() {
         let page1 = serde_json::json!({
@@ -1397,6 +1402,7 @@ mod tests {
         assert_eq!(fallback[0].duration_ms, 375_000);
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn youtube_playlists_parser_deduplicates_by_playlist_id() {
         let json = serde_json::json!({
@@ -1437,10 +1443,29 @@ mod tests {
         assert_eq!(covers.len(), 1);
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     #[test]
     fn shared_client_reuses_singleton_http2_pool() {
         let c1 = shared_client().expect("shared client initializes");
         let c2 = shared_client().expect("shared client reuses singleton");
         assert!(std::ptr::eq(c1, c2));
+    }
+
+    #[test]
+    fn edition_workspace_and_domain_isolation_holds() {
+        assert_eq!(ActiveWorkspace::default(), ActiveWorkspace::LocalAndRadio);
+        assert_eq!(ActiveWorkspace::LocalAndRadio.provider_id(), ProviderId::Local);
+        assert!(PlaybackDomain::Local.allows_local_dsp());
+        assert!(PlaybackDomain::Local.allows_offline_audio_cache());
+        assert!(PlaybackDomain::Local.allows_background_audio());
+
+        #[cfg(feature = "edition-core")]
+        {
+            assert_eq!(PlaybackDomain::from_provider(ProviderId::Spotify), PlaybackDomain::Local);
+            assert_eq!(
+                PlaybackDomain::from_provider(ProviderId::YouTubeMusic),
+                PlaybackDomain::Local
+            );
+        }
     }
 }

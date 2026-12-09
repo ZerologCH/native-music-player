@@ -15,10 +15,47 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [features]
+# Default workspace profile: Local + Radio + gated commercial UI.
+# Spotify live Web API / Connect remains disabled unless `spotify-approved-combined`
+# (or the isolated `spotify-standalone` / `edition-spotify-proposal` build) is explicitly enabled.
 default = ["multi-service", "cpal-output"]
-multi-service = ["nmp-providers/multi-service"]
-spotify-standalone = ["nmp-providers/spotify-standalone"]
-spotify-approved-combined = ["nmp-providers/spotify-approved-combined"]
+
+# --- 4 Auditable Edition Profiles ---
+# 1. Core Edition: Local files + Radio ONLY — ZERO Spotify, ZERO YouTube compiled.
+edition-core = ["music-offline/edition-core"]
+# 2. YouTube Proposal Edition: Local + official YouTube Data API v3 + visible IFrame Player ONLY.
+#    ZERO Spotify code, UI, or strings compiled.
+edition-youtube-proposal = [
+    "provider-youtube",
+    "nmp-providers/youtube-standalone",
+    "music-offline/edition-youtube-proposal",
+]
+# 3. Spotify Proposal Edition: Local + official Spotify Web API v1 / Connect ONLY.
+#    ZERO YouTube / IFrame code, JNI calls, UI, or strings compiled.
+edition-spotify-proposal = ["spotify-standalone"]
+spotify-standalone = [
+    "provider-spotify-live",
+    "nmp-providers/spotify-standalone",
+    "music-offline/edition-spotify-proposal",
+]
+# 4. Multi-Service Gated Edition (default): Local + Radio + YouTube + gated Spotify handoff.
+multi-service = [
+    "provider-youtube",
+    "provider-spotify-gated",
+    "nmp-providers/multi-service",
+    "music-offline/edition-multi-gated",
+]
+spotify-approved-combined = [
+    "provider-spotify-live",
+    "nmp-providers/spotify-approved-combined",
+    "music-offline/edition-multi-gated",
+]
+
+# --- Granular Internal Provider Capability Features ---
+provider-youtube = ["nmp-providers/provider-youtube"]
+provider-spotify-gated = []
+provider-spotify-live = ["nmp-providers/provider-spotify"]
+
 cpal-output = ["nmp-audio/cpal-output"]
 
 [dependencies]
@@ -29,6 +66,11 @@ nmp-auth = { workspace = true }
 nmp-storage = { workspace = true }
 nmp-providers = { workspace = true, default-features = false }
 nmp-ui = { workspace = true }
+music-power = { workspace = true }
+music-offline = { workspace = true, default-features = false }
+transfer-core = { workspace = true }
+transfer-formats = { workspace = true }
+transfer-provider-api = { workspace = true }
 
 egui = { workspace = true }
 futures = { workspace = true }

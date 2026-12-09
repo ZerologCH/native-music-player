@@ -740,7 +740,7 @@ cmdLoop();
                     .and_then(|v| v.parse::<u64>().ok())
             });
 
-            let snapshot = if let Some(since_seq) = wait_seq {
+            let (snapshot, long_poll_close_gen) = if let Some(since_seq) = wait_seq {
                 active_cmd_waiters.fetch_add(1, Ordering::AcqRel);
                 let _waiter_guard = AtomicCountGuard(Arc::clone(active_cmd_waiters));
                 let init_close_gen = player_close_gen.load(Ordering::Acquire);
@@ -754,20 +754,27 @@ cmdLoop();
                         break;
                     }
                 }
-                let snap = guard.clone();
-                drop(guard);
-                if !stop.load(Ordering::Acquire)
-                    && player_close_gen.load(Ordering::Acquire) == init_close_gen
-                {
-                    *last_hb.lock() = Some(Instant::now());
-                }
-                snap
+                (guard.clone(), Some(init_close_gen))
             } else {
-                cmd.lock().clone()
+                (cmd.lock().clone(), None)
             };
 
+            let peer_open = long_poll_close_gen.is_none() || is_peer_still_open(stream);
             let json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
-            send_response(stream, "200 OK", "application/json", STRICT_STATIC_CSP, &json);
+            let sent_ok =
+                send_response(stream, "200 OK", "application/json", STRICT_STATIC_CSP, &json);
+            // Refresh `last_hb` ONLY when the peer is still connected AND `send_response`
+            // succeeded so abrupt browser SIGKILL without `pagehide` expires timely instead
+            // of falsely extending the heartbeat window.
+            if peer_open && sent_ok {
+                if let Some(init_close_gen) = long_poll_close_gen {
+                    if !stop.load(Ordering::Acquire)
+                        && player_close_gen.load(Ordering::Acquire) == init_close_gen
+                    {
+                        *last_hb.lock() = Some(Instant::now());
+                    }
+                }
+            }
             return;
         }
 
@@ -857,13 +864,26 @@ fn validate_api_headers(
     None
 }
 
+#[cfg(feature = "provider-youtube")]
+fn is_peer_still_open(stream: &TcpStream) -> bool {
+    let _ = stream.set_nonblocking(true);
+    let open = match stream.peek(&mut [0u8; 1]) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(_) => false,
+    };
+    let _ = stream.set_nonblocking(false);
+    open
+}
+
 fn send_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     csp: &str,
     body: &str,
-) {
+) -> bool {
     let resp = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -877,8 +897,7 @@ fn send_response(
          {body}",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
+    stream.write_all(resp.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
 #[cfg(test)]
@@ -1167,5 +1186,60 @@ mod tests {
         );
         assert!(close_resp.starts_with("HTTP/1.1 200 OK"), "{close_resp}");
         assert!(!bridge.is_player_window_alive());
+    }
+
+    #[cfg(feature = "provider-youtube")]
+    #[test]
+    fn bridge_long_poll_abrupt_disconnect_does_not_refresh_heartbeat() {
+        let (tx, _rx) = mpsc::channel();
+        let bridge = LocalBridge::start(tx, None, None).expect("start bridge");
+        let port = bridge.port();
+        let tok = bridge.session_token().to_string();
+
+        // Connect and park on Condvar long-poll
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect long-poll");
+        let req = format!(
+            "POST /api/cmd?wait_seq=0 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Content-Type: application/json\r\n\
+             X-ZeroLog-Token: {tok}\r\n\
+             Content-Length: 2\r\n\r\n{{}}"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let wait_start = Instant::now();
+        while bridge.active_cmd_waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "waiter did not park"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Simulate time passing (> 4 s heartbeat window) and abrupt browser SIGKILL (no pagehide)
+        *bridge.last_player_heartbeat.lock() = Some(Instant::now() - Duration::from_secs(10));
+        drop(client);
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Wake the parked Condvar waiter
+        bridge.yt_set_playing(false);
+        let done_wait = Instant::now();
+        while bridge.active_cmd_waiters.load(Ordering::Acquire) > 0 {
+            assert!(
+                done_wait.elapsed() < Duration::from_secs(2),
+                "waiter did not exit after wake"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Give the connection thread a brief moment to finish send_response
+        std::thread::sleep(Duration::from_millis(20));
+
+        assert!(
+            !bridge.is_player_window_alive(),
+            "abrupt peer disconnect MUST NOT falsely refresh last_player_heartbeat"
+        );
     }
 }

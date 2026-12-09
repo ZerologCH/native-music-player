@@ -961,6 +961,8 @@ pub struct DesktopPrefs {
     pub high_contrast: bool,
     pub font_scale: f32,
     pub reduced_motion: bool,
+    #[serde(default = "default_true")]
+    pub single_char_shortcuts_enabled: bool,
     pub performance_profile: PerformanceProfile,
     pub perf_hud_enabled: bool,
     #[serde(default = "default_true")]
@@ -980,6 +982,7 @@ impl Default for DesktopPrefs {
             high_contrast: false,
             font_scale: 1.0,
             reduced_motion: false,
+            single_char_shortcuts_enabled: true,
             performance_profile: PerformanceProfile::Automatic,
             perf_hud_enabled: false,
             close_to_background: true,
@@ -1178,6 +1181,7 @@ pub struct NativeMusicPlayerApp {
     pub high_contrast: bool,
     pub font_scale: f32,
     pub reduced_motion: bool,
+    pub single_char_shortcuts_enabled: bool,
     pub close_to_background: bool,
     pub force_quit: bool,
     pub workspace: ActiveWorkspace,
@@ -1434,6 +1438,7 @@ impl NativeMusicPlayerApp {
             high_contrast: prefs.high_contrast,
             font_scale: prefs.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE),
             reduced_motion: prefs.reduced_motion,
+            single_char_shortcuts_enabled: prefs.single_char_shortcuts_enabled,
             close_to_background: prefs.close_to_background,
             force_quit: false,
             workspace: prefs.workspace,
@@ -1955,6 +1960,7 @@ impl NativeMusicPlayerApp {
                 high_contrast: self.high_contrast,
                 font_scale: self.font_scale,
                 reduced_motion: self.reduced_motion,
+                single_char_shortcuts_enabled: self.single_char_shortcuts_enabled,
                 performance_profile: self.performance_profile,
                 perf_hud_enabled: self.perf_hud.is_enabled(),
                 close_to_background: self.close_to_background,
@@ -2069,6 +2075,13 @@ impl NativeMusicPlayerApp {
         if self.reduced_motion != reduced {
             self.reduced_motion = reduced;
             self.recompute_power_budget();
+            self.persist_prefs();
+        }
+    }
+
+    pub fn set_single_char_shortcuts_enabled(&mut self, enabled: bool) {
+        if self.single_char_shortcuts_enabled != enabled {
+            self.single_char_shortcuts_enabled = enabled;
             self.persist_prefs();
         }
     }
@@ -4411,49 +4424,64 @@ impl NativeMusicPlayerApp {
             return;
         }
 
+        let any_widget_focused = ctx.memory(|m| m.focused().is_some());
+        let single_char_on = self.single_char_shortcuts_enabled;
+
         // Media & navigation shortcuts when no text field has keyboard focus
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            let mod_ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let no_mods = !mod_ctrl && !i.modifiers.alt;
+
+            // WCAG 2.1.1 / 2.1.4: Do NOT hijack Space globally when any widget holds keyboard
+            // focus so Space activates focused buttons/checkboxes normally.
+            if !any_widget_focused && no_mods && i.key_pressed(egui::Key::Space) {
                 self.toggle_play_pause();
             }
-            if i.key_pressed(egui::Key::Slash) {
-                self.nav_tab = DesktopNavTab::Search;
-                self.open_playlist_index = None;
-                self.now_playing_open = false;
-                self.focus_search_requested = true;
-            }
-            let mod_ctrl = i.modifiers.ctrl || i.modifiers.command;
+
             if i.key_pressed(egui::Key::ArrowLeft) {
                 if mod_ctrl {
                     self.prev_track();
-                } else {
+                } else if !any_widget_focused && !i.modifiers.alt {
                     self.seek_relative_ms(-5_000);
                 }
             }
             if i.key_pressed(egui::Key::ArrowRight) {
                 if mod_ctrl {
                     self.next_track();
-                } else {
+                } else if !any_widget_focused && !i.modifiers.alt {
                     self.seek_relative_ms(5_000);
                 }
             }
-            if i.key_pressed(egui::Key::ArrowUp) {
+
+            // Global volume uses Ctrl+ArrowUp / Ctrl+ArrowDown so plain Up/Down never collides
+            // with track-list or slider keyboard navigation.
+            if mod_ctrl && i.key_pressed(egui::Key::ArrowUp) {
                 self.set_volume(self.volume + 0.05);
             }
-            if i.key_pressed(egui::Key::ArrowDown) {
+            if mod_ctrl && i.key_pressed(egui::Key::ArrowDown) {
                 self.set_volume(self.volume - 0.05);
             }
-            if i.key_pressed(egui::Key::M) && !mod_ctrl {
-                self.toggle_mute();
-            }
-            if i.key_pressed(egui::Key::S) && !mod_ctrl {
-                self.toggle_shuffle();
-            }
-            if i.key_pressed(egui::Key::R) && !mod_ctrl {
-                self.cycle_repeat();
-            }
-            if i.key_pressed(egui::Key::Q) && !mod_ctrl {
-                self.queue_drawer_open = !self.queue_drawer_open;
+
+            // WCAG 2.2 SC 2.1.4: Single-character shortcuts (/, M, S, R, Q) can be turned off.
+            if single_char_on && no_mods {
+                if i.key_pressed(egui::Key::Slash) {
+                    self.nav_tab = DesktopNavTab::Search;
+                    self.open_playlist_index = None;
+                    self.now_playing_open = false;
+                    self.focus_search_requested = true;
+                }
+                if i.key_pressed(egui::Key::M) {
+                    self.toggle_mute();
+                }
+                if i.key_pressed(egui::Key::S) {
+                    self.toggle_shuffle();
+                }
+                if i.key_pressed(egui::Key::R) {
+                    self.cycle_repeat();
+                }
+                if i.key_pressed(egui::Key::Q) {
+                    self.queue_drawer_open = !self.queue_drawer_open;
+                }
             }
         });
     }
@@ -5732,6 +5760,129 @@ mod tests {
             Some("https://open.spotify.com/")
         );
         assert!(matches!(app.spotify_state, ConnectionState::Unavailable(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wcag_sc_2_1_4_single_char_toggle_and_focus_safe_space_and_ctrl_volume() {
+        let dir = test_temp_dir("wcag-shortcuts");
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut app = NativeMusicPlayerApp::new_headless_in_dir(storage, None, None, dir.clone());
+        app.dismiss_welcome = true;
+        assert!(app.single_char_shortcuts_enabled);
+
+        let key_input = |key: egui::Key, modifiers: egui::Modifiers| -> egui::RawInput {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                modifiers,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            raw
+        };
+
+        let ctx = egui::Context::default();
+
+        // 1. Plain ArrowUp/ArrowDown MUST NOT mutate volume (reserved for list/slider nav),
+        //    whereas Ctrl+ArrowUp / Ctrl+ArrowDown adjusts volume by +/-0.05.
+        app.set_volume(0.50);
+        let _ = ctx.run(key_input(egui::Key::ArrowUp, egui::Modifiers::NONE), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!((app.volume - 0.50).abs() < 0.001, "plain ArrowUp must not change volume");
+
+        let _ = ctx.run(key_input(egui::Key::ArrowDown, egui::Modifiers::NONE), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!((app.volume - 0.50).abs() < 0.001, "plain ArrowDown must not change volume");
+
+        let _ = ctx.run(key_input(egui::Key::ArrowUp, egui::Modifiers::CTRL), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!((app.volume - 0.55).abs() < 0.001, "Ctrl+ArrowUp must raise volume");
+
+        let _ = ctx.run(key_input(egui::Key::ArrowDown, egui::Modifiers::CTRL), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!((app.volume - 0.50).abs() < 0.001, "Ctrl+ArrowDown must lower volume");
+
+        // 2. When single_char_shortcuts_enabled == false, /, M, S, R, Q are all ignored and setting persists.
+        app.set_single_char_shortcuts_enabled(false);
+        let reloaded = load_prefs(&dir);
+        assert!(!reloaded.single_char_shortcuts_enabled);
+
+        let before_muted = app.muted;
+        let before_shuffle = app.shuffle;
+        let before_repeat = app.repeat_mode;
+        let before_queue = app.queue_drawer_open;
+        app.nav_tab = DesktopNavTab::Home;
+        for k in [
+            egui::Key::Slash,
+            egui::Key::M,
+            egui::Key::S,
+            egui::Key::R,
+            egui::Key::Q,
+        ] {
+            let _ = ctx.run(key_input(k, egui::Modifiers::NONE), |c| {
+                app.handle_keyboard_shortcuts(c);
+            });
+        }
+        assert_eq!(app.nav_tab, DesktopNavTab::Home);
+        assert_eq!(app.muted, before_muted);
+        assert_eq!(app.shuffle, before_shuffle);
+        assert_eq!(app.repeat_mode, before_repeat);
+        assert_eq!(app.queue_drawer_open, before_queue);
+
+        // Re-enabling single-char shortcuts restores M, S, R, Q, / cleanly.
+        app.set_single_char_shortcuts_enabled(true);
+        let _ = ctx.run(key_input(egui::Key::M, egui::Modifiers::NONE), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert_ne!(app.muted, before_muted);
+        let _ = ctx.run(key_input(egui::Key::Q, egui::Modifiers::NONE), |c| {
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert_ne!(app.queue_drawer_open, before_queue);
+
+        // 3. Space MUST NOT hijack play/pause when an interactive widget holds keyboard focus,
+        //    and DOES toggle play/pause when no widget is focused.
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioCmd>();
+        app.audio_tx = Some(audio_tx);
+        app.active_domain = PlaybackDomain::Local;
+        let focus_id = egui::Id::new("focused_control_for_space_test");
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            c.memory_mut(|m| m.request_focus(focus_id));
+        });
+        let _ = ctx.run(key_input(egui::Key::Space, egui::Modifiers::NONE), |c| {
+            assert!(c.memory(|m| m.focused().is_some()));
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "Space MUST NOT toggle playback while a widget has keyboard focus"
+        );
+
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            c.memory_mut(|m| m.surrender_focus(focus_id));
+        });
+        let _ = ctx.run(key_input(egui::Key::Space, egui::Modifiers::NONE), |c| {
+            assert!(c.memory(|m| m.focused().is_none()));
+            app.handle_keyboard_shortcuts(c);
+        });
+        assert!(
+            matches!(audio_rx.try_recv(), Ok(AudioCmd::SetPlaying(true))),
+            "Space SHOULD toggle playback when no widget holds focus"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
