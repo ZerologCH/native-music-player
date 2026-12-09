@@ -4626,15 +4626,28 @@ fn run_bench_offline_inner(
     // 5. Populated 100,000-Entry Manifest Scale & Downloads UI Frame Time (`OB-08`)
     // ------------------------------------------------------------------------
     let tmp_scale = BenchTempDir::new("offline-100k")?;
+    let scale_vault_root = tmp_scale.path().join("offline_runtime");
     let scale_vault = Arc::new(EncryptedVault::new(
-        tmp_scale.path(),
+        &scale_vault_root,
         edition,
         Arc::new(InMemoryTestKeyStore::new()),
         DEFAULT_CHUNK_SIZE,
         VaultRuntimeMode::TestFixture,
     )?);
-    let scale_scope = KeyScope::new(edition, "synthetic-scale", "scale-100k")?;
-    let mut scale_store = OfflineManifestStore::open_empty(scale_vault, scale_scope)?;
+    let scale_scope = KeyScope::new(
+        edition,
+        crate::offline_ui::SYNTHETIC_DEMO_PROVIDER_ID,
+        crate::offline_ui::SYNTHETIC_DEMO_ACCOUNT_ID,
+    )?;
+    // Seed one tiny shared encrypted container so `OfflineUiState::new()` startup crash recovery
+    // keeps every `Playable` entry intact when loading the populated manifest into `app.offline_ui`.
+    let _ = scale_vault.write_from_reader(
+        &scale_scope,
+        "bench-scale-obj",
+        Cursor::new(b"ZLOF-SCALE-BENCH"),
+    )?;
+    let mut scale_store =
+        OfflineManifestStore::open_empty(Arc::clone(&scale_vault), scale_scope)?;
     let t_pop = Instant::now();
     for i in 0..manifest_entries {
         let state = match i % 20 {
@@ -4644,11 +4657,12 @@ fn run_bench_offline_inner(
             3 => OfflineItemState::Queued,
             _ => OfflineItemState::Playable,
         };
+        let is_playable = state == OfflineItemState::Playable;
         scale_store.upsert_in_memory(ManifestEntry {
             item_id: format!("off-{i:06}").into_boxed_str(),
-            title_hint: None,
+            title_hint: Some(format!("Offline Track {i:06}").into_boxed_str()),
             state,
-            vault_object_id: None,
+            vault_object_id: is_playable.then(|| "bench-scale-obj".into()),
             byte_size: 8_192,
             chunk_count: 1,
             created_utc: now_utc,
@@ -4658,7 +4672,7 @@ fn run_bench_offline_inner(
             expires_utc: Some(now_utc + 7 * 86_400),
             offline_grace_until_utc: None,
             is_local_user_owned: false,
-            integrity_verified: state == OfflineItemState::Playable,
+            integrity_verified: is_playable,
             revoked: false,
             reporting_required: false,
             retry_count: 0,
@@ -4689,7 +4703,32 @@ fn run_bench_offline_inner(
     let populated_100k_paged_query_ms = compute_dispersion_stats(&page_times);
     let populated_100k_memory = read_process_memory_snapshot();
 
-    // Measure 100 headless `Downloads` UI frames @ 1920x1080
+    // Flush populated 100k manifest and attach it to `app.offline_ui` so the 100-frame
+    // Downloads UI benchmark genuinely renders virtualized 100k Downloads rows with titles.
+    scale_store.flush(now_utc)?;
+    drop(scale_store);
+    drop(scale_vault);
+    app.offline_ui = Some(Box::new(crate::offline_ui::OfflineUiState::new(
+        tmp_scale.path(),
+        app.performance_profile,
+    )));
+    if let Some(off) = app.offline_ui.as_mut() {
+        off.active_section = crate::offline_ui::OfflineSection::AvailableOffline;
+        if off.counts.total_manifest_entries != manifest_entries {
+            bail!(
+                "expected attached offline_ui manifest to hold {} entries, got {}",
+                manifest_entries,
+                off.counts.total_manifest_entries
+            );
+        }
+    }
+
+    // Warm up one Downloads frame so initial page cache populates before measuring steady frames.
+    let raw_warm = build_1080p_scroll_raw_input(0.08, egui::pos2(640.0, 340.0), 0.0);
+    let out_warm = ctx.run(raw_warm, |c| app.render_ui(c));
+    let _ = ctx.tessellate(out_warm.shapes, out_warm.pixels_per_point);
+
+    // Measure 100 headless `Downloads` UI frames @ 1920x1080 with populated 100k manifest rows
     let mut ui_frame_times = Vec::with_capacity(100);
     for frame in 0..100usize {
         let raw = build_1080p_scroll_raw_input(
@@ -4719,6 +4758,7 @@ fn run_bench_offline_inner(
     let all_checks_passed = unused_offline_ui_is_none
         && meets_idle_30_mib
         && meets_100k_60_mib
+        && meets_ui_1ms_p95
         && meets_idle_cpu_0_1_pct
         && roundtrip_exact_match
         && meets_write_amp_1_05x
@@ -4732,9 +4772,8 @@ fn run_bench_offline_inner(
         && manifest_integrity_reload_ok
         && export_exclusion_guard_blocked;
 
-    drop(scale_store);
-    drop(tmp_scale);
     drop(app);
+    drop(tmp_scale);
     drop(tmp_idle);
 
     Ok(OfflineBenchmarkReport {

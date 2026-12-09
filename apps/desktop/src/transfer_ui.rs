@@ -13,10 +13,12 @@
 //! - Compile-time edition isolation: `edition-core` contains ZERO commercial provider strings.
 //! - Full AccessKit `WidgetInfo` semantics, `2 dp` focus rings, and zero third-party assets.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Order, Rect, ScrollArea,
@@ -50,6 +52,17 @@ use crate::widgets::{
 };
 
 const WORKBENCH_COMPACT_BREAKPOINT: f32 = 760.0;
+const MAX_QUICK_BROWSE_FILES: usize = 50;
+
+/// Safe metadata entry for a local transfer file discovered by Quick-Browse shallow scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedImportFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub source_label: &'static str,
+    pub format_badge: &'static str,
+    pub size_bytes: u64,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TransferModeTab {
@@ -164,6 +177,10 @@ pub struct TransferWorkbenchState {
     pub filtered_indices: Vec<usize>,
     pub import_warnings: Vec<String>,
     pub unresolved_export_path: String,
+    pub detected_import_files: Vec<DetectedImportFile>,
+    detected_files_scanned: bool,
+    pub quick_browse_expanded: bool,
+    export_filename_seq: u32,
 
     // TransferJob & Safe Write Options
     pub options: TransferOptions,
@@ -217,6 +234,10 @@ impl TransferWorkbenchState {
             filtered_indices: Vec::new(),
             import_warnings: Vec::new(),
             unresolved_export_path: default_unresolved,
+            detected_import_files: Vec::new(),
+            detected_files_scanned: false,
+            quick_browse_expanded: true,
+            export_filename_seq: 0,
             options: TransferOptions::default(),
             liked_songs_copy_opt_in: false,
             replace_confirm_modal_open: false,
@@ -239,6 +260,76 @@ impl TransferWorkbenchState {
             let file_name = format!("zerolog-library.{}", fmt.extension());
             self.export_path_input = self.exports_dir.join(file_name).display().to_string();
         }
+    }
+
+    /// Generates a fresh, non-colliding UTC timestamped export filename inside `self.exports_dir`
+    /// so repeated exports never collide with safe overwrite protection.
+    pub fn generate_timestamped_export_path(&mut self) -> String {
+        let stamp = format_utc_compact_timestamp(SystemTime::now());
+        let ext = self.export_format.extension();
+        let current = self.export_path_input.trim().to_string();
+        let mut candidate = self
+            .exports_dir
+            .join(format!("zerolog-library-{stamp}.{ext}"));
+        while candidate.exists() || candidate.display().to_string() == current {
+            self.export_filename_seq = self.export_filename_seq.saturating_add(1);
+            candidate = self.exports_dir.join(format!(
+                "zerolog-library-{stamp}-{}.{ext}",
+                self.export_filename_seq
+            ));
+        }
+        let next = candidate.display().to_string();
+        self.export_path_input = next.clone();
+        self.error_message = None;
+        self.status_message = Some(format!(
+            "Neuer eindeutiger Export-Dateiname gesetzt: {}",
+            candidate
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&next)
+        ));
+        next
+    }
+
+    /// Handles a file dropped onto the Transfer Workbench window: validates vault exclusion and
+    /// extension, switches to Import, populates `import_path_input`, and loads it offline immediately.
+    pub fn handle_dropped_file_path(&mut self, path: &Path) -> Result<usize, String> {
+        music_offline::vault::ensure_export_allowed(path).map_err(|e| {
+            format!("Drag & Drop aus geschütztem Offline-Vault blockiert (Compliance/Sicherheit): {e}")
+        })?;
+        if !path.is_dir() && !is_supported_import_extension(path) {
+            return Err(format!(
+                "Nicht unterstütztes Dateiformat für Drag & Drop: {} (erlaubt: .json, .csv, .m3u, .m3u8, .zip oder Takeout-Ordner).",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unbekannt")
+            ));
+        }
+        self.mode_tab = TransferModeTab::ImportLocal;
+        self.import_format = ImportFormat::Auto;
+        self.import_path_input = path.display().to_string();
+        let count = self.load_import_from_path(path)?;
+        self.quick_browse_expanded = false;
+        self.status_message = Some(format!(
+            "Drag & Drop: {count} Titel aus {} geladen (100% offline, 0 Netzwerkanfragen).",
+            path.display()
+        ));
+        Ok(count)
+    }
+
+    /// Ensures the shallow Quick-Browse file list has been populated at least once (0 Hz idle).
+    pub fn ensure_quick_browse_scanned(&mut self) {
+        if !self.detected_files_scanned {
+            self.refresh_quick_browse_files();
+        }
+    }
+
+    /// Runs a safe non-recursive shallow scan of `exports_dir` + standard user
+    /// `Downloads` / `Desktop` / `Music` directories (max 50 files; skips symlinks & vault paths).
+    pub fn refresh_quick_browse_files(&mut self) {
+        let dirs = default_quick_browse_dirs(&self.exports_dir);
+        self.detected_import_files = scan_quick_browse_dirs(&dirs, MAX_QUICK_BROWSE_FILES);
+        self.detected_files_scanned = true;
     }
 
     pub fn rebuild_filtered_indices(&mut self) {
@@ -335,6 +426,7 @@ impl TransferWorkbenchState {
             warnings,
         };
         self.export_report = Some(report.clone());
+        self.detected_files_scanned = false;
         self.error_message = None;
         self.status_message = Some(format!(
             "{} Titel atomar nach {} exportiert ({} Bytes).",
@@ -709,6 +801,190 @@ impl TransferWorkbenchState {
     }
 }
 
+fn is_supported_import_extension(path: &Path) -> bool {
+    supported_import_badge(path).is_some()
+}
+
+fn supported_import_badge(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("json") => Some("JSON"),
+        Some("csv") => Some("CSV"),
+        Some("m3u" | "m3u8") => Some("M3U8"),
+        Some("zip") => Some("ZIP"),
+        _ => None,
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn default_quick_browse_dirs(exports_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut dirs = Vec::with_capacity(4);
+    dirs.push(("ZeroLog Exports", exports_dir.to_path_buf()));
+    if let Some(home) = user_home_dir() {
+        for (label, env_key, fallback_sub) in [
+            ("Downloads", "XDG_DOWNLOAD_DIR", "Downloads"),
+            ("Desktop", "XDG_DESKTOP_DIR", "Desktop"),
+            ("Music", "XDG_MUSIC_DIR", "Music"),
+        ] {
+            let candidate = std::env::var_os(env_key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(fallback_sub));
+            dirs.push((label, candidate));
+        }
+    }
+    dirs
+}
+
+/// Non-recursive shallow scan capped at `max_files` matching `.json`/`.csv`/`.m3u`/`.m3u8`/`.zip`,
+/// strictly skipping symlinks and any path rejected by `music_offline::vault::ensure_export_allowed`.
+pub fn scan_quick_browse_dirs(
+    dirs: &[(&'static str, PathBuf)],
+    max_files: usize,
+) -> Vec<DetectedImportFile> {
+    let mut found = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+
+    for (source_label, dir) in dirs {
+        if found.len() >= max_files {
+            break;
+        }
+        // Skip symlinks, non-directories, and any protected vault directory.
+        let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        if music_offline::vault::ensure_export_allowed(dir).is_err() {
+            continue;
+        }
+        let dir_key = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(dir_key) {
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut dir_batch = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Strictly non-recursive and never follow symlinks.
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+            else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if lower.starts_with('.') || lower.contains(".tmp.") || lower.contains(".part") {
+                continue;
+            }
+            let Some(format_badge) = supported_import_badge(&path) else {
+                continue;
+            };
+            if music_offline::vault::ensure_export_allowed(&path).is_err() {
+                continue;
+            }
+            if !seen_files.insert(path.clone()) {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            dir_batch.push(DetectedImportFile {
+                path,
+                file_name,
+                source_label,
+                format_badge,
+                size_bytes,
+            });
+        }
+        dir_batch.sort_by(|a, b| {
+            a.file_name
+                .to_ascii_lowercase()
+                .cmp(&b.file_name.to_ascii_lowercase())
+        });
+        for item in dir_batch {
+            if found.len() >= max_files {
+                break;
+            }
+            found.push(item);
+        }
+    }
+    found
+}
+
+fn format_utc_compact_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (Gregorian UTC calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn format_human_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn active_workspace_display_name(workspace: crate::connectors::ActiveWorkspace) -> &'static str {
+    match workspace {
+        crate::connectors::ActiveWorkspace::LocalAndRadio => "Lokal & Radio",
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+        crate::connectors::ActiveWorkspace::Spotify => "Spotify",
+        #[cfg(feature = "provider-youtube")]
+        crate::connectors::ActiveWorkspace::YouTube => "YouTube Music",
+    }
+}
+
 fn detect_import_format(path: &Path) -> ImportFormat {
     if path.is_dir() {
         return ImportFormat::Takeout;
@@ -723,10 +999,15 @@ fn detect_import_format(path: &Path) -> ImportFormat {
         Some("m3u" | "m3u8") => ImportFormat::M3u8,
         Some("zip") => ImportFormat::Takeout,
         Some("csv") => {
-            if let Ok(raw) = fs::read_to_string(path) {
-                let first = raw.lines().next().unwrap_or("").to_ascii_lowercase();
-                if first.contains("video id") || first.contains("playlist video creation") {
-                    return ImportFormat::Takeout;
+            use std::io::{BufRead, Read};
+            if let Ok(file) = File::open(path) {
+                let mut reader = BufReader::new(file.take(4096));
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_ok() {
+                    let header = first.to_ascii_lowercase();
+                    if header.contains("video id") || header.contains("playlist video creation") {
+                        return ImportFormat::Takeout;
+                    }
                 }
             }
             ImportFormat::Csv
@@ -1061,7 +1342,32 @@ pub fn render_transfer_workbench(
     // Ensure lazy allocation happens strictly here (never at boot!).
     let _ = app.ensure_transfer_workbench();
 
+    // Handle drag-and-drop file import (.json, .csv, .m3u8, .zip Takeout) whenever workbench is open
+    let (dropped_files, has_hovered_files) =
+        ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
+    let mut dropped_notice: Option<String> = None;
+    if let Some(wb) = app.transfer_workbench.as_mut() {
+        for dropped in dropped_files {
+            if let Some(path) = dropped.path {
+                match wb.handle_dropped_file_path(&path) {
+                    Ok(count) => {
+                        dropped_notice =
+                            Some(format!("Drag & Drop: {count} Titel offline geladen."));
+                    }
+                    Err(err) => {
+                        wb.error_message = Some(err);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if let Some(msg) = dropped_notice {
+        app.notify(msg);
+    }
+
     // Snapshot active library metadata without holding `&mut app.transfer_workbench` across borrows
+    let active_workspace_name = active_workspace_display_name(app.workspace);
     let active_track_count = app.workspace_tracks_arc().len();
     let active_playlist_count = app.workspace_playlists_arc().len();
     let local_track_count = app.local_tracks.len();
@@ -1091,7 +1397,29 @@ pub fn render_transfer_workbench(
     });
     vspace(ui, 8.0);
 
-    // Inline workbench status / error banners
+    // Inline workbench status / error banners + Drag & Drop hover cue
+    if has_hovered_files {
+        let bw = (w - 32.0).max(240.0);
+        ui.horizontal(|ui| {
+            ui.allocate_exact_size(vec2(16.0, 1.0), Sense::hover());
+            egui::Frame::NONE
+                .fill(blend_color(p.surface_2, p.accent, 0.18))
+                .stroke(Stroke::new(1.5_f32, p.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(bw - 24.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Datei hier ablegen zum sofortigen Offline-Import (.json, .csv, .m3u8 oder Google Takeout .zip)",
+                        )
+                        .font(font_semibold(13.0))
+                        .color(p.text_primary),
+                    );
+                });
+        });
+        vspace(ui, 8.0);
+    }
     if let Some(wb) = app.transfer_workbench.as_mut() {
         render_workbench_banners(wb, ui, p, w);
     }
@@ -1109,6 +1437,7 @@ pub fn render_transfer_workbench(
                 ui,
                 p,
                 (w - 24.0).max(240.0),
+                active_workspace_name,
                 active_track_count,
                 active_playlist_count,
                 local_track_count,
@@ -1149,6 +1478,7 @@ pub fn render_transfer_workbench(
                         ui,
                         p,
                         stage_w,
+                        active_workspace_name,
                         active_track_count,
                         active_playlist_count,
                         local_track_count,
@@ -1583,6 +1913,7 @@ fn render_main_stage(
     ui: &mut Ui,
     p: LookPalette,
     w: f32,
+    active_workspace_name: &str,
     active_track_count: usize,
     active_playlist_count: usize,
     local_track_count: usize,
@@ -1597,6 +1928,7 @@ fn render_main_stage(
             ui,
             p,
             w,
+            active_workspace_name,
             active_track_count,
             active_playlist_count,
             do_export_now,
@@ -1617,11 +1949,13 @@ fn render_main_stage(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_export_stage(
     wb: &mut TransferWorkbenchState,
     ui: &mut Ui,
     p: LookPalette,
     w: f32,
+    active_workspace_name: &str,
     active_track_count: usize,
     active_playlist_count: usize,
     do_export_now: &mut bool,
@@ -1636,14 +1970,42 @@ fn render_export_stage(
                     .font(font_semibold(16.0))
                     .color(p.text_primary),
             );
-            vspace(ui, 4.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Aktive Quelle: {active_track_count} Titel · {active_playlist_count} Playlists · 0 Netzwerkanfragen · 0 ZeroLog-Limits"
-                ))
-                .font(font_mono(11.5))
-                .color(p.text_secondary),
-            );
+            vspace(ui, 6.0);
+            // Active Workspace Export Scope Summary Card (Metadata-Only Guarantee)
+            egui::Frame::NONE
+                .fill(p.surface_2)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width((w - 36.0).max(180.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Workspace: {active_workspace_name}"))
+                                .font(font_semibold(12.5))
+                                .color(p.accent_text),
+                        );
+                        ui.allocate_exact_size(vec2(10.0, 1.0), Sense::hover());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{active_playlist_count} Playlists · {active_track_count} Titel"
+                            ))
+                            .font(font_mono_medium(12.0))
+                            .color(p.text_primary),
+                        );
+                    });
+                    vspace(ui, 3.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Nur Metadaten (Titel, Interpret, Album, Dauer, ISRC) — niemals Audio-Dateien oder geschützte Offline-Vault-Pfade · 0 Netzwerkanfragen · 0 ZeroLog-Limits",
+                            )
+                            .font(font_regular(11.5))
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
             vspace(ui, 12.0);
 
             // Format picker
@@ -1794,6 +2156,22 @@ fn render_export_stage(
 
             vspace(ui, 8.0);
             ui.horizontal_wrapped(|ui| {
+                if small_pill_button(
+                    ui,
+                    "Neuer Dateiname",
+                    p.surface_2,
+                    p.text_primary,
+                    Some(Stroke::new(1.0_f32, p.border)),
+                    p.focus_ring,
+                )
+                .on_hover_text(
+                    "Erzeugt einen eindeutigen Zeitstempel-Dateinamen, damit wiederholte Exporte nicht mit dem Überschreibschutz kollidieren.",
+                )
+                .clicked()
+                {
+                    let _ = wb.generate_timestamped_export_path();
+                }
+                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
                 if filter_chip(
                     ui,
                     if wb.export_overwrite_confirmed {
@@ -1843,10 +2221,19 @@ fn render_import_stage(
     do_apply_import: &mut bool,
     do_export_unresolved: &mut Option<bool>,
 ) {
+    wb.ensure_quick_browse_scanned();
+
     ui.label(
         egui::RichText::new("Datei oder Google Takeout importieren (100% Offline)")
             .font(font_semibold(15.5))
             .color(p.text_primary),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Drag & Drop: .json, .csv, .m3u8 oder Takeout .zip direkt ins Fenster ziehen — oder unten per 1-Klick wählen.",
+        )
+        .font(font_regular(11.5))
+        .color(p.text_secondary),
     );
     vspace(ui, 6.0);
 
@@ -1928,6 +2315,10 @@ fn render_import_stage(
             *do_match_preview = true;
         }
     });
+    vspace(ui, 8.0);
+
+    // Safe Quick-Browse / Detected Files Panel (shallow scan of Exports / Downloads / Desktop / Music, max 50)
+    render_quick_browse_panel(wb, ui, p, w);
     vspace(ui, 8.0);
 
     // Safe WriteMode selector + Deduplication opt-in + Liked Songs opt-in
@@ -2190,6 +2581,177 @@ fn render_import_stage(
                     }
                 }
             });
+    }
+}
+
+fn render_quick_browse_panel(
+    wb: &mut TransferWorkbenchState,
+    ui: &mut Ui,
+    p: LookPalette,
+    w: f32,
+) {
+    let detected_count = wb.detected_import_files.len();
+    let mut pick_path: Option<PathBuf> = None;
+
+    egui::Frame::NONE
+        .fill(p.surface_2)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width((w - 32.0).max(180.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Schnellauswahl · Erkannte Dateien ({detected_count}/{MAX_QUICK_BROWSE_FILES})"
+                    ))
+                    .font(font_semibold(12.0))
+                    .color(p.text_primary),
+                );
+                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                if small_pill_button(
+                    ui,
+                    if wb.quick_browse_expanded {
+                        "Einklappen"
+                    } else {
+                        "Anzeigen"
+                    },
+                    p.surface_1,
+                    p.text_secondary,
+                    Some(Stroke::new(1.0_f32, p.border)),
+                    p.focus_ring,
+                )
+                .clicked()
+                {
+                    wb.quick_browse_expanded = !wb.quick_browse_expanded;
+                }
+                ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
+                if small_pill_button(
+                    ui,
+                    "Neu scannen",
+                    p.surface_1,
+                    p.text_secondary,
+                    Some(Stroke::new(1.0_f32, p.border)),
+                    p.focus_ring,
+                )
+                .clicked()
+                {
+                    wb.refresh_quick_browse_files();
+                    wb.quick_browse_expanded = true;
+                }
+            });
+
+            if wb.quick_browse_expanded {
+                vspace(ui, 5.0);
+                if wb.detected_import_files.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Keine .json / .csv / .m3u8 / .zip Dateien in Exports, Downloads, Desktop oder Music gefunden (Symlinks & Offline-Vault werden übersprungen).",
+                        )
+                        .font(font_regular(11.0))
+                        .color(p.text_muted),
+                    );
+                } else {
+                    let list_w = (w - 52.0).max(170.0);
+                    let row_h = 28.0;
+                    ScrollArea::vertical()
+                        .id_salt("transfer_quick_browse_scroll")
+                        .max_height(132.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, row_h, wb.detected_import_files.len(), |ui, range| {
+                            for idx in range {
+                                let Some(item) = wb.detected_import_files.get(idx) else {
+                                    continue;
+                                };
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(list_w, row_h), Sense::click());
+                                resp.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        WidgetType::Button,
+                                        true,
+                                        format!(
+                                            "{} ({}, {}, {})",
+                                            item.file_name,
+                                            item.format_badge,
+                                            item.source_label,
+                                            format_human_file_size(item.size_bytes)
+                                        ),
+                                    )
+                                });
+                                if ui.is_rect_visible(r) {
+                                    let bg = if resp.hovered() {
+                                        p.surface_3
+                                    } else if idx % 2 == 0 {
+                                        p.surface_1
+                                    } else {
+                                        p.surface_2
+                                    };
+                                    ui.painter().rect_filled(
+                                        r.shrink2(vec2(1.0, 1.0)),
+                                        CornerRadius::same(5),
+                                        bg,
+                                    );
+                                    ui.painter().text(
+                                        pos2(r.left() + 8.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        item.format_badge,
+                                        font_mono_medium(10.0),
+                                        p.accent_text,
+                                    );
+                                    let right_meta = format!(
+                                        "{} · {}",
+                                        item.source_label,
+                                        format_human_file_size(item.size_bytes)
+                                    );
+                                    ui.painter().text(
+                                        pos2(r.right() - 8.0, r.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        &right_meta,
+                                        font_mono(10.0),
+                                        p.text_muted,
+                                    );
+                                    let name_max_w = (list_w - 210.0).max(80.0);
+                                    paint_single_line_ellipsis(
+                                        ui.painter(),
+                                        pos2(r.left() + 48.0, r.top() + 7.0),
+                                        name_max_w,
+                                        &item.file_name,
+                                        font_medium(11.5),
+                                        p.text_primary,
+                                    );
+                                    if resp.has_focus() {
+                                        paint_focus_ring(
+                                            ui.painter(),
+                                            r.shrink2(vec2(1.0, 1.0)),
+                                            5,
+                                            p.focus_ring,
+                                        );
+                                    }
+                                }
+                                if resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(item.path.display().to_string())
+                                    .clicked()
+                                {
+                                    pick_path = Some(item.path.clone());
+                                }
+                            }
+                        });
+                }
+            }
+        });
+
+    if let Some(chosen) = pick_path {
+        wb.import_format = ImportFormat::Auto;
+        wb.import_path_input = chosen.display().to_string();
+        match wb.load_import_from_path(&chosen) {
+            Ok(_) => {
+                wb.quick_browse_expanded = false;
+            }
+            Err(err) => {
+                wb.error_message = Some(err);
+            }
+        }
     }
 }
 
@@ -2739,6 +3301,110 @@ mod tests {
             wb.load_import_from_path(&vault_dir).is_err(),
             "importing an offline-vault directory MUST be blocked"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_and_drop_loads_supported_files_and_rejects_vault_or_unsupported() {
+        let dir = temp_dir("dnd-import");
+        let mut wb = TransferWorkbenchState::new(&dir);
+
+        let mut exp = LibraryExport::new(ExportSource::new(ProviderKind::Local, "dnd_test"));
+        let mut pl = TransferPlaylist::new("Drop Mix");
+        pl.tracks.push(TransferTrack::new("Alpine Echo", vec!["ZeroLog Trio".into()]));
+        exp.playlists.push(pl);
+
+        let json_path = dir.join("dropped_mix.json");
+        let mut bytes = Vec::new();
+        write_json(&mut bytes, &exp, true).unwrap();
+        fs::write(&json_path, &bytes).unwrap();
+
+        // Start on Export tab; dropping a .json switches to Import, fills path, and loads offline immediately
+        wb.mode_tab = TransferModeTab::ExportLocal;
+        let loaded = wb
+            .handle_dropped_file_path(&json_path)
+            .expect("drop .json succeeds");
+        assert_eq!(loaded, 1);
+        assert_eq!(wb.mode_tab, TransferModeTab::ImportLocal);
+        assert_eq!(wb.import_path_input, json_path.display().to_string());
+        assert_eq!(wb.preview_rows.len(), 1);
+
+        // Unsupported audio extension rejected
+        let mp3_path = dir.join("song.mp3");
+        fs::write(&mp3_path, b"ID3").unwrap();
+        assert!(wb.handle_dropped_file_path(&mp3_path).is_err());
+
+        // Vault .zlof file rejected
+        let zlof_path = dir.join("protected.zlof");
+        fs::write(&zlof_path, b"ZLOF").unwrap();
+        assert!(wb.handle_dropped_file_path(&zlof_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_browse_shallow_scan_caps_at_50_and_skips_symlinks_nested_and_vault() {
+        let dir = temp_dir("quick-browse");
+        let scan_dir = dir.join("downloads");
+        let nested_dir = scan_dir.join("nested");
+        let vault_dir = dir.join(music_offline::VAULT_DIR_NAME);
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join(music_offline::VAULT_NO_EXPORT_MARKER), b"no-export").unwrap();
+        fs::write(vault_dir.join("vault_secret.json"), b"{}").unwrap();
+
+        // Create 60 valid files in shallow dir + nested file + .zlof + hidden file
+        for i in 0..60 {
+            fs::write(scan_dir.join(format!("export_{i:02}.json")), b"{}").unwrap();
+        }
+        fs::write(nested_dir.join("deep_nested.json"), b"{}").unwrap();
+        fs::write(scan_dir.join("blocked.zlof"), b"ZLOF").unwrap();
+        fs::write(scan_dir.join(".hidden.json"), b"{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = dir.join("outside_link_target.json");
+            fs::write(&outside, b"{}").unwrap();
+            symlink(&outside, scan_dir.join("00_symlinked.json")).unwrap();
+        }
+
+        let found = scan_quick_browse_dirs(
+            &[("Downloads", scan_dir.clone()), ("Vault", vault_dir.clone())],
+            MAX_QUICK_BROWSE_FILES,
+        );
+        assert_eq!(found.len(), MAX_QUICK_BROWSE_FILES);
+        assert!(found.iter().all(|f| f.file_name != "deep_nested.json"));
+        assert!(found.iter().all(|f| f.file_name != "blocked.zlof"));
+        assert!(found.iter().all(|f| f.file_name != ".hidden.json"));
+        assert!(found.iter().all(|f| f.file_name != "vault_secret.json"));
+        assert!(found.iter().all(|f| f.file_name != "00_symlinked.json"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timestamped_export_filename_avoids_overwrite_collisions() {
+        let dir = temp_dir("timestamped-export");
+        let mut wb = TransferWorkbenchState::new(&dir);
+        let mut exp = LibraryExport::new(ExportSource::new(ProviderKind::Local, "ts_test"));
+        exp.playlists.push(TransferPlaylist::new("Mix"));
+
+        // First export at default path
+        wb.execute_local_export(&exp).expect("first export");
+        // Second export without overwrite confirmation fails on collision
+        assert!(wb.execute_local_export(&exp).is_err());
+
+        // Clicking "Neuer Dateiname" produces a unique timestamped filename that succeeds immediately
+        let p1 = wb.generate_timestamped_export_path();
+        assert!(p1.contains("zerolog-library-"));
+        wb.execute_local_export(&exp).expect("second export with timestamped name");
+
+        // Clicking again within the same second still yields a non-colliding filename
+        let p2 = wb.generate_timestamped_export_path();
+        assert_ne!(p1, p2);
+        wb.execute_local_export(&exp).expect("third export with unique timestamped name");
 
         let _ = fs::remove_dir_all(&dir);
     }

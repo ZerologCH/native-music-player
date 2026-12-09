@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
@@ -43,7 +44,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
@@ -76,6 +81,9 @@ public class MainActivity extends NativeActivity {
     private static final int SECRET_BLOB_VERSION_V2_AAD = 2;
     private static final int REQ_MEDIA_PERMISSION = 4201;
     private static final int REQ_NOTIF_PERMISSION = 4202;
+    private static final int REQ_SAF_OPEN_IMPORT = 4210;
+    private static final int REQ_SAF_CREATE_EXPORT = 4211;
+    private static final long MAX_SAF_IMPORT_BYTES = 64L * 1024L * 1024L;
     private static final int MIN_YT_VIEWPORT_DP = 220;
     private static final int MAX_PENDING_MEDIA_CMDS = 16;
 
@@ -114,6 +122,13 @@ public class MainActivity extends NativeActivity {
     private volatile long ytPositionMs = 0L;
     private volatile long ytDurationMs = 0L;
     private volatile String ytStateJson = "";
+
+    // Security-hardened Android Storage Access Framework (SAF) transfer staging bridge
+    private final Object safLock = new Object();
+    private volatile String pendingImportedFilePath = "";
+    private volatile String pendingTransferError = "";
+    private volatile String pendingExportSourcePath = "";
+    private volatile String pendingExportResult = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -328,6 +343,12 @@ public class MainActivity extends NativeActivity {
             }
         }
         focusRequested = false;
+        String leftoverExport;
+        synchronized (safLock) {
+            leftoverExport = pendingExportSourcePath;
+            pendingExportSourcePath = "";
+        }
+        deleteStagedTempFileQuietly(leftoverExport);
         if (activeInstance == this) {
             activeInstance = null;
         }
@@ -343,6 +364,455 @@ public class MainActivity extends NativeActivity {
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             scanMediaStoreAudioInstance();
         }
+    }
+
+    // =========================================================================
+    // Android Storage Access Framework (SAF) Import / Export Pickers
+    // - Zero broad storage permissions required (ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT)
+    // - Strict [A-Za-z0-9._-] filename sanitization with extension-preserving <= 128-char truncation
+    // - Hard <= 64 MiB streaming copy limit on import (abort + delete partial if exceeded)
+    // - Strict canonical `transfer_export_stage` containment check + explicit `.zlof`/`offline-vault`/`sec_` denial
+    // =========================================================================
+
+    private static String sanitizeSafFilename(String rawName) {
+        if (rawName == null || rawName.isEmpty()) {
+            return "import.dat";
+        }
+        int lastSlash = Math.max(rawName.lastIndexOf('/'), rawName.lastIndexOf('\\'));
+        String base = (lastSlash >= 0) ? rawName.substring(lastSlash + 1) : rawName;
+        StringBuilder sb = new StringBuilder(base.length());
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            if ((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        while (sb.length() > 0 && sb.charAt(0) == '.') {
+            sb.deleteCharAt(0);
+        }
+        String safe = sb.toString();
+        while (safe.contains("..")) {
+            safe = safe.replace("..", "_");
+        }
+        while (safe.startsWith(".")) {
+            safe = safe.substring(1);
+        }
+        if (safe.isEmpty() || ".".equals(safe) || "..".equals(safe)) {
+            return "import.dat";
+        }
+        final int maxLen = 128;
+        if (safe.length() > maxLen) {
+            String ext = "";
+            String lowerSafe = safe.toLowerCase(java.util.Locale.ROOT);
+            if (lowerSafe.endsWith(".zerolog-playlist.json")) {
+                ext = safe.substring(safe.length() - ".zerolog-playlist.json".length());
+            } else {
+                int lastDot = safe.lastIndexOf('.');
+                if (lastDot > 0 && lastDot < safe.length() - 1) {
+                    String candidateExt = safe.substring(lastDot);
+                    if (candidateExt.length() <= 16) {
+                        ext = candidateExt;
+                    }
+                }
+            }
+            int stemMax = maxLen - ext.length();
+            if (stemMax < 1) {
+                safe = safe.substring(0, maxLen);
+            } else {
+                String stem = safe.substring(0, stemMax);
+                while (stem.endsWith(".")) {
+                    stem = stem.substring(0, stem.length() - 1);
+                }
+                if (stem.isEmpty()) {
+                    stem = "file";
+                    if (stem.length() + ext.length() > maxLen) {
+                        stem = stem.substring(0, Math.max(1, maxLen - ext.length()));
+                    }
+                }
+                safe = stem + ext;
+            }
+        }
+        if (safe.isEmpty() || ".".equals(safe) || "..".equals(safe)) {
+            return "import.dat";
+        }
+        return safe;
+    }
+
+    private String resolveSafDisplayName(Uri uri, String fallback) {
+        if (uri == null) {
+            return fallback;
+        }
+        try {
+            ContentResolver cr = getContentResolver();
+            if (cr != null) {
+                try (Cursor c = cr.query(
+                        uri,
+                        new String[]{OpenableColumns.DISPLAY_NAME},
+                        null,
+                        null,
+                        null)) {
+                    if (c != null && c.moveToFirst()) {
+                        int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (idx >= 0) {
+                            String name = c.getString(idx);
+                            if (name != null && !name.trim().isEmpty()) {
+                                return name.trim();
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "SAF display name lookup skipped: " + t.getMessage());
+        }
+        String lastSeg = uri.getLastPathSegment();
+        if (lastSeg != null && !lastSeg.trim().isEmpty()) {
+            return lastSeg.trim();
+        }
+        return fallback;
+    }
+
+    private static boolean hasBlockedExportPathSegment(String path) {
+        if (path == null) {
+            return true;
+        }
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains(".zlof")
+                || lower.contains("offline-vault")
+                || lower.contains("sec_");
+    }
+
+    private boolean isRegularFileInsideExportStageDirs(File candidate) {
+        if (candidate == null || !candidate.exists() || !candidate.isFile()) {
+            return false;
+        }
+        try {
+            if (hasBlockedExportPathSegment(candidate.getPath())) {
+                return false;
+            }
+            String targetCanon = candidate.getCanonicalPath();
+            if (hasBlockedExportPathSegment(targetCanon)) {
+                return false;
+            }
+            File cacheDir = getCacheDir();
+            if (cacheDir != null) {
+                File cacheStageDir = new File(cacheDir, "transfer_export_stage");
+                String cacheStagePrefix = cacheStageDir.getCanonicalPath() + File.separator;
+                if (targetCanon.startsWith(cacheStagePrefix)) {
+                    return true;
+                }
+            }
+            File filesDir = getFilesDir();
+            if (filesDir != null) {
+                File filesStageDir = new File(filesDir, "transfer_export_stage");
+                String filesStagePrefix = filesStageDir.getCanonicalPath() + File.separator;
+                if (targetCanon.startsWith(filesStagePrefix)) {
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Canonical export stage path validation failed: " + t.getMessage());
+        }
+        return false;
+    }
+
+    private void deleteStagedTempFileQuietly(String path) {
+        if (path == null || path.isEmpty()) {
+            return;
+        }
+        try {
+            File f = new File(path);
+            if (isRegularFileInsideExportStageDirs(f)) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public void openTransferImportPicker() {
+        synchronized (safLock) {
+            pendingImportedFilePath = "";
+            pendingTransferError = "";
+        }
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                        "application/json",
+                        "text/csv",
+                        "text/comma-separated-values",
+                        "audio/x-mpegurl",
+                        "application/vnd.apple.mpegurl",
+                        "application/x-mpegurl",
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "text/plain"
+                });
+                startActivityForResult(intent, REQ_SAF_OPEN_IMPORT);
+            } catch (Throwable t) {
+                synchronized (safLock) {
+                    pendingTransferError = "Datei-Auswahl konnte nicht geöffnet werden: " + t.getMessage();
+                }
+                Log.w(TAG, "openTransferImportPicker failed: " + t.getMessage());
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    public void openTransferExportSaver(String stagedFilePath, String suggestedFilename, String mimeType) {
+        if (stagedFilePath == null || stagedFilePath.isEmpty()) {
+            synchronized (safLock) {
+                pendingTransferError = "Export abgelehnt: kein gültiger Zwischenspeicher-Pfad.";
+                pendingExportResult = "ERR:empty_staged_path";
+            }
+            return;
+        }
+        File stagedFile = new File(stagedFilePath);
+        if (hasBlockedExportPathSegment(stagedFilePath) || !isRegularFileInsideExportStageDirs(stagedFile)) {
+            synchronized (safLock) {
+                pendingTransferError = "Export aus Sicherheitsgründen blockiert (Dateipfad außerhalb von transfer_export_stage oder geschützt).";
+                pendingExportResult = "ERR:path_outside_export_stage_dir";
+            }
+            Log.w(TAG, "Refused SAF export for path outside transfer_export_stage or blocked path");
+            return;
+        }
+
+        String safeSuggested = sanitizeSafFilename(
+                (suggestedFilename != null && !suggestedFilename.trim().isEmpty())
+                        ? suggestedFilename.trim()
+                        : "zerolog-library.zerolog-playlist.json");
+        String effectiveMime = (mimeType != null && !mimeType.trim().isEmpty())
+                ? mimeType.trim()
+                : "application/octet-stream";
+
+        String previousStaged;
+        synchronized (safLock) {
+            previousStaged = pendingExportSourcePath;
+            pendingExportSourcePath = stagedFilePath;
+            pendingExportResult = "";
+            pendingTransferError = "";
+        }
+        if (previousStaged != null && !previousStaged.isEmpty() && !previousStaged.equals(stagedFilePath)) {
+            deleteStagedTempFileQuietly(previousStaged);
+        }
+
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(effectiveMime);
+                intent.putExtra(Intent.EXTRA_TITLE, safeSuggested);
+                startActivityForResult(intent, REQ_SAF_CREATE_EXPORT);
+            } catch (Throwable t) {
+                String toDelete;
+                synchronized (safLock) {
+                    toDelete = pendingExportSourcePath;
+                    pendingExportSourcePath = "";
+                    pendingTransferError = "Speicher-Dialog konnte nicht geöffnet werden: " + t.getMessage();
+                    pendingExportResult = "ERR:" + t.getMessage();
+                }
+                deleteStagedTempFileQuietly(toDelete);
+                Log.w(TAG, "openTransferExportSaver failed: " + t.getMessage());
+            }
+        });
+    }
+
+    public String consumePickedImportPath() {
+        synchronized (safLock) {
+            String val = pendingImportedFilePath;
+            pendingImportedFilePath = "";
+            return val != null ? val : "";
+        }
+    }
+
+    public String consumeTransferError() {
+        synchronized (safLock) {
+            String val = pendingTransferError;
+            pendingTransferError = "";
+            return val != null ? val : "";
+        }
+    }
+
+    public String consumeExportResult() {
+        synchronized (safLock) {
+            String val = pendingExportResult;
+            pendingExportResult = "";
+            return val != null ? val : "";
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAF_OPEN_IMPORT) {
+            handleSafImportResult(resultCode, data);
+        } else if (requestCode == REQ_SAF_CREATE_EXPORT) {
+            handleSafExportResult(resultCode, data);
+        }
+    }
+
+    private void handleSafImportResult(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            synchronized (safLock) {
+                pendingImportedFilePath = "";
+                if (resultCode == RESULT_CANCELED) {
+                    pendingTransferError = "CANCELLED";
+                } else {
+                    pendingTransferError = "Import abgebrochen: keine gültige Datei gewählt.";
+                }
+            }
+            return;
+        }
+        final Uri uri = data.getData();
+        new Thread(() -> {
+            File stagedDest = null;
+            try {
+                ContentResolver cr = getContentResolver();
+                File cacheDir = getCacheDir();
+                if (cr == null || cacheDir == null) {
+                    throw new IOException("Android ContentResolver oder Cache-Verzeichnis nicht verfügbar.");
+                }
+                File importDir = new File(cacheDir, "transfer_import");
+                if (!importDir.exists() && !importDir.mkdirs()) {
+                    throw new IOException("Import-Zwischenverzeichnis konnte nicht erstellt werden.");
+                }
+                String displayName = resolveSafDisplayName(uri, "import.dat");
+                String safeName = sanitizeSafFilename(displayName);
+                stagedDest = new File(importDir, safeName);
+
+                String importDirPrefix = importDir.getCanonicalPath() + File.separator;
+                String destCanon = stagedDest.getCanonicalPath();
+                if (!destCanon.startsWith(importDirPrefix)) {
+                    throw new IOException("Ungültiger Zielpfad blockiert.");
+                }
+
+                long totalBytes = 0L;
+                boolean limitExceeded = false;
+                try (InputStream in = cr.openInputStream(uri)) {
+                    if (in == null) {
+                        throw new IOException("Eingabedatei konnte nicht geöffnet werden.");
+                    }
+                    try (FileOutputStream out = new FileOutputStream(stagedDest, false)) {
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            if (n == 0) {
+                                continue;
+                            }
+                            totalBytes += n;
+                            if (totalBytes > MAX_SAF_IMPORT_BYTES) {
+                                limitExceeded = true;
+                                break;
+                            }
+                            out.write(buf, 0, n);
+                        }
+                        if (!limitExceeded) {
+                            out.flush();
+                        }
+                    }
+                }
+
+                if (limitExceeded) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stagedDest.delete();
+                    synchronized (safLock) {
+                        pendingImportedFilePath = "";
+                        pendingTransferError = "Import abgelehnt: Datei überschreitet das 64 MiB Sicherheitslimit.";
+                    }
+                    return;
+                }
+
+                final String finalPath = stagedDest.getAbsolutePath();
+                synchronized (safLock) {
+                    pendingTransferError = "";
+                    pendingImportedFilePath = finalPath;
+                }
+            } catch (Throwable t) {
+                if (stagedDest != null && stagedDest.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stagedDest.delete();
+                }
+                synchronized (safLock) {
+                    pendingImportedFilePath = "";
+                    pendingTransferError = "Import-Fehler: " + t.getMessage();
+                }
+                Log.w(TAG, "SAF import copy failed: " + t.getMessage());
+            }
+        }, "nmp-saf-import").start();
+    }
+
+    private void handleSafExportResult(int resultCode, Intent data) {
+        final String srcPath;
+        synchronized (safLock) {
+            srcPath = pendingExportSourcePath;
+            pendingExportSourcePath = "";
+        }
+        if (srcPath == null || srcPath.isEmpty()) {
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            deleteStagedTempFileQuietly(srcPath);
+            synchronized (safLock) {
+                if (resultCode == RESULT_CANCELED) {
+                    pendingExportResult = "CANCELLED";
+                } else {
+                    pendingExportResult = "ERR:Speichern fehlgeschlagen";
+                    pendingTransferError = "Export konnte nicht gespeichert werden.";
+                }
+            }
+            return;
+        }
+        final Uri uri = data.getData();
+        new Thread(() -> {
+            try {
+                File srcFile = new File(srcPath);
+                if (hasBlockedExportPathSegment(srcPath) || !isRegularFileInsideExportStageDirs(srcFile)) {
+                    throw new IOException("Ungültige Export-Quelldatei blockiert.");
+                }
+                ContentResolver cr = getContentResolver();
+                if (cr == null) {
+                    throw new IOException("Android ContentResolver nicht verfügbar.");
+                }
+                String displayName = resolveSafDisplayName(uri, srcFile.getName());
+                try (FileInputStream in = new FileInputStream(srcFile);
+                     OutputStream out = cr.openOutputStream(uri, "wt")) {
+                    if (out == null) {
+                        throw new IOException("Ausgabedatei konnte nicht zum Schreiben geöffnet werden.");
+                    }
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        if (n > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    out.flush();
+                }
+                synchronized (safLock) {
+                    pendingTransferError = "";
+                    pendingExportResult = "OK:" + displayName;
+                }
+            } catch (Throwable t) {
+                synchronized (safLock) {
+                    pendingExportResult = "ERR:" + t.getMessage();
+                    pendingTransferError = "Export-Schreibfehler: " + t.getMessage();
+                }
+                Log.w(TAG, "SAF export copy failed: " + t.getMessage());
+            } finally {
+                deleteStagedTempFileQuietly(srcPath);
+            }
+        }, "nmp-saf-export").start();
     }
 
     private void requestMediaAudioFocus() {

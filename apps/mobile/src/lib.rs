@@ -1,26 +1,77 @@
 //! ZeroLog Music v0.2.1 — Compliance-Hardened Pure-Rust Android 16 Mobile App.
 //!
-//! - 100% documented official APIs only (YouTube Data API v3, visible YouTube IFrame Player >= 220x220 dp,
-//!   Android MediaStore, public HTTPS Radio; Spotify live API compile-time gated per Policy III.5).
+//! - Compile-time Edition Isolation (`edition-core`, `edition-youtube-proposal`,
+//!   `spotify-standalone` / `edition-spotify-proposal`, `multi-service`).
 //! - Zero embedded WebView auth, zero cookie harvesting, zero plaintext token storage
 //!   (Android Keystore AES-256-GCM only + automatic legacy v0.2.0 `mobile_prefs.json` secret scrub).
 //! - Strict per-provider workspace, search, cover-cache, and queue separation (`ActiveWorkspace`).
-//! - Backend-enforced `PlaybackDomain` capability gating (`Local`, `Spotify`, `YouTube`).
+//! - Backend-enforced `PlaybackDomain` capability gating.
 //! - Council Concept A ("ZeroLog Swiss Console") Dark / Light / High-Contrast tokens,
 //!   4-inset safe areas, 100k virtualization, zero per-frame clones, and true 0-wakeup idle (`RepaintPolicy`).
 
+// ============================================================================
+// Compile-Time Mutual-Exclusion Guards (Auditable Edition Isolation)
+// ============================================================================
+
 #[cfg(all(
-    feature = "multi-service",
-    feature = "spotify-standalone",
+    feature = "edition-core",
+    any(
+        feature = "multi-service",
+        feature = "edition-youtube-proposal",
+        feature = "spotify-standalone",
+        feature = "edition-spotify-proposal",
+        feature = "spotify-approved-combined",
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live",
+    )
+))]
+compile_error!(
+    "Edition isolation violation: `edition-core` prohibits all commercial providers and other edition features. Build with `--no-default-features --features edition-core`."
+);
+
+#[cfg(all(
+    any(feature = "spotify-standalone", feature = "edition-spotify-proposal"),
+    any(
+        feature = "edition-youtube-proposal",
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "multi-service",
+    )
+))]
+compile_error!(
+    "Spotify Policy III.5/III.11 prohibits combining `spotify-standalone` (`edition-spotify-proposal`) with YouTube or `multi-service`. Build either with default `multi-service` or `--no-default-features --features spotify-standalone,cpal-output`."
+);
+
+#[cfg(all(
+    feature = "edition-youtube-proposal",
+    any(
+        feature = "spotify-standalone",
+        feature = "edition-spotify-proposal",
+        feature = "multi-service",
+        feature = "spotify-approved-combined",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live",
+    )
+))]
+compile_error!(
+    "Edition isolation violation: `edition-youtube-proposal` prohibits any Spotify feature or multi-service edition. Build with `--no-default-features --features edition-youtube-proposal`."
+);
+
+#[cfg(all(
+    feature = "provider-spotify-live",
+    any(feature = "provider-youtube", feature = "multi-service"),
     not(feature = "spotify-approved-combined")
 ))]
 compile_error!(
-    "Spotify Policy III.5/III.11 prohibits combined multi-service distribution with Spotify without written approval. Build either with default `multi-service` or `--no-default-features --features spotify-standalone,cpal-output`."
+    "Spotify Policy III.5/III.11 prohibits combined multi-service distribution with Spotify live API without written approval (`spotify-approved-combined`)."
 );
 
 pub mod artwork;
 pub mod connectors;
+pub mod offline_ui;
 pub mod theme;
+pub mod transfer_ui;
 pub mod ui_looks;
 pub mod widgets;
 
@@ -31,12 +82,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Rect};
+#[cfg(feature = "provider-youtube")]
+use eframe::egui::Rect;
+use eframe::egui::{self, Color32};
 use futures::StreamExt;
+use music_power::{
+    EvictionAction, LocalPerfHud, LocalPerfHudSnapshot, MemoryPressureLevel, MemoryPressureMonitor,
+    PerformanceProfile, ProcessMemorySample, ResourceBudget, SystemCapabilities,
+};
 use nmp_audio::{
     AudioEngine, AudioFormat, AudioOutputBackend, NullAudioOutput, PlaybackPolicyContext,
     TenBandEq, EQ_BAND_COUNT,
 };
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use nmp_auth::{PkceChallenge, SecretString};
 use nmp_core::{
     validate_remote_audio_url, AccountId, ArtworkRef, LayoutMode, PlaybackBackend, PlayerActor,
@@ -57,38 +115,49 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::artwork::ArtworkPipeline;
+#[cfg(any(
+    feature = "provider-youtube",
+    feature = "provider-spotify-gated",
+    feature = "provider-spotify-live"
+))]
+use crate::connectors::ConnectionState;
+#[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+use crate::connectors::SPOTIFY_LIVE_API_ENABLED;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 use crate::connectors::{
-    validate_oauth_callback_strict, ActiveWorkspace, ConnectionState, ConnectorError,
-    OAuthCallbackResult, PlaybackDomain, MOBILE_OAUTH_REDIRECT_URI, OAUTH_PENDING_TTL,
-    SPOTIFY_LIVE_API_ENABLED,
+    validate_oauth_callback_strict, ConnectorError, OAuthCallbackResult, MOBILE_OAUTH_REDIRECT_URI,
+    OAUTH_PENDING_TTL,
 };
+use crate::connectors::{ActiveWorkspace, PlaybackDomain};
 use crate::theme::{apply_mobile_visuals, clamp_font_scale, install_mobile_fonts, MobileThemeMode};
 
 /// Optional compile-time public OAuth 2.0 PKCE client IDs (never client secrets!).
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+#[cfg(feature = "provider-spotify-live")]
 const COMPILED_SPOTIFY_CLIENT_ID: Option<&str> = option_env!("NMP_SPOTIFY_CLIENT_ID");
+#[cfg(feature = "provider-youtube")]
 const COMPILED_YOUTUBE_CLIENT_ID: Option<&str> = option_env!("NMP_YOUTUBE_CLIENT_ID");
 
+#[cfg(feature = "provider-spotify-live")]
 const SECURE_KEY_SPOTIFY_TOKEN: &str = "spotify_oauth_token";
+#[cfg(feature = "provider-youtube")]
 const SECURE_KEY_YOUTUBE_TOKEN: &str = "youtube_oauth_token";
+#[cfg(feature = "provider-youtube")]
 const SECURE_KEY_YOUTUBE_CLIENT_ID: &str = "dev_youtube_oauth_client_id";
-#[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+#[cfg(feature = "provider-spotify-live")]
 const SECURE_KEY_SPOTIFY_CLIENT_ID: &str = "dev_spotify_oauth_client_id";
 
 /// Maximum tracks copied into an active playback queue window when starting playback from a 100k catalog.
 const MAX_PLAYBACK_QUEUE_WINDOW: usize = 250;
 
-/// Legacy v0.2.0 plaintext secret keys scrubbed immediately from `mobile_prefs.json` on startup.
-const LEGACY_SECRET_PREF_KEYS: &[&str] = &[
-    "spotify_token",
-    "spotify_client_id",
-    "youtube_token",
-    "youtube_client_id",
-    "access_token",
-    "refresh_token",
-    "cookie",
-    "ytm_cookie",
-];
+/// Detects legacy v0.2.0 plaintext secret keys in `mobile_prefs.json` for immediate startup scrub
+/// without embedding any commercial provider brand names in isolated edition binaries.
+fn is_legacy_secret_pref_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("client_id")
+        || lower.contains("cookie")
+        || lower.contains("secret")
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SafeInsets {
@@ -150,6 +219,11 @@ pub enum LocalLibraryView {
     Albums,
 }
 
+#[cfg(any(
+    feature = "provider-youtube",
+    feature = "provider-spotify-gated",
+    feature = "provider-spotify-live"
+))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum CloudLibraryView {
     #[default]
@@ -482,6 +556,7 @@ mod android_bridge {
         ))
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub fn save_secure_secret(key: &str, value: &str) -> bool {
         with_activity(|env, act| {
             let jk = env.new_string(key).ok()?;
@@ -504,6 +579,7 @@ mod android_bridge {
         .unwrap_or(false)
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub fn load_secure_secret(key: &str) -> Option<String> {
         with_activity(|env, act| {
             let jk = env.new_string(key).ok()?;
@@ -530,6 +606,7 @@ mod android_bridge {
         })
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub fn delete_secure_secret(key: &str) {
         with_activity(|env, act| {
             let jk = env.new_string(key).ok()?;
@@ -559,6 +636,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn clear_provider_cookies() {
         with_activity(|env, act| {
             let _ = env.call_method(act, "clearProviderCookiesInstance", "()V", &[]);
@@ -580,6 +658,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_prewarm_player() {
         with_activity(|env, act| {
             let _ = env.call_method(act, "ytPrewarmPlayerInstance", "()V", &[]);
@@ -587,6 +666,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_play_video(video_id: &str) {
         with_activity(|env, act| {
             let jid = env.new_string(video_id).ok()?;
@@ -600,6 +680,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_set_playing(playing: bool) {
         with_activity(|env, act| {
             let _ = env.call_method(
@@ -612,6 +693,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_seek_ms(pos_ms: u64) {
         with_activity(|env, act| {
             let _ = env.call_method(
@@ -624,6 +706,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_stop() {
         with_activity(|env, act| {
             let _ = env.call_method(act, "ytStopInstance", "()V", &[]);
@@ -631,6 +714,7 @@ mod android_bridge {
         });
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_player_state_json() -> Option<String> {
         with_activity(|env, act| {
             let obj = env
@@ -656,6 +740,7 @@ mod android_bridge {
         })
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn yt_set_video_box(visible: bool, left: i32, top: i32, w: i32, h: i32) {
         with_activity(|env, act| {
             let _ = env.call_method(
@@ -716,6 +801,74 @@ mod android_bridge {
                 Some(s)
             }
         })
+    }
+
+    pub fn open_transfer_import_picker() -> bool {
+        with_activity(|env, act| {
+            env.call_method(act, "openTransferImportPicker", "()V", &[])
+                .ok()?;
+            Some(true)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn open_transfer_export_saver(
+        staged_path: &str,
+        suggested_filename: &str,
+        mime_type: &str,
+    ) -> bool {
+        with_activity(|env, act| {
+            let jpath = env.new_string(staged_path).ok()?;
+            let jname = env.new_string(suggested_filename).ok()?;
+            let jmime = env.new_string(mime_type).ok()?;
+            env.call_method(
+                act,
+                "openTransferExportSaver",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    jni::objects::JValue::Object(&jpath),
+                    jni::objects::JValue::Object(&jname),
+                    jni::objects::JValue::Object(&jmime),
+                ],
+            )
+            .ok()?;
+            Some(true)
+        })
+        .unwrap_or(false)
+    }
+
+    fn call_optional_string(
+        env: &mut jni::JNIEnv<'_>,
+        act: &jni::objects::JObject<'_>,
+        method: &str,
+    ) -> Option<String> {
+        let obj = env
+            .call_method(act, method, "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        if obj.is_null() {
+            return None;
+        }
+        let jstr = jni::objects::JString::from(obj);
+        let s: String = env.get_string(&jstr).ok()?.into();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    pub fn consume_picked_import_path() -> Option<String> {
+        with_activity(|env, act| call_optional_string(env, act, "consumePickedImportPath"))
+    }
+
+    pub fn consume_transfer_error() -> Option<String> {
+        with_activity(|env, act| call_optional_string(env, act, "consumeTransferError"))
+    }
+
+    pub fn consume_export_result() -> Option<String> {
+        with_activity(|env, act| call_optional_string(env, act, "consumeExportResult"))
     }
 
     pub struct BgAudioControl {
@@ -815,14 +968,23 @@ fn jni_get_display_metrics() -> (SafeInsets, f32, f32) {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(
+    test,
+    not(target_os = "android"),
+    any(feature = "provider-youtube", feature = "provider-spotify-live")
+))]
 thread_local! {
     static TEST_SECURE_STORE: std::cell::RefCell<HashMap<String, String>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+thread_local! {
     static TEST_LAST_OPENED_URL: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 fn save_secure_token(key: &str, token: &str) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -844,6 +1006,7 @@ fn save_secure_token(key: &str, token: &str) -> bool {
     }
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 fn load_secure_token(key: &str) -> Option<SecretString> {
     #[cfg(target_os = "android")]
     {
@@ -860,6 +1023,7 @@ fn load_secure_token(key: &str) -> Option<SecretString> {
     }
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 fn delete_secure_token(key: &str) {
     #[cfg(target_os = "android")]
     android_bridge::delete_secure_secret(key);
@@ -886,6 +1050,7 @@ pub fn open_external_url(url: &str) {
     let _ = url;
 }
 
+#[cfg(feature = "provider-youtube")]
 fn clear_provider_cookies() {
     #[cfg(target_os = "android")]
     android_bridge::clear_provider_cookies();
@@ -901,11 +1066,13 @@ fn scan_mediastore() {
     android_bridge::scan_mediastore();
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_prewarm_player() {
     #[cfg(target_os = "android")]
     android_bridge::yt_prewarm_player();
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_play_video(video_id: &str) {
     #[cfg(target_os = "android")]
     android_bridge::yt_play_video(video_id);
@@ -913,6 +1080,7 @@ fn yt_play_video(video_id: &str) {
     let _ = video_id;
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_set_playing(playing: bool) {
     #[cfg(target_os = "android")]
     android_bridge::yt_set_playing(playing);
@@ -920,6 +1088,7 @@ fn yt_set_playing(playing: bool) {
     let _ = playing;
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_seek_ms(pos_ms: u64) {
     #[cfg(target_os = "android")]
     android_bridge::yt_seek_ms(pos_ms);
@@ -927,11 +1096,13 @@ fn yt_seek_ms(pos_ms: u64) {
     let _ = pos_ms;
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_stop() {
     #[cfg(target_os = "android")]
     android_bridge::yt_stop();
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_player_state_json() -> Option<String> {
     #[cfg(target_os = "android")]
     {
@@ -943,6 +1114,7 @@ fn yt_player_state_json() -> Option<String> {
     }
 }
 
+#[cfg(feature = "provider-youtube")]
 fn yt_set_video_box(visible: bool, left: i32, top: i32, w: i32, h: i32) {
     #[cfg(target_os = "android")]
     android_bridge::yt_set_video_box(visible, left, top, w, h);
@@ -965,6 +1137,119 @@ fn poll_media_command() -> Option<String> {
     #[cfg(not(target_os = "android"))]
     {
         None
+    }
+}
+
+pub(crate) fn saf_open_import_picker() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::open_transfer_import_picker()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn saf_open_export_saver(
+    staged_path: &Path,
+    suggested_filename: &str,
+    mime_type: &str,
+) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let path_str = staged_path.to_string_lossy();
+        android_bridge::open_transfer_export_saver(&path_str, suggested_filename, mime_type)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (staged_path, suggested_filename, mime_type);
+        false
+    }
+}
+
+pub(crate) fn saf_consume_picked_import_path() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::consume_picked_import_path()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn saf_consume_transfer_error() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::consume_transfer_error()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn saf_consume_export_result() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::consume_export_result()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// Detects host hardware capabilities using `music-power` (with `/proc/meminfo` support on Android).
+fn detect_mobile_system_capabilities() -> SystemCapabilities {
+    #[cfg(target_os = "android")]
+    {
+        let base = SystemCapabilities::detect();
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some((total_mib, avail_mib)) = music_power::parse_proc_meminfo(&raw) {
+                return SystemCapabilities::new(
+                    total_mib,
+                    avail_mib,
+                    base.logical_cpu_cores,
+                    music_power::PowerSource::Battery,
+                );
+            }
+        }
+        SystemCapabilities::new(
+            base.total_ram_mib,
+            base.available_ram_mib,
+            base.logical_cpu_cores,
+            music_power::PowerSource::Battery,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        SystemCapabilities::detect()
+    }
+}
+
+/// Reads current process `VmRSS` / `VmHWM` from `/proc/self/status` and `MemAvailable` from
+/// `/proc/meminfo` on both Linux and Android (100% local, zero telemetry).
+fn read_mobile_process_memory_sample() -> ProcessMemorySample {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (rss_kib, hwm_kib) = std::fs::read_to_string("/proc/self/status")
+            .map(|raw| music_power::parse_proc_self_status(&raw))
+            .unwrap_or((0, 0));
+        let system_available_mib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|raw| music_power::parse_proc_meminfo(&raw))
+            .map(|(_, avail)| avail);
+        ProcessMemorySample {
+            rss_kib,
+            hwm_kib,
+            system_available_mib,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        ProcessMemorySample::read_current()
     }
 }
 
@@ -1157,11 +1442,19 @@ fn default_user_font_scale() -> f32 {
     1.0
 }
 
+fn deserialize_workspace_lossy<'de, D>(deserializer: D) -> Result<ActiveWorkspace, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(val).unwrap_or(ActiveWorkspace::LocalAndRadio))
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct MobilePrefs {
     #[serde(default)]
     layout: LayoutMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_workspace_lossy")]
     workspace: ActiveWorkspace,
     #[serde(default)]
     theme_mode: MobileThemeMode,
@@ -1173,6 +1466,10 @@ struct MobilePrefs {
     dismiss_welcome: bool,
     #[serde(default)]
     disclosure_seen: bool,
+    #[serde(default)]
+    performance_profile: PerformanceProfile,
+    #[serde(default)]
+    perf_hud_enabled: bool,
 }
 
 impl Default for MobilePrefs {
@@ -1185,6 +1482,8 @@ impl Default for MobilePrefs {
             reduced_motion: false,
             dismiss_welcome: false,
             disclosure_seen: false,
+            performance_profile: PerformanceProfile::Automatic,
+            perf_hud_enabled: false,
         }
     }
 }
@@ -1193,9 +1492,19 @@ fn load_prefs(data_dir: Option<&Path>) -> MobilePrefs {
     let Some(dir) = data_dir else {
         return MobilePrefs::default();
     };
-    // Purge legacy plaintext session files from v0.2.0 if present on upgrade
-    let _ = std::fs::remove_file(dir.join("ytm_session.json"));
-    let _ = std::fs::remove_file(dir.join("spotify_web_session.json"));
+    // Purge legacy v0.2.0 plaintext session files (`*_session.json`) if present on upgrade
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_session.json"))
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 
     let prefs_path = dir.join("mobile_prefs.json");
     let Ok(raw) = std::fs::read_to_string(&prefs_path) else {
@@ -1206,7 +1515,7 @@ fn load_prefs(data_dir: Option<&Path>) -> MobilePrefs {
     let parsed = match serde_json::from_str::<serde_json::Value>(&raw) {
         Ok(val) => {
             if let Some(obj) = val.as_object() {
-                had_legacy_secrets = LEGACY_SECRET_PREF_KEYS.iter().any(|k| obj.contains_key(*k));
+                had_legacy_secrets = obj.keys().any(|k| is_legacy_secret_pref_key(k));
             }
             serde_json::from_value::<MobilePrefs>(val).unwrap_or_default()
         }
@@ -1242,28 +1551,34 @@ fn save_prefs(data_dir: Option<&Path>, prefs: &MobilePrefs) {
 
 enum AsyncEvent {
     Snackbar(String),
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     SessionExpired {
         provider: ProviderId,
         message: String,
     },
+    #[cfg(feature = "provider-youtube")]
     YouTubeLibraryLoaded {
         playlists: Vec<Playlist>,
         covers: Vec<(String, String)>,
         tracks: Vec<Track>,
     },
+    #[cfg(feature = "provider-spotify-live")]
     SpotifyLibraryLoaded {
         playlists: Vec<Playlist>,
         covers: Vec<(String, String)>,
         tracks: Vec<Track>,
     },
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     PlaylistTracksLoaded {
         workspace: ActiveWorkspace,
         tracks: Vec<Track>,
     },
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     SearchResultsLoaded {
         workspace: ActiveWorkspace,
         tracks: Vec<Track>,
     },
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     OAuthTokenReady {
         provider: ProviderId,
         access_token: SecretString,
@@ -1281,6 +1596,7 @@ fn send_async_event(
     }
 }
 
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
 #[derive(Clone)]
 struct PendingOAuth {
     provider: ProviderId,
@@ -1293,6 +1609,7 @@ struct PendingOAuth {
 
 /// Computes the Google Android reverse-client-ID redirect URI (`com.googleusercontent.apps.<id>:/oauth2redirect`)
 /// for Google Android OAuth 2.0 PKCE clients, falling back to `MOBILE_OAUTH_REDIRECT_URI` for other IDs.
+#[cfg(feature = "provider-youtube")]
 pub fn google_android_redirect_uri(client_id: &str) -> String {
     let trimmed = client_id.trim();
     if let Some(prefix) = trimmed.strip_suffix(".apps.googleusercontent.com") {
@@ -1318,6 +1635,7 @@ struct MediaStoreRow {
     mime: String,
 }
 
+#[cfg(feature = "provider-youtube")]
 #[derive(serde::Deserialize)]
 struct YtPlayerStateFile {
     video_id: String,
@@ -1337,6 +1655,11 @@ pub struct MobileMusicApp {
     pub nav_tab: MobileNavTab,
     pub classic_sub_tab: ClassicSubTab,
     pub local_library_view: LocalLibraryView,
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
     pub cloud_library_view: CloudLibraryView,
     pub now_playing_tab: NowPlayingTab,
     pub open_local_album: Option<String>,
@@ -1345,19 +1668,38 @@ pub struct MobileMusicApp {
     pub settings_sheet_open: bool,
     pub privacy_sheet_open: bool,
     pub eq_sheet_open: bool,
+    pub transfer_sheet_open: bool,
+    pub offline_sheet_open: bool,
     pub now_playing_open: bool,
+    /// Strictly lazily initialized on first open (`None` at cold start -> 0 ms boot delta!).
+    pub transfer_ui: Option<Box<transfer_ui::MobileTransferState>>,
+    /// Strictly lazily initialized on first open (`None` at cold start -> 0 ms boot delta!).
+    pub offline_ui: Option<Box<offline_ui::MobileOfflineState>>,
+    /// Adaptive `music-power` profile (`Automatic` default; never auto-picks Extreme on battery).
+    pub performance_profile: PerformanceProfile,
+    pub system_capabilities: SystemCapabilities,
+    pub resource_budget: ResourceBudget,
+    pub memory_pressure: MemoryPressureMonitor,
+    /// Strictly local opt-in Perf HUD (`false` by default; 0 telemetry egress).
+    pub perf_hud: LocalPerfHud,
+    pub last_rss_mib: f64,
+    last_mem_eval_at: Option<Instant>,
     pub dismiss_welcome: bool,
     pub disclosure_seen: bool,
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub oauth_setup_highlight: bool,
+    #[cfg(feature = "provider-youtube")]
     pub youtube_client_id_input: String,
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     pub spotify_client_id_input: String,
     pub open_playlist_index: Option<usize>,
     pub active_playlist_tracks: Vec<Track>,
 
     pub search_query: String,
     pub local_search_results: Vec<Track>,
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub spotify_search_results: Vec<Track>,
+    #[cfg(feature = "provider-youtube")]
     pub youtube_search_results: Vec<Track>,
     cached_search_key: (ActiveWorkspace, String, usize, u64),
     cached_search_indices: Vec<usize>,
@@ -1367,11 +1709,17 @@ pub struct MobileMusicApp {
     pub local_tracks: Vec<Track>,
     pub(crate) local_albums_cache: Vec<LocalAlbumSummary>,
     local_albums_cache_key: (usize, u64),
+    #[cfg(feature = "provider-youtube")]
     pub youtube_state: ConnectionState,
+    #[cfg(feature = "provider-youtube")]
     pub yt_playlists: Vec<Playlist>,
+    #[cfg(feature = "provider-youtube")]
     pub yt_tracks: Vec<Track>,
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub spotify_state: ConnectionState,
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub spotify_playlists: Vec<Playlist>,
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub spotify_tracks: Vec<Track>,
     /// Playlist covers strictly partitioned by `(ProviderId, playlist_id)`.
     pub playlist_covers: HashMap<(ProviderId, String), String>,
@@ -1384,13 +1732,17 @@ pub struct MobileMusicApp {
     pub active_artwork_uri: Option<String>,
     pub active_external_url: Option<String>,
     pub active_track_id: Option<String>,
+    #[cfg(feature = "provider-youtube")]
     pub active_yt_video_id: Option<String>,
+    #[cfg(feature = "provider-youtube")]
     pub yt_playing: bool,
+    #[cfg(feature = "provider-youtube")]
     pub yt_pos_ms: u64,
+    #[cfg(feature = "provider-youtube")]
     pub yt_dur_ms: u64,
     pub liked_current: bool,
 
-    // Active single-provider queue (never mixes Spotify & YouTube!)
+    // Active single-provider queue (never mixes commercial providers!)
     pub queue_domain: PlaybackDomain,
     pub queue: Vec<Track>,
     pub queue_index: usize,
@@ -1412,13 +1764,17 @@ pub struct MobileMusicApp {
     applied_visuals_key: Option<(LayoutMode, MobileThemeMode, u32)>,
     repaint_ctx: Option<egui::Context>,
     fonts_installed: bool,
+    #[cfg(feature = "provider-youtube")]
     last_video_box: (bool, i32, i32, i32, i32),
     last_bridge_poll: Instant,
     mediastore_scan_pending: bool,
 
     // OS-Keystore-backed tokens kept strictly as SecretString in RAM only
+    #[cfg(feature = "provider-spotify-live")]
     spotify_token: Option<SecretString>,
+    #[cfg(feature = "provider-youtube")]
     youtube_token: Option<SecretString>,
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     consumed_oauth_states: HashSet<String>,
 
     audio_tx: mpsc::Sender<AudioCmd>,
@@ -1428,16 +1784,18 @@ pub struct MobileMusicApp {
     async_tx: mpsc::Sender<AsyncEvent>,
     async_rx: mpsc::Receiver<AsyncEvent>,
     data_dir: Option<PathBuf>,
-    _storage: Option<Storage>,
+    pub(crate) storage: Option<Storage>,
     local_provider: Arc<LocalProvider>,
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pending_oauth: Option<PendingOAuth>,
     mediastore_mtime: u64,
-    // Android foreground MediaPlaybackService state (Local / Radio / Self-Hosted ONLY; NEVER YouTube)
+    // Android foreground MediaPlaybackService state (Local / Radio / Self-Hosted ONLY)
     bg_service_active_intent: bool,
     last_bg_service_state: (bool, String, String, bool),
     bg_allowed_flag: Arc<AtomicBool>,
     bg_stop_requested: Arc<AtomicBool>,
     bg_repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    #[cfg(feature = "provider-youtube")]
     yt_prewarm_triggered: bool,
 }
 
@@ -1450,6 +1808,7 @@ impl Drop for MobileMusicApp {
         sync_media_background_service(false, "", "", false);
         #[cfg(target_os = "android")]
         android_bridge::clear_bg_audio_control();
+        #[cfg(feature = "provider-youtube")]
         yt_stop();
     }
 }
@@ -1486,12 +1845,11 @@ impl MobileMusicApp {
             .ok();
 
         let (safe_insets, _, system_font_scale) = jni_get_display_metrics();
-        let spotify_token = if SPOTIFY_LIVE_API_ENABLED {
-            load_secure_token(SECURE_KEY_SPOTIFY_TOKEN)
-        } else {
-            None
-        };
+        #[cfg(feature = "provider-spotify-live")]
+        let spotify_token = load_secure_token(SECURE_KEY_SPOTIFY_TOKEN);
+        #[cfg(feature = "provider-youtube")]
         let youtube_token = load_secure_token(SECURE_KEY_YOUTUBE_TOKEN);
+        #[cfg(feature = "provider-youtube")]
         let youtube_client_id_input = load_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID)
             .map(|s| s.expose_secret().trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1502,7 +1860,7 @@ impl MobileMusicApp {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+        #[cfg(feature = "provider-spotify-live")]
         let spotify_client_id_input = load_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID)
             .map(|s| s.expose_secret().trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1514,16 +1872,18 @@ impl MobileMusicApp {
             })
             .unwrap_or_default();
 
-        let spotify_state = if !SPOTIFY_LIVE_API_ENABLED {
-            ConnectionState::Unavailable(
-                "Spotify-Live-API wartet auf Freigabe (Policy III.5). In Multi-Service-Builds öffnet der Button Spotify direkt im Browser."
-                    .to_string(),
-            )
-        } else if spotify_token.is_some() {
+        #[cfg(feature = "provider-spotify-live")]
+        let spotify_state = if spotify_token.is_some() {
             ConnectionState::Connected
         } else {
             ConnectionState::Disconnected
         };
+        #[cfg(all(feature = "provider-spotify-gated", not(feature = "provider-spotify-live")))]
+        let spotify_state = ConnectionState::Unavailable(
+            "Spotify-Live-API wartet auf Freigabe (Policy III.5). In Multi-Service-Builds öffnet der Button Spotify direkt im Browser."
+                .to_string(),
+        );
+        #[cfg(feature = "provider-youtube")]
         let youtube_state = if youtube_token.is_some() {
             ConnectionState::Connected
         } else {
@@ -1534,6 +1894,20 @@ impl MobileMusicApp {
         let bg_allowed_flag = Arc::new(AtomicBool::new(true));
         let bg_stop_requested = Arc::new(AtomicBool::new(false));
         let bg_repaint_ctx = Arc::new(Mutex::new(None));
+
+        let system_capabilities = detect_mobile_system_capabilities();
+        let resource_budget = ResourceBudget::compute_with_accessibility(
+            prefs.performance_profile,
+            &system_capabilities,
+            prefs.reduced_motion,
+        );
+        let memory_pressure =
+            MemoryPressureMonitor::new(resource_budget.clone(), &system_capabilities);
+        let mut perf_hud = LocalPerfHud::new();
+        if prefs.perf_hud_enabled {
+            perf_hud.set_enabled(true);
+        }
+        let playback_tick_ms = resource_budget.render_cadence.progress_tick_ms();
 
         #[cfg(target_os = "android")]
         android_bridge::register_bg_audio_control(android_bridge::BgAudioControl {
@@ -1555,6 +1929,11 @@ impl MobileMusicApp {
             nav_tab: MobileNavTab::Home,
             classic_sub_tab: ClassicSubTab::Tracks,
             local_library_view: LocalLibraryView::Tracks,
+            #[cfg(any(
+                feature = "provider-youtube",
+                feature = "provider-spotify-gated",
+                feature = "provider-spotify-live"
+            ))]
             cloud_library_view: CloudLibraryView::Playlists,
             now_playing_tab: NowPlayingTab::Player,
             open_local_album: None,
@@ -1562,18 +1941,33 @@ impl MobileMusicApp {
             settings_sheet_open: false,
             privacy_sheet_open: false,
             eq_sheet_open: false,
+            transfer_sheet_open: false,
+            offline_sheet_open: false,
             now_playing_open: false,
+            transfer_ui: None,
+            offline_ui: None,
+            performance_profile: prefs.performance_profile,
+            system_capabilities,
+            resource_budget,
+            memory_pressure,
+            perf_hud,
+            last_rss_mib: 0.0,
+            last_mem_eval_at: None,
             dismiss_welcome: prefs.dismiss_welcome,
             disclosure_seen: prefs.disclosure_seen,
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
             oauth_setup_highlight: false,
+            #[cfg(feature = "provider-youtube")]
             youtube_client_id_input,
-            #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+            #[cfg(feature = "provider-spotify-live")]
             spotify_client_id_input,
             open_playlist_index: None,
             active_playlist_tracks: Vec::new(),
             search_query: String::new(),
             local_search_results: Vec::new(),
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             spotify_search_results: Vec::new(),
+            #[cfg(feature = "provider-youtube")]
             youtube_search_results: Vec::new(),
             cached_search_key: (ActiveWorkspace::LocalAndRadio, String::new(), 0, 0),
             cached_search_indices: Vec::new(),
@@ -1581,11 +1975,17 @@ impl MobileMusicApp {
             local_tracks: Vec::new(),
             local_albums_cache: Vec::new(),
             local_albums_cache_key: (0, 0),
+            #[cfg(feature = "provider-youtube")]
             youtube_state,
+            #[cfg(feature = "provider-youtube")]
             yt_playlists: Vec::new(),
+            #[cfg(feature = "provider-youtube")]
             yt_tracks: Vec::new(),
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             spotify_state,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             spotify_playlists: Vec::new(),
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             spotify_tracks: Vec::new(),
             playlist_covers: HashMap::new(),
             stations: default_radio_stations(),
@@ -1595,9 +1995,13 @@ impl MobileMusicApp {
             active_artwork_uri: None,
             active_external_url: None,
             active_track_id: None,
+            #[cfg(feature = "provider-youtube")]
             active_yt_video_id: None,
+            #[cfg(feature = "provider-youtube")]
             yt_playing: false,
+            #[cfg(feature = "provider-youtube")]
             yt_pos_ms: 0,
+            #[cfg(feature = "provider-youtube")]
             yt_dur_ms: 0,
             liked_current: false,
             queue_domain: PlaybackDomain::Local,
@@ -1613,17 +2017,21 @@ impl MobileMusicApp {
             loading_busy: false,
             snackbar: None,
             safe_insets: safe_insets.sanitized(),
-            repaint_policy: RepaintPolicy::new(),
+            repaint_policy: RepaintPolicy::with_intervals(playback_tick_ms, 0),
             last_repaint_decision: RepaintDecision::Wait,
             started_at: Instant::now(),
             applied_visuals_key: None,
             repaint_ctx: None,
             fonts_installed: false,
+            #[cfg(feature = "provider-youtube")]
             last_video_box: (false, 0, 0, 0, 0),
             last_bridge_poll: Instant::now() - Duration::from_secs(5),
             mediastore_scan_pending: false,
+            #[cfg(feature = "provider-spotify-live")]
             spotify_token,
+            #[cfg(feature = "provider-youtube")]
             youtube_token,
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
             consumed_oauth_states: HashSet::new(),
             audio_tx,
             telemetry,
@@ -1632,8 +2040,9 @@ impl MobileMusicApp {
             async_tx,
             async_rx,
             data_dir,
-            _storage: storage,
+            storage,
             local_provider,
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
             pending_oauth: None,
             mediastore_mtime: 0,
             bg_service_active_intent: false,
@@ -1641,18 +2050,27 @@ impl MobileMusicApp {
             bg_allowed_flag,
             bg_stop_requested,
             bg_repaint_ctx,
+            #[cfg(feature = "provider-youtube")]
             yt_prewarm_triggered: false,
         };
 
         app.poll_java_bridge_files();
-        if SPOTIFY_LIVE_API_ENABLED && app.spotify_token.is_some() {
+        app.restore_persisted_local_tracks();
+        if app.perf_hud.is_enabled() {
+            app.sample_memory_pressure_now();
+        }
+        #[cfg(feature = "provider-spotify-live")]
+        if app.spotify_token.is_some() {
             app.sync_spotify_library();
         }
-        if app.youtube_token.is_some() {
-            app.sync_youtube_library();
-        }
-        if app.workspace == ActiveWorkspace::YouTube || app.youtube_token.is_some() {
-            app.maybe_prewarm_youtube_player();
+        #[cfg(feature = "provider-youtube")]
+        {
+            if app.youtube_token.is_some() {
+                app.sync_youtube_library();
+            }
+            if app.workspace == ActiveWorkspace::YouTube || app.youtube_token.is_some() {
+                app.maybe_prewarm_youtube_player();
+            }
         }
         app
     }
@@ -1673,8 +2091,209 @@ impl MobileMusicApp {
                 reduced_motion: self.reduced_motion,
                 dismiss_welcome: self.dismiss_welcome,
                 disclosure_seen: self.disclosure_seen,
+                performance_profile: self.performance_profile,
+                perf_hud_enabled: self.perf_hud.is_enabled(),
             },
         );
+    }
+
+    pub fn effective_data_dir(&self) -> PathBuf {
+        self.data_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("zerolog-mobile-data"))
+    }
+
+    /// Lazily allocates `MobileTransferState` ONLY when the user opens Import / Export (0 ms boot delta!).
+    pub fn ensure_transfer_ui(&mut self) -> &mut transfer_ui::MobileTransferState {
+        let dir = self.effective_data_dir();
+        self.transfer_ui
+            .get_or_insert_with(|| Box::new(transfer_ui::MobileTransferState::new(&dir)))
+    }
+
+    /// Lazily allocates `MobileOfflineState` ONLY when the user opens Downloads (0 ms boot delta!).
+    pub fn ensure_offline_ui(&mut self) -> &mut offline_ui::MobileOfflineState {
+        let dir = self.effective_data_dir();
+        let profile = self.performance_profile;
+        self.offline_ui
+            .get_or_insert_with(|| Box::new(offline_ui::MobileOfflineState::new(&dir, profile)))
+    }
+
+    pub fn set_performance_profile(&mut self, profile: PerformanceProfile) {
+        if self.performance_profile != profile {
+            self.performance_profile = profile;
+            self.recompute_power_budget();
+            self.persist_prefs();
+        }
+    }
+
+    fn recompute_power_budget(&mut self) {
+        self.resource_budget = ResourceBudget::compute_with_accessibility(
+            self.performance_profile,
+            &self.system_capabilities,
+            self.reduced_motion,
+        );
+        self.memory_pressure
+            .update_budget(self.resource_budget.clone(), &self.system_capabilities);
+        // Static idle always remains 0-wakeup (`RepaintDecision::Wait` / 0 Hz)!
+        self.repaint_policy = RepaintPolicy::with_intervals(
+            self.resource_budget.render_cadence.progress_tick_ms(),
+            0,
+        );
+        if let Some(off) = self.offline_ui.as_mut() {
+            off.sync_power_profile(self.performance_profile, self.system_capabilities.clone());
+        }
+    }
+
+    pub fn set_perf_hud_enabled(&mut self, enabled: bool) {
+        if self.perf_hud.is_enabled() != enabled {
+            self.perf_hud.set_enabled(enabled);
+            if enabled {
+                self.sample_memory_pressure_now();
+            }
+            self.persist_prefs();
+        }
+    }
+
+    pub fn effective_reduced_motion(&self) -> bool {
+        self.reduced_motion || !self.resource_budget.animations_allowed
+    }
+
+    pub fn perf_hud_snapshot(&self) -> LocalPerfHudSnapshot {
+        self.perf_hud.snapshot(
+            self.last_rss_mib,
+            self.resource_budget.effective_profile,
+            self.memory_pressure.current_level(),
+        )
+    }
+
+    pub fn sample_memory_pressure_now(&mut self) {
+        let sample = read_mobile_process_memory_sample();
+        let plan = self.memory_pressure.evaluate(sample);
+        self.last_rss_mib = plan.sample.rss_mib();
+        self.last_mem_eval_at = Some(Instant::now());
+
+        if plan.level >= MemoryPressureLevel::Elevated {
+            for action in &plan.actions {
+                if let EvictionAction::EvictArtworkGpuLru { target_cap_mib } = action {
+                    let cap_bytes = (*target_cap_mib as usize).saturating_mul(1024 * 1024);
+                    if self.artwork.current_bytes() > cap_bytes {
+                        self.artwork.clear_all();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn restore_persisted_local_tracks(&mut self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let Ok(persisted) =
+            storage.list_tracks(ProviderId::Local, &AccountId::local_default(), 0, 50_000)
+        else {
+            return;
+        };
+        if persisted.is_empty() {
+            return;
+        }
+        let mut existing_ids: HashSet<String> = self
+            .local_tracks
+            .iter()
+            .map(|t| t.id.opaque_id.clone())
+            .collect();
+        let mut added = false;
+        for track in persisted {
+            if existing_ids.insert(track.id.opaque_id.clone()) {
+                self.local_tracks.push(track);
+                added = true;
+            }
+        }
+        if added {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+    }
+
+    /// Applies imported local tracks cleanly into `self.local_tracks` and persists via `self.storage`.
+    pub fn apply_imported_local_tracks(
+        &mut self,
+        incoming: Vec<Track>,
+        replace: bool,
+        deduplicate: bool,
+    ) -> (usize, usize) {
+        let mut combined = if replace {
+            Vec::with_capacity(incoming.len())
+        } else {
+            self.local_tracks.clone()
+        };
+
+        let mut seen: HashSet<(String, String)> = if deduplicate {
+            combined
+                .iter()
+                .map(|t| (t.title.to_lowercase(), t.artist.to_lowercase()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut to_persist = Vec::with_capacity(incoming.len());
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+
+        for mut track in incoming {
+            track.id.provider = ProviderId::Local;
+            track.id.account_scope = AccountId::local_default();
+            if deduplicate {
+                let key = (track.title.to_lowercase(), track.artist.to_lowercase());
+                if !seen.insert(key) {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            to_persist.push(track.clone());
+            combined.push(track);
+            applied += 1;
+        }
+
+        if let Some(storage) = &self.storage {
+            if replace {
+                let _ = storage.purge_provider_account(ProviderId::Local, &AccountId::local_default());
+            }
+            for chunk in to_persist.chunks(2_000) {
+                let _ = storage.upsert_tracks(chunk);
+            }
+        }
+
+        self.local_tracks = combined;
+        self.catalog_version = self.catalog_version.saturating_add(1);
+        (applied, skipped)
+    }
+
+    fn poll_saf_transfer_results(&mut self) {
+        let should_poll = self.transfer_sheet_open
+            || self.transfer_ui.as_ref().is_some_and(|t| t.is_saf_pending());
+        if !should_poll {
+            return;
+        }
+        if let Some(path) = saf_consume_picked_import_path() {
+            let catalog = self.local_tracks.clone();
+            self.ensure_transfer_ui()
+                .handle_saf_import_picked(&path, &catalog);
+            self.notify("Datei über Android SAF geladen.");
+        }
+        if let Some(export_res) = saf_consume_export_result() {
+            self.ensure_transfer_ui()
+                .handle_saf_export_result(&export_res);
+            if let Some(name) = export_res.strip_prefix("OK:") {
+                self.notify(format!("Export gespeichert: {}", name.trim()));
+            }
+        }
+        if let Some(err) = saf_consume_transfer_error() {
+            self.ensure_transfer_ui().handle_saf_transfer_error(&err);
+            if err != "CANCELLED" {
+                self.notify(err);
+            }
+        }
     }
 
     pub fn set_theme_mode(&mut self, mode: MobileThemeMode) {
@@ -1695,6 +2314,7 @@ impl MobileMusicApp {
     pub fn set_reduced_motion(&mut self, enabled: bool) {
         if self.reduced_motion != enabled {
             self.reduced_motion = enabled;
+            self.recompute_power_budget();
             self.persist_prefs();
         }
     }
@@ -1709,27 +2329,53 @@ impl MobileMusicApp {
     }
 
     pub fn should_show_welcome(&self) -> bool {
-        !self.dismiss_welcome
-            && self.youtube_token.is_none()
-            && self.spotify_token.is_none()
-            && self.local_tracks.is_empty()
+        #[cfg(feature = "provider-youtube")]
+        let has_yt = self.youtube_token.is_some();
+        #[cfg(not(feature = "provider-youtube"))]
+        let has_yt = false;
+
+        #[cfg(feature = "provider-spotify-live")]
+        let has_sp = self.spotify_token.is_some();
+        #[cfg(not(feature = "provider-spotify-live"))]
+        let has_sp = false;
+
+        !self.dismiss_welcome && !has_yt && !has_sp && self.local_tracks.is_empty()
     }
 
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub fn is_spotify_connected(&self) -> bool {
-        SPOTIFY_LIVE_API_ENABLED && self.spotify_token.is_some()
+        #[cfg(feature = "provider-spotify-live")]
+        {
+            SPOTIFY_LIVE_API_ENABLED && self.spotify_token.is_some()
+        }
+        #[cfg(not(feature = "provider-spotify-live"))]
+        {
+            false
+        }
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn is_youtube_connected(&self) -> bool {
         self.youtube_token.is_some()
     }
 
     pub fn has_any_cloud_account(&self) -> bool {
-        self.is_spotify_connected() || self.is_youtube_connected()
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+        if self.is_spotify_connected() {
+            return true;
+        }
+        #[cfg(feature = "provider-youtube")]
+        if self.is_youtube_connected() {
+            return true;
+        }
+        false
     }
 
     pub fn avatar_initial(&self) -> &'static str {
         match self.workspace {
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => "S",
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => "Y",
             ActiveWorkspace::LocalAndRadio => "Z",
         }
@@ -1749,6 +2395,7 @@ impl MobileMusicApp {
             self.search_query.clear();
             self.cached_search_indices.clear();
             self.persist_prefs();
+            #[cfg(feature = "provider-youtube")]
             if ws == ActiveWorkspace::YouTube {
                 self.maybe_prewarm_youtube_player();
             }
@@ -1757,6 +2404,7 @@ impl MobileMusicApp {
 
     /// Lazily prewarms the official YouTube IFrame shell ONLY when the user enters the YouTube tab.
     /// Zero cold-start overhead on local startup; strictly silent (`autoplay:0`, hidden host).
+    #[cfg(feature = "provider-youtube")]
     pub fn maybe_prewarm_youtube_player(&mut self) {
         if !self.yt_prewarm_triggered {
             self.yt_prewarm_triggered = true;
@@ -1877,7 +2525,9 @@ impl MobileMusicApp {
     pub fn active_domain_provider(&self) -> ProviderId {
         match self.active_domain {
             PlaybackDomain::Local => ProviderId::Local,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             PlaybackDomain::Spotify => ProviderId::Spotify,
+            #[cfg(feature = "provider-youtube")]
             PlaybackDomain::YouTube => ProviderId::YouTubeMusic,
         }
     }
@@ -1906,6 +2556,7 @@ impl MobileMusicApp {
     }
 
     pub fn playback_progress(&self) -> (bool, u64, u64) {
+        #[cfg(feature = "provider-youtube")]
         if self.active_domain == PlaybackDomain::YouTube {
             return (self.yt_playing, self.yt_pos_ms, self.yt_dur_ms);
         }
@@ -1913,6 +2564,7 @@ impl MobileMusicApp {
         (t.playing, t.position_ms, t.duration_ms)
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn sync_yt_video_surface(&mut self, visible: bool, rect_dp: Rect, ppp: f32) {
         let box_px = if visible && rect_dp.width() >= 220.0 && rect_dp.height() >= 220.0 {
             (
@@ -1939,6 +2591,7 @@ impl MobileMusicApp {
     // (NEVER persisted to `mobile_prefs.json`!)
     // ========================================================================
 
+    #[cfg(feature = "provider-youtube")]
     pub fn effective_youtube_client_id(&self) -> Option<String> {
         let typed = self.youtube_client_id_input.trim();
         if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -1950,6 +2603,7 @@ impl MobileMusicApp {
             .map(str::to_string)
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn save_youtube_client_id(&mut self) -> bool {
         let trimmed = self.youtube_client_id_input.trim().to_string();
         self.youtube_client_id_input = trimmed.clone();
@@ -1973,13 +2627,14 @@ impl MobileMusicApp {
         true
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn clear_youtube_client_id(&mut self) {
         self.youtube_client_id_input.clear();
         delete_secure_token(SECURE_KEY_YOUTUBE_CLIENT_ID);
         self.notify("YouTube OAuth Client ID aus dem Android Keystore entfernt.");
     }
 
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     pub fn effective_spotify_client_id(&self) -> Option<String> {
         let typed = self.spotify_client_id_input.trim();
         if !typed.is_empty() && !typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -1991,7 +2646,7 @@ impl MobileMusicApp {
             .map(str::to_string)
     }
 
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     pub fn save_spotify_client_id(&mut self) -> bool {
         let trimmed = self.spotify_client_id_input.trim().to_string();
         self.spotify_client_id_input = trimmed.clone();
@@ -2015,7 +2670,7 @@ impl MobileMusicApp {
         true
     }
 
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     pub fn clear_spotify_client_id(&mut self) {
         self.spotify_client_id_input.clear();
         delete_secure_token(SECURE_KEY_SPOTIFY_CLIENT_ID);
@@ -2026,6 +2681,7 @@ impl MobileMusicApp {
     // 1-Click Official System-Browser OAuth 2.0 PKCE + Truthful Service Handoff
     // ========================================================================
 
+    #[cfg(feature = "provider-youtube")]
     pub fn start_youtube_one_click_login(&mut self) {
         self.dismiss_welcome = true;
         self.disclosure_seen = true;
@@ -2074,6 +2730,7 @@ impl MobileMusicApp {
         ));
     }
 
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub fn start_spotify_one_click_login(&mut self) {
         self.dismiss_welcome = true;
         self.disclosure_seen = true;
@@ -2081,7 +2738,7 @@ impl MobileMusicApp {
         self.workspace = ActiveWorkspace::Spotify;
         self.persist_prefs();
 
-        #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+        #[cfg(feature = "provider-spotify-live")]
         {
             if let Some(cid) = self.effective_spotify_client_id() {
                 let pkce = PkceChallenge::generate();
@@ -2111,7 +2768,7 @@ impl MobileMusicApp {
                 }
             }
 
-            // Live Spotify API is enabled (`spotify-standalone` / `spotify-approved-combined`),
+            // Live Spotify API is enabled (`provider-spotify-live`),
             // but no Client ID is set yet: open Settings on the OAuth Client ID input!
             self.settings_sheet_open = true;
             self.oauth_setup_highlight = true;
@@ -2123,9 +2780,9 @@ impl MobileMusicApp {
             ));
         }
 
-        // Default multi-service builds (`!SPOTIFY_LIVE_API_ENABLED`):
+        // Default multi-service builds (`provider-spotify-gated` without `provider-spotify-live`):
         // preserve truthful Policy III.5 Approval Pending status + official Spotify handoff.
-        #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+        #[cfg(not(feature = "provider-spotify-live"))]
         {
             self.spotify_state = ConnectionState::Unavailable(
                 "Spotify-API-Freigabe ausstehend (Policy III.5) — offizieller Spotify-Dienst im Browser geöffnet."
@@ -2136,8 +2793,14 @@ impl MobileMusicApp {
         }
     }
 
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
     fn clear_provider_session_state(&mut self, provider: ProviderId, next_state: ConnectionState) {
         match provider {
+            #[cfg(feature = "provider-youtube")]
             ProviderId::YouTubeMusic => {
                 self.youtube_token = None;
                 self.youtube_state = next_state;
@@ -2171,8 +2834,12 @@ impl MobileMusicApp {
                 self.yt_prewarm_triggered = false;
                 self.catalog_version = self.catalog_version.saturating_add(1);
             }
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ProviderId::Spotify => {
-                self.spotify_token = None;
+                #[cfg(feature = "provider-spotify-live")]
+                {
+                    self.spotify_token = None;
+                }
                 self.spotify_state = next_state;
                 self.spotify_playlists.clear();
                 self.spotify_tracks.clear();
@@ -2194,6 +2861,7 @@ impl MobileMusicApp {
                     self.queue.clear();
                     self.queue_index = 0;
                 }
+                #[cfg(feature = "provider-spotify-live")]
                 delete_secure_token(SECURE_KEY_SPOTIFY_TOKEN);
                 self.catalog_version = self.catalog_version.saturating_add(1);
             }
@@ -2201,11 +2869,13 @@ impl MobileMusicApp {
         }
     }
 
+    #[cfg(feature = "provider-youtube")]
     pub fn disconnect_youtube(&mut self) {
         self.clear_provider_session_state(ProviderId::YouTubeMusic, ConnectionState::Disconnected);
         self.notify("YouTube getrennt & lokale Sitzungsdaten gelöscht.");
     }
 
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub fn disconnect_spotify(&mut self) {
         let next_state = if SPOTIFY_LIVE_API_ENABLED {
             ConnectionState::Disconnected
@@ -2218,6 +2888,7 @@ impl MobileMusicApp {
         self.notify("Spotify getrennt & lokale Sitzungsdaten gelöscht.");
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub fn handle_session_expired(&mut self, provider: ProviderId, message: String) {
         self.clear_provider_session_state(provider, ConnectionState::Expired);
         self.notify(message);
@@ -2250,6 +2921,7 @@ impl MobileMusicApp {
     // Official Per-Provider Data Sync (Strict Namespace Separation + HTTP 401 Handling)
     // ========================================================================
 
+    #[cfg(feature = "provider-youtube")]
     pub fn sync_youtube_library(&mut self) {
         let Some(tok) = self
             .youtube_token
@@ -2311,52 +2983,56 @@ impl MobileMusicApp {
         });
     }
 
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     pub fn sync_spotify_library(&mut self) {
-        if !SPOTIFY_LIVE_API_ENABLED {
+        #[cfg(not(feature = "provider-spotify-live"))]
+        {
             self.notify("Spotify-Sync in Multi-Service-Builds deaktiviert (Policy III.5).");
-            return;
         }
-        let Some(tok) = self
-            .spotify_token
-            .as_ref()
-            .map(|s| s.expose_secret().to_string())
-        else {
-            return;
-        };
-        let Some(rt) = &self.rt else {
-            return;
-        };
-        self.loading_busy = true;
-        let tx = self.async_tx.clone();
-        let repaint_ctx = self.repaint_ctx.clone();
-        rt.spawn(async move {
-            match connectors::fetch_spotify_library(&tok).await {
-                Ok((playlists, covers, tracks)) => {
-                    send_async_event(
-                        &tx,
-                        &repaint_ctx,
-                        AsyncEvent::SpotifyLibraryLoaded {
-                            playlists,
-                            covers,
-                            tracks,
-                        },
-                    );
+        #[cfg(feature = "provider-spotify-live")]
+        {
+            let Some(tok) = self
+                .spotify_token
+                .as_ref()
+                .map(|s| s.expose_secret().to_string())
+            else {
+                return;
+            };
+            let Some(rt) = &self.rt else {
+                return;
+            };
+            self.loading_busy = true;
+            let tx = self.async_tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+            rt.spawn(async move {
+                match connectors::fetch_spotify_library(&tok).await {
+                    Ok((playlists, covers, tracks)) => {
+                        send_async_event(
+                            &tx,
+                            &repaint_ctx,
+                            AsyncEvent::SpotifyLibraryLoaded {
+                                playlists,
+                                covers,
+                                tracks,
+                            },
+                        );
+                    }
+                    Err(ConnectorError::Unauthorized(msg)) => {
+                        send_async_event(
+                            &tx,
+                            &repaint_ctx,
+                            AsyncEvent::SessionExpired {
+                                provider: ProviderId::Spotify,
+                                message: msg,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        send_async_event(&tx, &repaint_ctx, AsyncEvent::Snackbar(e.to_string()));
+                    }
                 }
-                Err(ConnectorError::Unauthorized(msg)) => {
-                    send_async_event(
-                        &tx,
-                        &repaint_ctx,
-                        AsyncEvent::SessionExpired {
-                            provider: ProviderId::Spotify,
-                            message: msg,
-                        },
-                    );
-                }
-                Err(e) => {
-                    send_async_event(&tx, &repaint_ctx, AsyncEvent::Snackbar(e.to_string()));
-                }
-            }
-        });
+            });
+        }
     }
 
     /// Strictly searches ONLY the currently active workspace (zero side-by-side competing catalogues).
@@ -2371,56 +3047,62 @@ impl MobileMusicApp {
             ActiveWorkspace::LocalAndRadio => {
                 self.ensure_search_cache();
             }
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => {
-                if !SPOTIFY_LIVE_API_ENABLED {
+                #[cfg(not(feature = "provider-spotify-live"))]
+                {
+                    let _ = q;
                     self.notify("Spotify-Suche wartet auf Freigabe (Policy III.5).");
-                    return;
                 }
-                let Some(tok) = self
-                    .spotify_token
-                    .as_ref()
-                    .map(|s| s.expose_secret().to_string())
-                else {
-                    self.notify("Bitte zuerst mit Spotify anmelden.");
-                    return;
-                };
-                if let Some(rt) = &self.rt {
-                    self.loading_busy = true;
-                    let tx = self.async_tx.clone();
-                    let repaint_ctx = self.repaint_ctx.clone();
-                    rt.spawn(async move {
-                        match connectors::fetch_spotify_search(&tok, &q).await {
-                            Ok(tracks) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::SearchResultsLoaded {
-                                        workspace: ActiveWorkspace::Spotify,
-                                        tracks,
-                                    },
-                                );
+                #[cfg(feature = "provider-spotify-live")]
+                {
+                    let Some(tok) = self
+                        .spotify_token
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_string())
+                    else {
+                        self.notify("Bitte zuerst mit Spotify anmelden.");
+                        return;
+                    };
+                    if let Some(rt) = &self.rt {
+                        self.loading_busy = true;
+                        let tx = self.async_tx.clone();
+                        let repaint_ctx = self.repaint_ctx.clone();
+                        rt.spawn(async move {
+                            match connectors::fetch_spotify_search(&tok, &q).await {
+                                Ok(tracks) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::SearchResultsLoaded {
+                                            workspace: ActiveWorkspace::Spotify,
+                                            tracks,
+                                        },
+                                    );
+                                }
+                                Err(ConnectorError::Unauthorized(msg)) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::SessionExpired {
+                                            provider: ProviderId::Spotify,
+                                            message: msg,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::Snackbar(e.to_string()),
+                                    );
+                                }
                             }
-                            Err(ConnectorError::Unauthorized(msg)) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::SessionExpired {
-                                        provider: ProviderId::Spotify,
-                                        message: msg,
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::Snackbar(e.to_string()),
-                                );
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             }
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => {
                 let Some(tok) = self
                     .youtube_token
@@ -2473,7 +3155,9 @@ impl MobileMusicApp {
     fn active_search_results_mut(&mut self) -> &mut Vec<Track> {
         match self.workspace {
             ActiveWorkspace::LocalAndRadio => &mut self.local_search_results,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => &mut self.spotify_search_results,
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => &mut self.youtube_search_results,
         }
     }
@@ -2485,7 +3169,9 @@ impl MobileMusicApp {
     pub fn workspace_playlists(&self) -> &[Playlist] {
         match self.workspace {
             ActiveWorkspace::LocalAndRadio => &[],
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => &self.spotify_playlists,
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => &self.yt_playlists,
         }
     }
@@ -2493,7 +3179,9 @@ impl MobileMusicApp {
     pub fn workspace_tracks(&self) -> &[Track] {
         match self.workspace {
             ActiveWorkspace::LocalAndRadio => &self.local_tracks,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => &self.spotify_tracks,
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => &self.yt_tracks,
         }
     }
@@ -2501,7 +3189,9 @@ impl MobileMusicApp {
     pub fn active_remote_search_results(&self) -> &[Track] {
         match self.workspace {
             ActiveWorkspace::LocalAndRadio => &self.local_search_results,
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             ActiveWorkspace::Spotify => &self.spotify_search_results,
+            #[cfg(feature = "provider-youtube")]
             ActiveWorkspace::YouTube => &self.youtube_search_results,
         }
     }
@@ -2608,7 +3298,9 @@ impl MobileMusicApp {
         if !tracks.is_empty() {
             let liked_lbl = match self.workspace {
                 ActiveWorkspace::LocalAndRadio => "Alle lokalen Titel",
+                #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
                 ActiveWorkspace::Spotify => "Spotify Favoriten",
+                #[cfg(feature = "provider-youtube")]
                 ActiveWorkspace::YouTube => "YouTube Favoriten",
             };
             seen_titles.insert(liked_lbl.to_ascii_lowercase());
@@ -2687,97 +3379,103 @@ impl MobileMusicApp {
         self.open_playlist_index = Some(idx);
         self.active_playlist_tracks = cached_tracks;
 
-        let Some(rt) = &self.rt else {
-            return;
-        };
-        let tx = self.async_tx.clone();
-        let repaint_ctx = self.repaint_ctx.clone();
+        #[cfg(not(any(feature = "provider-youtube", feature = "provider-spotify-live")))]
+        let _ = pl_id;
 
-        match self.workspace {
-            ActiveWorkspace::YouTube => {
-                if let Some(tok) = self
-                    .youtube_token
-                    .as_ref()
-                    .map(|s| s.expose_secret().to_string())
-                {
-                    self.loading_busy = true;
-                    rt.spawn(async move {
-                        match connectors::fetch_youtube_api_playlist_tracks(&pl_id, &tok).await {
-                            Ok(tracks) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::PlaylistTracksLoaded {
-                                        workspace: ActiveWorkspace::YouTube,
-                                        tracks,
-                                    },
-                                );
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        {
+            let Some(rt) = &self.rt else {
+                return;
+            };
+            let tx = self.async_tx.clone();
+            let repaint_ctx = self.repaint_ctx.clone();
+
+            match self.workspace {
+                #[cfg(feature = "provider-youtube")]
+                ActiveWorkspace::YouTube => {
+                    if let Some(tok) = self
+                        .youtube_token
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_string())
+                    {
+                        self.loading_busy = true;
+                        rt.spawn(async move {
+                            match connectors::fetch_youtube_api_playlist_tracks(&pl_id, &tok).await
+                            {
+                                Ok(tracks) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::PlaylistTracksLoaded {
+                                            workspace: ActiveWorkspace::YouTube,
+                                            tracks,
+                                        },
+                                    );
+                                }
+                                Err(ConnectorError::Unauthorized(msg)) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::SessionExpired {
+                                            provider: ProviderId::YouTubeMusic,
+                                            message: msg,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::Snackbar(e.to_string()),
+                                    );
+                                }
                             }
-                            Err(ConnectorError::Unauthorized(msg)) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::SessionExpired {
-                                        provider: ProviderId::YouTubeMusic,
-                                        message: msg,
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::Snackbar(e.to_string()),
-                                );
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
+                #[cfg(feature = "provider-spotify-live")]
+                ActiveWorkspace::Spotify => {
+                    if let Some(tok) = self
+                        .spotify_token
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_string())
+                    {
+                        self.loading_busy = true;
+                        rt.spawn(async move {
+                            match connectors::fetch_spotify_playlist_tracks(&tok, &pl_id).await {
+                                Ok(tracks) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::PlaylistTracksLoaded {
+                                            workspace: ActiveWorkspace::Spotify,
+                                            tracks,
+                                        },
+                                    );
+                                }
+                                Err(ConnectorError::Unauthorized(msg)) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::SessionExpired {
+                                            provider: ProviderId::Spotify,
+                                            message: msg,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::Snackbar(e.to_string()),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {}
             }
-            ActiveWorkspace::Spotify => {
-                if !SPOTIFY_LIVE_API_ENABLED {
-                    return;
-                }
-                if let Some(tok) = self
-                    .spotify_token
-                    .as_ref()
-                    .map(|s| s.expose_secret().to_string())
-                {
-                    self.loading_busy = true;
-                    rt.spawn(async move {
-                        match connectors::fetch_spotify_playlist_tracks(&tok, &pl_id).await {
-                            Ok(tracks) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::PlaylistTracksLoaded {
-                                        workspace: ActiveWorkspace::Spotify,
-                                        tracks,
-                                    },
-                                );
-                            }
-                            Err(ConnectorError::Unauthorized(msg)) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::SessionExpired {
-                                        provider: ProviderId::Spotify,
-                                        message: msg,
-                                    },
-                                );
-                            }
-                            Err(e) => {
-                                send_async_event(
-                                    &tx,
-                                    &repaint_ctx,
-                                    AsyncEvent::Snackbar(e.to_string()),
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-            ActiveWorkspace::LocalAndRadio => {}
         }
     }
 
@@ -2904,6 +3602,7 @@ impl MobileMusicApp {
         self.active_track_id = Some(track.id.opaque_id.clone());
 
         match domain {
+            #[cfg(feature = "provider-youtube")]
             PlaybackDomain::YouTube => {
                 // HARD COMPLIANCE GUARD: Explicitly stop MediaPlaybackService BEFORE YouTube playback!
                 self.bg_service_active_intent = false;
@@ -2922,12 +3621,16 @@ impl MobileMusicApp {
                 self.now_playing_open = true;
                 yt_play_video(&vid);
             }
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             PlaybackDomain::Spotify => {
                 self.bg_service_active_intent = false;
                 self.bg_allowed_flag.store(false, Ordering::Release);
                 self.sync_background_media_service_with(Some(false));
-                yt_stop();
-                self.active_yt_video_id = None;
+                #[cfg(feature = "provider-youtube")]
+                {
+                    yt_stop();
+                    self.active_yt_video_id = None;
+                }
                 self.stream_gen.fetch_add(1, Ordering::Relaxed);
                 let _ = self.audio_tx.send(AudioCmd::Stop);
                 let tid = track.id.opaque_id.clone();
@@ -2935,47 +3638,49 @@ impl MobileMusicApp {
                     .external_url
                     .clone()
                     .unwrap_or_else(|| format!("https://open.spotify.com/track/{tid}"));
-                if SPOTIFY_LIVE_API_ENABLED {
-                    if let Some(tok) = self
-                        .spotify_token
-                        .as_ref()
-                        .map(|s| s.expose_secret().to_string())
-                    {
-                        if let Some(rt) = &self.rt {
-                            let tx = self.async_tx.clone();
-                            let repaint_ctx = self.repaint_ctx.clone();
-                            rt.spawn(async move {
-                                match connectors::spotify_connect_play(&tok, &tid).await {
-                                    Ok(()) => {}
-                                    Err(ConnectorError::Unauthorized(msg)) => {
-                                        send_async_event(
-                                            &tx,
-                                            &repaint_ctx,
-                                            AsyncEvent::SessionExpired {
-                                                provider: ProviderId::Spotify,
-                                                message: msg,
-                                            },
-                                        );
-                                    }
-                                    Err(err) => {
-                                        send_async_event(
-                                            &tx,
-                                            &repaint_ctx,
-                                            AsyncEvent::Snackbar(err.to_string()),
-                                        );
-                                        open_external_url(&ext);
-                                    }
+                #[cfg(feature = "provider-spotify-live")]
+                if let Some(tok) = self
+                    .spotify_token
+                    .as_ref()
+                    .map(|s| s.expose_secret().to_string())
+                {
+                    if let Some(rt) = &self.rt {
+                        let tx = self.async_tx.clone();
+                        let repaint_ctx = self.repaint_ctx.clone();
+                        rt.spawn(async move {
+                            match connectors::spotify_connect_play(&tok, &tid).await {
+                                Ok(()) => {}
+                                Err(ConnectorError::Unauthorized(msg)) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::SessionExpired {
+                                            provider: ProviderId::Spotify,
+                                            message: msg,
+                                        },
+                                    );
                                 }
-                            });
-                            return;
-                        }
+                                Err(err) => {
+                                    send_async_event(
+                                        &tx,
+                                        &repaint_ctx,
+                                        AsyncEvent::Snackbar(err.to_string()),
+                                    );
+                                    open_external_url(&ext);
+                                }
+                            }
+                        });
+                        return;
                     }
                 }
                 open_external_url(&ext);
             }
             PlaybackDomain::Local => {
-                yt_stop();
-                self.active_yt_video_id = None;
+                #[cfg(feature = "provider-youtube")]
+                {
+                    yt_stop();
+                    self.active_yt_video_id = None;
+                }
                 self.stream_gen.fetch_add(1, Ordering::Relaxed);
                 let path = PathBuf::from(&track.id.opaque_id);
                 let _ = self.audio_tx.send(AudioCmd::LoadFile {
@@ -3005,8 +3710,11 @@ impl MobileMusicApp {
             self.notify("Ungültige oder blockierte Radio-Stream-URL.");
             return;
         }
-        yt_stop();
-        self.active_yt_video_id = None;
+        #[cfg(feature = "provider-youtube")]
+        {
+            yt_stop();
+            self.active_yt_video_id = None;
+        }
         self.active_domain = PlaybackDomain::Local;
         self.queue_domain = PlaybackDomain::Local;
         self.queue.clear();
@@ -3105,6 +3813,7 @@ impl MobileMusicApp {
     }
 
     pub fn toggle_play_pause(&mut self) {
+        #[cfg(feature = "provider-youtube")]
         if self.active_domain == PlaybackDomain::YouTube {
             if !self.now_playing_open {
                 self.now_playing_open = true;
@@ -3125,6 +3834,7 @@ impl MobileMusicApp {
     }
 
     pub fn seek_to_ms(&mut self, pos_ms: u64) {
+        #[cfg(feature = "provider-youtube")]
         if self.active_domain == PlaybackDomain::YouTube {
             self.yt_pos_ms = pos_ms;
             yt_seek_ms(pos_ms);
@@ -3181,6 +3891,7 @@ impl MobileMusicApp {
 
     /// Processes a received OAuth callback URL with 5-minute TTL, strict `state`-first validation,
     /// and zero premature consumption of `pending_oauth` on forged/mismatched callbacks.
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     pub fn handle_oauth_callback_url(&mut self, callback_url: &str) {
         let Some(pending_ref) = self.pending_oauth.as_ref() else {
             self.notify("Unerwarteter OAuth-Callback ignoriert.");
@@ -3191,7 +3902,9 @@ impl MobileMusicApp {
             let provider = pending_ref.provider;
             self.pending_oauth = None;
             match provider {
+                #[cfg(feature = "provider-spotify-live")]
                 ProviderId::Spotify => self.spotify_state = ConnectionState::Expired,
+                #[cfg(feature = "provider-youtube")]
                 ProviderId::YouTubeMusic => self.youtube_state = ConnectionState::Expired,
                 _ => {}
             }
@@ -3256,7 +3969,9 @@ impl MobileMusicApp {
             OAuthCallbackResult::Cancelled => {
                 if let Some(pending) = self.pending_oauth.take() {
                     match pending.provider {
+                        #[cfg(feature = "provider-spotify-live")]
                         ProviderId::Spotify => self.spotify_state = ConnectionState::Cancelled,
+                        #[cfg(feature = "provider-youtube")]
                         ProviderId::YouTubeMusic => self.youtube_state = ConnectionState::Cancelled,
                         _ => {}
                     }
@@ -3266,9 +3981,11 @@ impl MobileMusicApp {
             OAuthCallbackResult::Denied(err) => {
                 if let Some(pending) = self.pending_oauth.take() {
                     match pending.provider {
+                        #[cfg(feature = "provider-spotify-live")]
                         ProviderId::Spotify => {
                             self.spotify_state = ConnectionState::Denied(err.clone())
                         }
+                        #[cfg(feature = "provider-youtube")]
                         ProviderId::YouTubeMusic => {
                             self.youtube_state = ConnectionState::Denied(err.clone())
                         }
@@ -3287,10 +4004,12 @@ impl MobileMusicApp {
                     self.loading_busy = false;
                     self.notify(msg);
                 }
+                #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
                 AsyncEvent::SessionExpired { provider, message } => {
                     self.loading_busy = false;
                     self.handle_session_expired(provider, message);
                 }
+                #[cfg(feature = "provider-youtube")]
                 AsyncEvent::YouTubeLibraryLoaded {
                     playlists,
                     covers,
@@ -3307,6 +4026,7 @@ impl MobileMusicApp {
                     self.yt_tracks = tracks;
                     self.catalog_version = self.catalog_version.saturating_add(1);
                 }
+                #[cfg(feature = "provider-spotify-live")]
                 AsyncEvent::SpotifyLibraryLoaded {
                     playlists,
                     covers,
@@ -3323,28 +4043,37 @@ impl MobileMusicApp {
                     self.catalog_version = self.catalog_version.saturating_add(1);
                     self.notify("Spotify synchronisiert.");
                 }
+                #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
                 AsyncEvent::PlaylistTracksLoaded { workspace, tracks } => {
                     self.loading_busy = false;
                     if self.workspace == workspace {
                         self.active_playlist_tracks = tracks;
                     }
                 }
+                #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
                 AsyncEvent::SearchResultsLoaded { workspace, tracks } => {
                     self.loading_busy = false;
                     match workspace {
                         ActiveWorkspace::LocalAndRadio => self.local_search_results = tracks,
+                        #[cfg(any(
+                            feature = "provider-spotify-gated",
+                            feature = "provider-spotify-live"
+                        ))]
                         ActiveWorkspace::Spotify => self.spotify_search_results = tracks,
+                        #[cfg(feature = "provider-youtube")]
                         ActiveWorkspace::YouTube => self.youtube_search_results = tracks,
                     }
                     self.catalog_version = self.catalog_version.saturating_add(1);
                 }
+                #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
                 AsyncEvent::OAuthTokenReady {
                     provider,
                     access_token,
                 } => {
                     self.loading_busy = false;
                     match provider {
-                        ProviderId::Spotify if SPOTIFY_LIVE_API_ENABLED => {
+                        #[cfg(feature = "provider-spotify-live")]
+                        ProviderId::Spotify => {
                             let stored = save_secure_token(
                                 SECURE_KEY_SPOTIFY_TOKEN,
                                 access_token.expose_secret(),
@@ -3359,6 +4088,7 @@ impl MobileMusicApp {
                             self.workspace = ActiveWorkspace::Spotify;
                             self.sync_spotify_library();
                         }
+                        #[cfg(feature = "provider-youtube")]
                         ProviderId::YouTubeMusic => {
                             let stored = save_secure_token(
                                 SECURE_KEY_YOUTUBE_TOKEN,
@@ -3447,6 +4177,7 @@ impl MobileMusicApp {
         }
 
         // 2. Visible YouTube IFrame Player telemetry (prefers in-memory JNI bridge, falls back to file)
+        #[cfg(feature = "provider-youtube")]
         if self.active_domain == PlaybackDomain::YouTube && self.active_yt_video_id.is_some() {
             let raw_opt = yt_player_state_json().or_else(|| {
                 let yt_state_path = dir.join("yt_player_state.json");
@@ -3466,14 +4197,19 @@ impl MobileMusicApp {
         }
 
         // 3. Official OAuth 2.0 PKCE deep-link callback (`zerologmusic://callback`)
-        let cb_path = dir.join("oauth_callback.txt");
-        if let Ok(callback_url) = std::fs::read_to_string(&cb_path) {
-            let _ = std::fs::remove_file(&cb_path);
-            self.handle_oauth_callback_url(&callback_url);
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        {
+            let cb_path = dir.join("oauth_callback.txt");
+            if let Ok(callback_url) = std::fs::read_to_string(&cb_path) {
+                let _ = std::fs::remove_file(&cb_path);
+                self.handle_oauth_callback_url(&callback_url);
+            }
         }
     }
 
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        let hud_frame_start = self.perf_hud.is_enabled().then(Instant::now);
+
         if self.repaint_ctx.is_none() {
             self.repaint_ctx = Some(ctx.clone());
             *self.bg_repaint_ctx.lock() = Some(ctx.clone());
@@ -3493,9 +4229,11 @@ impl MobileMusicApp {
         self.poll_async_events();
         self.drain_media_commands();
         self.sync_background_media_service();
+        #[cfg(feature = "provider-youtube")]
         if self.workspace == ActiveWorkspace::YouTube {
             self.maybe_prewarm_youtube_player();
         }
+        #[cfg(feature = "provider-youtube")]
         let bridge_poll_interval = if self.active_domain == PlaybackDomain::YouTube
             && self.active_yt_video_id.is_some()
         {
@@ -3503,13 +4241,38 @@ impl MobileMusicApp {
         } else {
             Duration::from_millis(350)
         };
+        #[cfg(not(feature = "provider-youtube"))]
+        let bridge_poll_interval = Duration::from_millis(350);
         if self.last_bridge_poll.elapsed() >= bridge_poll_interval {
             self.last_bridge_poll = Instant::now();
             self.poll_java_bridge_files();
+            self.poll_saf_transfer_results();
             let (insets, _, sys_scale) = jni_get_display_metrics();
             self.safe_insets = insets.sanitized();
             self.system_font_scale = clamp_font_scale(sys_scale);
         }
+
+        // Sample local process RSS at most once per second while painting if opt-in Perf HUD is ON
+        if self.perf_hud.is_enabled() {
+            let needs_sample = self
+                .last_mem_eval_at
+                .map(|at| at.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true);
+            if needs_sample {
+                self.sample_memory_pressure_now();
+            }
+        }
+
+        // Step active synthetic offline demo transfers ONLY while downloads > 0 (0 Hz idle when empty!)
+        let offline_active_downloads = if let Some(off) = self.offline_ui.as_mut() {
+            if off.active_downloading_count() > 0 {
+                off.tick_active_transfers()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         // Apply egui visuals ONLY when layout, theme mode, or effective font scale changes!
         let eff_scale = self.effective_font_scale();
@@ -3519,8 +4282,13 @@ impl MobileMusicApp {
             self.applied_visuals_key = Some(visuals_key);
         }
 
-        let art_animating = self.artwork.poll_uploads(ctx, self.reduced_motion);
+        let effective_reduced = self.effective_reduced_motion();
+        let art_animating = self.artwork.poll_uploads(ctx, effective_reduced);
         ui_looks::render_mobile_shell(self, ctx);
+
+        if let Some(frame_start) = hud_frame_start {
+            self.perf_hud.record_frame_duration(frame_start.elapsed());
+        }
 
         // True 0-wakeup idle scheduling via `nmp_gpu::RepaintPolicy`
         let now_ms = self.started_at.elapsed().as_millis() as u64;
@@ -3550,12 +4318,25 @@ impl MobileMusicApp {
             });
         }
 
-        // Bounded check ONLY while waiting for an external OAuth deep-link or MediaStore scan result
-        if self.pending_oauth.is_some() || self.mediastore_scan_pending {
-            let poll = Duration::from_millis(500);
+        // Bounded check ONLY while waiting for an external OAuth deep-link, MediaStore scan, or SAF picker
+        let saf_pending = self.transfer_ui.as_ref().is_some_and(|t| t.is_saf_pending());
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        let oauth_pending = self.pending_oauth.is_some();
+        #[cfg(not(any(feature = "provider-youtube", feature = "provider-spotify-live")))]
+        let oauth_pending = false;
+        if oauth_pending || self.mediastore_scan_pending || saf_pending {
+            let poll = Duration::from_millis(350);
             next_wait = Some(match next_wait {
                 Some(cur) => cur.min(poll),
                 None => poll,
+            });
+        }
+
+        if offline_active_downloads {
+            let dl_poll = Duration::from_millis(120);
+            next_wait = Some(match next_wait {
+                Some(cur) => cur.min(dl_poll),
+                None => dl_poll,
             });
         }
 
@@ -3891,6 +4672,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     #[test]
     fn oauth_strict_validation_checks_state_before_error_and_blocks_replay() {
         let mut seen = HashSet::new();
@@ -3957,6 +4739,7 @@ mod tests {
         assert_eq!(cancel, OAuthCallbackResult::Cancelled);
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn oauth_forged_callback_preserves_pending_oauth_and_enforces_5min_ttl() {
         let mut app = MobileMusicApp::new(None);
@@ -4030,6 +4813,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(all(
+        feature = "provider-youtube",
+        any(feature = "provider-spotify-gated", feature = "provider-spotify-live")
+    ))]
     #[test]
     fn spotify_base62_validation_and_provider_partitioned_cleanup() {
         assert!(connectors::is_valid_spotify_base62_id(
@@ -4083,12 +4870,21 @@ mod tests {
         assert!(artwork::validate_artwork_url("https://user:pass@i.scdn.co/a.png").is_err());
 
         let mut pipe = ArtworkPipeline::new();
+        let ctx = egui::Context::default();
+        pipe.insert_test_entry(&ctx, ProviderId::Local, "https://example.com/cover.jpg", 32, 32);
+        assert_eq!(pipe.cached_count(), 1);
+        pipe.clear_all();
+        assert_eq!(pipe.cached_count(), 0);
         for i in 0..(artwork::MAX_FAILED_ENTRIES + 50) {
             pipe.record_test_failure(ProviderId::Local, &format!("https://example.com/{i}.jpg"));
         }
         assert_eq!(pipe.failed_count(), artwork::MAX_FAILED_ENTRIES);
     }
 
+    #[cfg(all(
+        feature = "provider-youtube",
+        any(feature = "provider-spotify-gated", feature = "provider-spotify-live")
+    ))]
     #[test]
     fn provider_separation_never_mixes_spotify_and_youtube_in_lists_or_queues() {
         let mut app = MobileMusicApp::new(None);
@@ -4133,10 +4929,16 @@ mod tests {
         assert!(PlaybackDomain::Local.allows_offline_audio_cache());
         assert!(PlaybackDomain::Local.allows_background_audio());
 
-        assert!(!PlaybackDomain::Spotify.allows_local_dsp());
-        assert!(!PlaybackDomain::Spotify.allows_offline_audio_cache());
-        assert!(!PlaybackDomain::YouTube.allows_local_dsp());
-        assert!(!PlaybackDomain::YouTube.allows_background_audio());
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+        {
+            assert!(!PlaybackDomain::Spotify.allows_local_dsp());
+            assert!(!PlaybackDomain::Spotify.allows_offline_audio_cache());
+        }
+        #[cfg(feature = "provider-youtube")]
+        {
+            assert!(!PlaybackDomain::YouTube.allows_local_dsp());
+            assert!(!PlaybackDomain::YouTube.allows_background_audio());
+        }
 
         assert_eq!(connectors::compute_backoff_ms(0, Some(3)), 3000);
         assert_eq!(connectors::compute_backoff_ms(0, Some(999)), 30_000);
@@ -4238,11 +5040,17 @@ mod tests {
                     LayoutMode::Classic,
                 ] {
                     app.switch_layout(layout);
-                    for ws in [
+                    let workspaces = [
                         ActiveWorkspace::LocalAndRadio,
+                        #[cfg(any(
+                            feature = "provider-spotify-gated",
+                            feature = "provider-spotify-live"
+                        ))]
                         ActiveWorkspace::Spotify,
+                        #[cfg(feature = "provider-youtube")]
                         ActiveWorkspace::YouTube,
-                    ] {
+                    ];
+                    for ws in workspaces {
                         app.switch_workspace(ws);
                         for tab in [
                             MobileNavTab::Home,
@@ -4285,6 +5093,7 @@ mod tests {
     fn background_media_service_and_lazy_youtube_prewarm_enforce_compliance() {
         let mut app = MobileMusicApp::new(None);
         // Zero cold-start overhead on local startup: YouTube prewarm MUST NOT run until YouTube tab is entered!
+        #[cfg(feature = "provider-youtube")]
         assert!(!app.yt_prewarm_triggered);
         assert_eq!(
             app.compute_background_service_state(None),
@@ -4327,26 +5136,30 @@ mod tests {
         assert!(radio_state.0);
         assert!(radio_state.3);
 
-        // Entering YouTube tab lazily prewarms official IFrame shell
-        app.switch_workspace(ActiveWorkspace::YouTube);
-        assert!(app.yt_prewarm_triggered);
+        #[cfg(feature = "provider-youtube")]
+        {
+            // Entering YouTube tab lazily prewarms official IFrame shell
+            app.switch_workspace(ActiveWorkspace::YouTube);
+            assert!(app.yt_prewarm_triggered);
 
-        // HARD COMPLIANCE GUARD: Starting YouTube playback MUST immediately disable MediaPlaybackService!
-        let yt = sample_track(ProviderId::YouTubeMusic, "dQw4w9WgXcQ", "YT Video");
-        app.play_track_isolated(yt.clone(), vec![yt]);
-        assert_eq!(
-            app.compute_background_service_state(Some(true)),
-            (false, String::new(), String::new(), false)
-        );
-        assert!(!app.bg_allowed_flag.load(Ordering::Acquire));
-        // Media notification controls MUST NEVER reactivate background service for YouTube
-        app.apply_media_command("play");
-        assert_eq!(
-            app.compute_background_service_state(Some(true)),
-            (false, String::new(), String::new(), false)
-        );
+            // HARD COMPLIANCE GUARD: Starting YouTube playback MUST immediately disable MediaPlaybackService!
+            let yt = sample_track(ProviderId::YouTubeMusic, "dQw4w9WgXcQ", "YT Video");
+            app.play_track_isolated(yt.clone(), vec![yt]);
+            assert_eq!(
+                app.compute_background_service_state(Some(true)),
+                (false, String::new(), String::new(), false)
+            );
+            assert!(!app.bg_allowed_flag.load(Ordering::Acquire));
+            // Media notification controls MUST NEVER reactivate background service for YouTube
+            app.apply_media_command("play");
+            assert_eq!(
+                app.compute_background_service_state(Some(true)),
+                (false, String::new(), String::new(), false)
+            );
+        }
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn mobile_youtube_dev_oauth_client_id_keystore_and_settings_redirect() {
         #[cfg(not(target_os = "android"))]
@@ -4421,7 +5234,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     #[test]
     fn mobile_spotify_dev_oauth_client_id_keystore_and_settings_redirect() {
         #[cfg(not(target_os = "android"))]
@@ -4485,6 +5298,9 @@ mod tests {
             assert!(opened.contains("code_challenge_method=S256"));
             assert!(opened.contains("zerologmusic%3A%2F%2Fcallback"));
             assert!(opened.contains(test_cid));
+            assert!(opened.contains(
+                "scope=playlist-read-private+user-library-read+user-read-playback-state+user-modify-playback-state"
+            ));
             assert!(!opened.contains("client_secret"));
         }
 
@@ -4493,7 +5309,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+    #[cfg(all(feature = "provider-spotify-gated", not(feature = "provider-spotify-live")))]
     #[test]
     fn mobile_multi_service_preserves_spotify_policy_handoff() {
         #[cfg(not(target_os = "android"))]
@@ -4509,36 +5325,45 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
     #[test]
     fn shortcuts_deduplicate_playlists_and_status_cards_fit_380dp_phone_width() {
         let mut app = MobileMusicApp::new(None);
         app.dismiss_welcome = true;
-        app.switch_workspace(ActiveWorkspace::YouTube);
-        let mk_pl = |id: &str, name: &str| Playlist {
-            id: TrackRef::new(
-                ProviderId::YouTubeMusic,
-                AccountId::new("youtube-oauth"),
-                id.to_string(),
-            ),
-            name: name.to_string(),
-            description: None,
-            owner: Some("Luca".to_string()),
-            track_count: 10,
-            tracks: Vec::new(),
-            editable: false,
-        };
-        app.yt_playlists = vec![
-            mk_pl("PL_1", "Synthwave Drive"),
-            mk_pl("PL_1", "Synthwave Drive"),
-            mk_pl("PL_2", "synthwave drive"),
-            mk_pl("PL_3", "Late Night Acoustic"),
-        ];
-        let shortcuts = app.build_shortcuts();
-        assert_eq!(shortcuts.len(), 2);
-        assert_eq!(shortcuts[0].title, "Synthwave Drive");
-        assert_eq!(shortcuts[1].title, "Late Night Acoustic");
 
-        // Verify disconnected Spotify & YouTube status cards never overflow horizontally on 380 dp phone width
+        #[cfg(feature = "provider-youtube")]
+        {
+            app.switch_workspace(ActiveWorkspace::YouTube);
+            let mk_pl = |id: &str, name: &str| Playlist {
+                id: TrackRef::new(
+                    ProviderId::YouTubeMusic,
+                    AccountId::new("youtube-oauth"),
+                    id.to_string(),
+                ),
+                name: name.to_string(),
+                description: None,
+                owner: Some("Luca".to_string()),
+                track_count: 10,
+                tracks: Vec::new(),
+                editable: false,
+            };
+            app.yt_playlists = vec![
+                mk_pl("PL_1", "Synthwave Drive"),
+                mk_pl("PL_1", "Synthwave Drive"),
+                mk_pl("PL_2", "synthwave drive"),
+                mk_pl("PL_3", "Late Night Acoustic"),
+            ];
+            let shortcuts = app.build_shortcuts();
+            assert_eq!(shortcuts.len(), 2);
+            assert_eq!(shortcuts[0].title, "Synthwave Drive");
+            assert_eq!(shortcuts[1].title, "Late Night Acoustic");
+        }
+
+        // Verify disconnected provider status cards never overflow horizontally on 380 dp phone width
         let ctx = egui::Context::default();
         theme::install_mobile_fonts(&ctx);
         let phone = egui::RawInput {
@@ -4548,7 +5373,13 @@ mod tests {
             )),
             ..Default::default()
         };
-        for ws in [ActiveWorkspace::Spotify, ActiveWorkspace::YouTube] {
+        let cloud_workspaces = [
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+            ActiveWorkspace::Spotify,
+            #[cfg(feature = "provider-youtube")]
+            ActiveWorkspace::YouTube,
+        ];
+        for ws in cloud_workspaces {
             app.switch_workspace(ws);
             app.nav_tab = MobileNavTab::Home;
             let _ = ctx.run(phone.clone(), |ctx| app.render_ui(ctx));
@@ -4561,6 +5392,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "provider-youtube")]
     #[test]
     fn youtube_prewarm_triggers_on_startup_when_youtube_workspace_or_token_restored() {
         #[cfg(not(target_os = "android"))]
@@ -4598,6 +5430,99 @@ mod tests {
         assert!(app_tok.yt_prewarm_triggered);
 
         delete_secure_token(SECURE_KEY_YOUTUBE_TOKEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_wave8a_lazy_sheets_power_profiles_perf_hud_and_back_navigation() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmp_mobile_wave8a_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut app = MobileMusicApp::new(Some(dir.clone()));
+        assert!(app.transfer_ui.is_none(), "transfer_ui MUST be lazy None at boot");
+        assert!(app.offline_ui.is_none(), "offline_ui MUST be lazy None at boot");
+        assert_eq!(app.performance_profile, PerformanceProfile::Automatic);
+        assert!(!app.perf_hud.is_enabled(), "Perf HUD MUST default disabled");
+
+        // Persist profile & opt-in HUD cleanly in mobile_prefs.json (zero secrets!)
+        app.set_performance_profile(PerformanceProfile::Eco);
+        app.set_perf_hud_enabled(true);
+        assert!(app.perf_hud.is_enabled());
+
+        let app2 = MobileMusicApp::new(Some(dir.clone()));
+        assert_eq!(app2.performance_profile, PerformanceProfile::Eco);
+        assert!(app2.perf_hud.is_enabled());
+        assert!(app2.transfer_ui.is_none());
+        assert!(app2.offline_ui.is_none());
+
+        // Render Transfer sheet, Offline sheet, Settings sheet, and Perf HUD in portrait & landscape
+        let ctx = egui::Context::default();
+        theme::install_mobile_fonts(&ctx);
+        let phone = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(380.0, 844.0),
+            )),
+            ..Default::default()
+        };
+        let landscape = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(915.0, 412.0),
+            )),
+            ..Default::default()
+        };
+
+        app.dismiss_welcome = true;
+        app.set_performance_profile(PerformanceProfile::ExtremePerformance);
+        app.settings_sheet_open = true;
+        let _ = ctx.run(phone.clone(), |ctx| app.render_ui(ctx));
+        app.settings_sheet_open = false;
+
+        app.transfer_sheet_open = true;
+        for tab in [
+            transfer_ui::TransferModeTab::ExportLocal,
+            transfer_ui::TransferModeTab::ImportLocal,
+            transfer_ui::TransferModeTab::ProviderPreview,
+        ] {
+            app.ensure_transfer_ui().mode_tab = tab;
+            let _ = ctx.run(phone.clone(), |ctx| app.render_ui(ctx));
+            let _ = ctx.run(landscape.clone(), |ctx| app.render_ui(ctx));
+        }
+
+        // Back (Escape) closes transfer_sheet_open cleanly
+        let mut esc = phone.clone();
+        esc.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(esc.clone(), |ctx| app.render_ui(ctx));
+        assert!(!app.transfer_sheet_open);
+
+        app.offline_sheet_open = true;
+        for &sec in offline_ui::OfflineSection::all() {
+            app.ensure_offline_ui().active_section = sec;
+            let _ = ctx.run(phone.clone(), |ctx| app.render_ui(ctx));
+        }
+        let _ = ctx.run(landscape, |ctx| app.render_ui(ctx));
+        // Back (Escape) closes offline_sheet_open cleanly
+        let _ = ctx.run(esc, |ctx| app.render_ui(ctx));
+        assert!(!app.offline_sheet_open);
+
+        // Verify Perf HUD snapshot reports zero telemetry
+        let snap = app.perf_hud_snapshot();
+        assert!(snap.enabled);
+        assert!(!snap.telemetry_enabled);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

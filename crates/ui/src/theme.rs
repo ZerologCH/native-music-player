@@ -4,18 +4,18 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
 use nmp_core::{LayoutMode, PlaybackBackend, ThemePreference, UiDensity};
 
-/// Library layout subtle emerald accent (`#1ED760`).
-pub const ACCENT_LIBRARY: Color32 = Color32::from_rgb(0x1E, 0xD7, 0x60);
-/// Discovery layout subtle crimson accent (`#FF3B30`).
-pub const ACCENT_DISCOVERY: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
-/// Classic layout VLC-inspired subtle amber accent (`#FF9C40`).
-pub const ACCENT_CLASSIC: Color32 = Color32::from_rgb(0xFF, 0x9C, 0x40);
+/// Council Concept A Swiss Console — Library layout Alpine Mint-Teal accent (`#36D6B7`).
+pub const ACCENT_LIBRARY: Color32 = Color32::from_rgb(0x36, 0xD6, 0xB7);
+/// Council Concept A Swiss Console — Discovery layout Alpine Cobalt accent (`#6E9BFF`).
+pub const ACCENT_DISCOVERY: Color32 = Color32::from_rgb(0x6E, 0x9B, 0xFF);
+/// Council Concept A Swiss Console — Classic layout Warm Copper-Gold accent (`#E8A849`).
+pub const ACCENT_CLASSIC: Color32 = Color32::from_rgb(0xE8, 0xA8, 0x49);
 
-/// Higher-contrast light-mode foreground accents preserving each layout's hue
-/// while maintaining crisp readability on light surfaces.
-const ACCENT_LIBRARY_LIGHT_FG: Color32 = Color32::from_rgb(0x0E, 0x7A, 0x34);
-const ACCENT_DISCOVERY_LIGHT_FG: Color32 = Color32::from_rgb(0xC6, 0x20, 0x18);
-const ACCENT_CLASSIC_LIGHT_FG: Color32 = Color32::from_rgb(0xB3, 0x5A, 0x00);
+/// Higher-contrast light-mode foreground accents aligned to Council Concept A Swiss Console
+/// while maintaining WCAG AA (`>= 4.5:1`) readability on light surfaces.
+const ACCENT_LIBRARY_LIGHT_FG: Color32 = Color32::from_rgb(0x0B, 0x6B, 0x59);
+const ACCENT_DISCOVERY_LIGHT_FG: Color32 = Color32::from_rgb(0x1D, 0x4B, 0xBA);
+const ACCENT_CLASSIC_LIGHT_FG: Color32 = Color32::from_rgb(0x8A, 0x4F, 0x00);
 
 /// Returns the canonical accent color for the given [`LayoutMode`].
 pub fn layout_accent(layout: LayoutMode) -> Color32 {
@@ -268,4 +268,63 @@ pub fn apply_theme(
             FontId::new(13.0 * scale, FontFamily::Monospace),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color32) -> f64 {
+        fn lin(ch: u8) -> f64 {
+            let s = f64::from(ch) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn concept_a_swiss_console_accents_match_desktop_and_pass_wcag_aa() {
+        assert_eq!(ACCENT_LIBRARY, Color32::from_rgb(0x36, 0xD6, 0xB7));
+        assert_eq!(ACCENT_DISCOVERY, Color32::from_rgb(0x6E, 0x9B, 0xFF));
+        assert_eq!(ACCENT_CLASSIC, Color32::from_rgb(0xE8, 0xA8, 0x49));
+
+        assert_eq!(
+            layout_accent_for_theme(LayoutMode::Library, false),
+            Color32::from_rgb(0x0B, 0x6B, 0x59)
+        );
+        assert_eq!(
+            layout_accent_for_theme(LayoutMode::Discovery, false),
+            Color32::from_rgb(0x1D, 0x4B, 0xBA)
+        );
+        assert_eq!(
+            layout_accent_for_theme(LayoutMode::Classic, false),
+            Color32::from_rgb(0x8A, 0x4F, 0x00)
+        );
+
+        let dark_window = Color32::from_rgb(24, 26, 30);
+        let light_panel = Color32::from_rgb(246, 248, 250);
+        for layout in [LayoutMode::Library, LayoutMode::Discovery, LayoutMode::Classic] {
+            let dark_fg = layout_accent_for_theme(layout, true);
+            assert!(
+                contrast_ratio(dark_fg, dark_window) >= 4.5,
+                "dark accent for {layout:?} must pass WCAG AA >= 4.5:1"
+            );
+            let light_fg = layout_accent_for_theme(layout, false);
+            assert!(
+                contrast_ratio(light_fg, light_panel) >= 4.5,
+                "light accent for {layout:?} must pass WCAG AA >= 4.5:1"
+            );
+        }
+    }
 }

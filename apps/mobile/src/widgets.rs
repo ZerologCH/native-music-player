@@ -53,6 +53,9 @@ pub enum Icon {
     Refresh,
     Settings,
     Queue,
+    Download,
+    Transfer,
+    Folder,
 }
 
 /// Paints a keyboard/accessibility focus ring around `rect`.
@@ -680,6 +683,68 @@ pub fn paint_icon(painter: &egui::Painter, c: Pos2, size: f32, icon: Icon, color
                 pos2(c.x + r * 0.42, y3 + r * 0.24),
             ];
             painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::Download => {
+            // Downward shaft + chevron + grounded tray
+            painter.line_segment(
+                [pos2(c.x, c.y - r * 0.68), pos2(c.x, c.y + r * 0.26)],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - r * 0.44, c.y - r * 0.12),
+                    pos2(c.x, c.y + r * 0.34),
+                    pos2(c.x + r * 0.44, c.y - r * 0.12),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - r * 0.68, c.y + r * 0.38),
+                    pos2(c.x - r * 0.68, c.y + r * 0.68),
+                    pos2(c.x + r * 0.68, c.y + r * 0.68),
+                    pos2(c.x + r * 0.68, c.y + r * 0.38),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Transfer => {
+            // Bidirectional horizontal Swiss Console transfer arrows
+            let top_y = c.y - r * 0.32;
+            let bot_y = c.y + r * 0.32;
+            painter.line_segment([pos2(c.x - r * 0.68, top_y), pos2(c.x + r * 0.62, top_y)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + r * 0.30, top_y - r * 0.28),
+                    pos2(c.x + r * 0.66, top_y),
+                    pos2(c.x + r * 0.30, top_y + r * 0.28),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pos2(c.x + r * 0.68, bot_y), pos2(c.x - r * 0.62, bot_y)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - r * 0.30, bot_y - r * 0.28),
+                    pos2(c.x - r * 0.66, bot_y),
+                    pos2(c.x - r * 0.30, bot_y + r * 0.28),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Folder => {
+            // Clean geometric folder silhouette
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - r * 0.72, c.y - r * 0.52),
+                    pos2(c.x - r * 0.16, c.y - r * 0.52),
+                    pos2(c.x + r * 0.04, c.y - r * 0.28),
+                    pos2(c.x + r * 0.72, c.y - r * 0.28),
+                    pos2(c.x + r * 0.72, c.y + r * 0.58),
+                    pos2(c.x - r * 0.72, c.y + r * 0.58),
+                    pos2(c.x - r * 0.72, c.y - r * 0.52),
+                ],
+                stroke,
+            ));
         }
     }
 }

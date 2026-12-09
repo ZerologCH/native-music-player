@@ -13,15 +13,23 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, Id, Order, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, WidgetInfo, WidgetType,
 };
+use music_power::{MemoryPressureLevel, PerformanceProfile};
 use nmp_audio::{EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB};
 use nmp_core::{LayoutMode, ProviderId, RepeatMode, Track};
 use nmp_ui::format_duration_ms;
 
 use crate::artwork::ArtworkPipeline;
-use crate::connectors::{
-    ActiveWorkspace, ConnectionState, PlaybackDomain, MOBILE_OAUTH_REDIRECT_URI,
-    SPOTIFY_LIVE_API_ENABLED,
-};
+#[cfg(any(
+    feature = "provider-youtube",
+    feature = "provider-spotify-gated",
+    feature = "provider-spotify-live"
+))]
+use crate::connectors::ConnectionState;
+#[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+use crate::connectors::MOBILE_OAUTH_REDIRECT_URI;
+#[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+use crate::connectors::SPOTIFY_LIVE_API_ENABLED;
+use crate::connectors::{ActiveWorkspace, PlaybackDomain};
 use crate::theme::{
     blend_color, mode_accent, palette_for, sfont_bold, sfont_medium, sfont_mono, sfont_mono_medium,
     sfont_regular, sfont_semibold, LookPalette, MobileThemeMode,
@@ -33,9 +41,15 @@ use crate::widgets::{
     paint_vertical_gradient_3, pill_action_button, rounded_fab, small_pill_button, vspace,
     ChipStyle, Icon, MIN_TOUCH_TARGET_DP,
 };
+#[cfg(any(
+    feature = "provider-youtube",
+    feature = "provider-spotify-gated",
+    feature = "provider-spotify-live"
+))]
+use crate::CloudLibraryView;
 use crate::{
-    open_external_url, ClassicSubTab, CloudLibraryView, LocalLibraryView, MobileMusicApp,
-    MobileNavTab, NowPlayingTab, SafeInsets,
+    open_external_url, ClassicSubTab, LocalLibraryView, MobileMusicApp, MobileNavTab,
+    NowPlayingTab, SafeInsets,
 };
 
 enum DeferredAction {
@@ -68,7 +82,25 @@ fn apply_deferred_action(app: &mut MobileMusicApp, action: Option<DeferredAction
 }
 
 fn handle_back_navigation(app: &mut MobileMusicApp) {
-    if app.eq_sheet_open {
+    if app.transfer_sheet_open {
+        if let Some(tb) = app.transfer_ui.as_mut() {
+            if tb.replace_confirm_modal_open {
+                tb.replace_confirm_modal_open = false;
+                tb.options.write_mode = transfer_core::WriteMode::CreatePrivate;
+                tb.options.replace_confirmed = false;
+                return;
+            }
+        }
+        app.transfer_sheet_open = false;
+    } else if app.offline_sheet_open {
+        if let Some(off) = app.offline_ui.as_mut() {
+            if off.pending_destructive.is_some() {
+                off.pending_destructive = None;
+                return;
+            }
+        }
+        app.offline_sheet_open = false;
+    } else if app.eq_sheet_open {
         app.eq_sheet_open = false;
     } else if app.settings_sheet_open {
         app.settings_sheet_open = false;
@@ -106,16 +138,25 @@ pub fn render_mobile_shell(app: &mut MobileMusicApp, ctx: &egui::Context) {
         if app.settings_sheet_open {
             render_settings_sheet(app, ctx, p, scale, screen, insets);
         }
+        if app.transfer_sheet_open {
+            crate::transfer_ui::render_transfer_sheet(app, ctx, p, scale, screen, insets);
+        }
+        if app.offline_sheet_open {
+            crate::offline_ui::render_offline_sheet(app, ctx, p, scale, screen, insets);
+        }
+        render_local_perf_hud_pill(app, ctx, p, scale, screen, insets);
         render_snackbar(app, ctx, p, scale, screen, insets, insets.bottom + 20.0);
         return;
     }
 
     // Compliance: YouTube embedded player MUST NEVER run hidden when Now Playing is closed
+    #[cfg(feature = "provider-youtube")]
     app.sync_yt_video_surface(false, Rect::NOTHING, ctx.pixels_per_point());
 
     if app.should_show_welcome() {
         render_welcome_screen(app, ctx, p, scale, screen, insets);
         render_active_sheets(app, ctx, p, scale, screen, insets);
+        render_local_perf_hud_pill(app, ctx, p, scale, screen, insets);
         render_snackbar(app, ctx, p, scale, screen, insets, insets.bottom + 20.0);
         return;
     }
@@ -206,6 +247,7 @@ pub fn render_mobile_shell(app: &mut MobileMusicApp, ctx: &egui::Context) {
 
     render_bottom_chrome(app, ctx, p, scale, screen, insets, nav_h, mini_h);
     render_active_sheets(app, ctx, p, scale, screen, insets);
+    render_local_perf_hud_pill(app, ctx, p, scale, screen, insets);
     render_snackbar(app, ctx, p, scale, screen, insets, bottom_reserved + 12.0);
 }
 
@@ -228,6 +270,12 @@ fn render_active_sheets(
     }
     if app.eq_sheet_open {
         render_eq_bottom_sheet(app, ctx, p, scale, screen, insets);
+    }
+    if app.transfer_sheet_open {
+        crate::transfer_ui::render_transfer_sheet(app, ctx, p, scale, screen, insets);
+    }
+    if app.offline_sheet_open {
+        crate::offline_ui::render_offline_sheet(app, ctx, p, scale, screen, insets);
     }
 }
 
@@ -284,7 +332,9 @@ fn render_welcome_screen(
     let content_w = (usable_w - 48.0).clamp(220.0, 480.0);
     let side_pad = insets.left + ((usable_w - content_w) * 0.5).max(16.0);
 
+    #[cfg(feature = "provider-youtube")]
     let (yt_accent, yt_on_accent) = mode_accent(LayoutMode::Discovery, app.theme_mode);
+    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
     let (sp_accent, sp_on_accent) = mode_accent(LayoutMode::Library, app.theme_mode);
 
     egui::CentralPanel::default()
@@ -343,59 +393,78 @@ fn render_welcome_screen(
                                     .color(p.text_primary),
                             );
                             vspace(ui, 6.0);
+                            #[cfg(any(
+                                feature = "provider-youtube",
+                                feature = "provider-spotify-gated",
+                                feature = "provider-spotify-live"
+                            ))]
+                            let welcome_subtitle = "Freier nativer Musikplayer. Verbinde optional dein eigenes Konto oder starte direkt lokal.";
+                            #[cfg(not(any(
+                                feature = "provider-youtube",
+                                feature = "provider-spotify-gated",
+                                feature = "provider-spotify-live"
+                            )))]
+                            let welcome_subtitle = "Freier nativer Musikplayer für deine lokale Musikbibliothek und Live-Radio.";
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(
-                                        "Freier nativer Musikplayer. Verbinde optional dein eigenes Konto oder starte direkt lokal.",
-                                    )
-                                    .font(sfont_regular(14.0, scale))
-                                    .color(p.text_secondary),
+                                    egui::RichText::new(welcome_subtitle)
+                                        .font(sfont_regular(14.0, scale))
+                                        .color(p.text_secondary),
                                 )
                                 .wrap(),
                             );
 
                             vspace(ui, 22.0);
 
-                            if pill_action_button(
-                                ui,
-                                content_w,
-                                52.0,
-                                "Connect YouTube Music",
-                                yt_accent,
-                                yt_on_accent,
-                                None,
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
+                            #[cfg(feature = "provider-youtube")]
                             {
-                                app.start_youtube_one_click_login();
+                                if pill_action_button(
+                                    ui,
+                                    content_w,
+                                    52.0,
+                                    "Connect YouTube Music",
+                                    yt_accent,
+                                    yt_on_accent,
+                                    None,
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    app.start_youtube_one_click_login();
+                                }
+
+                                vspace(ui, 10.0);
                             }
 
-                            vspace(ui, 10.0);
-
-                            let sp_label = if SPOTIFY_LIVE_API_ENABLED {
-                                "Connect Spotify"
-                            } else {
-                                "Connect Spotify (Freigabe ausstehend)"
-                            };
-                            if pill_action_button(
-                                ui,
-                                content_w,
-                                52.0,
-                                sp_label,
-                                sp_accent,
-                                sp_on_accent,
-                                None,
-                                p.focus_ring,
-                                scale,
-                            )
-                            .clicked()
+                            #[cfg(any(
+                                feature = "provider-spotify-gated",
+                                feature = "provider-spotify-live"
+                            ))]
                             {
-                                app.start_spotify_one_click_login();
-                            }
+                                let sp_label = if SPOTIFY_LIVE_API_ENABLED {
+                                    "Connect Spotify"
+                                } else {
+                                    "Connect Spotify (Freigabe ausstehend)"
+                                };
+                                if pill_action_button(
+                                    ui,
+                                    content_w,
+                                    52.0,
+                                    sp_label,
+                                    sp_accent,
+                                    sp_on_accent,
+                                    None,
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    app.start_spotify_one_click_login();
+                                }
 
-                            vspace(ui, 10.0);
+                                vspace(ui, 10.0);
+                            }
 
                             if pill_action_button(
                                 ui,
@@ -416,13 +485,42 @@ fn render_welcome_screen(
 
                             vspace(ui, 14.0);
 
+                            #[cfg(all(
+                                feature = "provider-youtube",
+                                any(
+                                    feature = "provider-spotify-gated",
+                                    feature = "provider-spotify-live"
+                                )
+                            ))]
+                            let welcome_disclaimer = "Unabhängiger Open-Source-Player (MIT), nicht verbunden mit Spotify, Google/YouTube oder VideoLAN. Es gelten die jeweiligen Dienstbedingungen & Abos.";
+                            #[cfg(all(
+                                feature = "provider-youtube",
+                                not(any(
+                                    feature = "provider-spotify-gated",
+                                    feature = "provider-spotify-live"
+                                ))
+                            ))]
+                            let welcome_disclaimer = "Unabhängiger Open-Source-Player (MIT), nicht verbunden mit Google/YouTube oder VideoLAN. Es gelten die jeweiligen Dienstbedingungen & Abos.";
+                            #[cfg(all(
+                                not(feature = "provider-youtube"),
+                                any(
+                                    feature = "provider-spotify-gated",
+                                    feature = "provider-spotify-live"
+                                )
+                            ))]
+                            let welcome_disclaimer = "Unabhängiger Open-Source-Player (MIT), nicht verbunden mit Spotify oder VideoLAN. Es gelten die jeweiligen Dienstbedingungen & Abos.";
+                            #[cfg(not(any(
+                                feature = "provider-youtube",
+                                feature = "provider-spotify-gated",
+                                feature = "provider-spotify-live"
+                            )))]
+                            let welcome_disclaimer = "Unabhängiger Open-Source-Player (MIT). Keine ZeroLog-Server, keine Telemetrie, 100% lokal & privat.";
+
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(
-                                        "Unabhängiger Open-Source-Player (MIT), nicht verbunden mit Spotify, Google/YouTube oder VideoLAN. Es gelten die jeweiligen Dienstbedingungen & Abos.",
-                                    )
-                                    .font(sfont_regular(11.5, scale))
-                                    .color(p.text_muted),
+                                    egui::RichText::new(welcome_disclaimer)
+                                        .font(sfont_regular(11.5, scale))
+                                        .color(p.text_muted),
                                 )
                                 .wrap(),
                             );
@@ -442,35 +540,44 @@ fn render_welcome_screen(
                                 {
                                     app.privacy_sheet_open = true;
                                 }
-                                ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
-                                if small_pill_button(
-                                    ui,
-                                    "Spotify Terms",
-                                    p.surface_1,
-                                    p.text_secondary,
-                                    Some(p.border_stroke()),
-                                    p.focus_ring,
-                                    scale,
-                                )
-                                .clicked()
+                                #[cfg(any(
+                                    feature = "provider-spotify-gated",
+                                    feature = "provider-spotify-live"
+                                ))]
                                 {
-                                    open_external_url(
-                                        "https://www.spotify.com/legal/end-user-agreement/",
-                                    );
+                                    ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
+                                    if small_pill_button(
+                                        ui,
+                                        "Spotify Terms",
+                                        p.surface_1,
+                                        p.text_secondary,
+                                        Some(p.border_stroke()),
+                                        p.focus_ring,
+                                        scale,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_external_url(
+                                            "https://www.spotify.com/legal/end-user-agreement/",
+                                        );
+                                    }
                                 }
-                                ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
-                                if small_pill_button(
-                                    ui,
-                                    "YouTube Terms",
-                                    p.surface_1,
-                                    p.text_secondary,
-                                    Some(p.border_stroke()),
-                                    p.focus_ring,
-                                    scale,
-                                )
-                                .clicked()
+                                #[cfg(feature = "provider-youtube")]
                                 {
-                                    open_external_url("https://www.youtube.com/t/terms");
+                                    ui.allocate_exact_size(vec2(6.0, 1.0), Sense::hover());
+                                    if small_pill_button(
+                                        ui,
+                                        "YouTube Terms",
+                                        p.surface_1,
+                                        p.text_secondary,
+                                        Some(p.border_stroke()),
+                                        p.focus_ring,
+                                        scale,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_external_url("https://www.youtube.com/t/terms");
+                                    }
                                 }
                             });
 
@@ -529,11 +636,17 @@ fn render_workspace_switcher(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (ws, label) in [
+                let items = [
                     (ActiveWorkspace::LocalAndRadio, "Lokal & Radio"),
+                    #[cfg(any(
+                        feature = "provider-spotify-gated",
+                        feature = "provider-spotify-live"
+                    ))]
                     (ActiveWorkspace::Spotify, "Spotify"),
+                    #[cfg(feature = "provider-youtube")]
                     (ActiveWorkspace::YouTube, "YouTube"),
-                ] {
+                ];
+                for (ws, label) in items {
                     if filter_chip(ui, label, app.workspace == ws, style, p, scale).clicked() {
                         app.switch_workspace(ws);
                     }
@@ -869,6 +982,43 @@ fn render_discovery_home(
     render_loading_banner(app, ui, p, scale, usable_w, left_inset);
     render_provider_status_or_connect(app, ui, p, scale, usable_w, left_inset);
 
+    // Accessible Library quick actions: Downloads & Import / Export (strictly >= 48 dp targets)
+    ui.horizontal(|ui| {
+        ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
+        ui.allocate_ui(vec2((usable_w - 32.0).max(180.0), MIN_TOUCH_TARGET_DP), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if small_pill_button(
+                    ui,
+                    "Downloads",
+                    p.surface_2,
+                    p.text_primary,
+                    Some(p.border_stroke()),
+                    p.focus_ring,
+                    scale,
+                )
+                .clicked()
+                {
+                    app.offline_sheet_open = true;
+                }
+                if small_pill_button(
+                    ui,
+                    "Import / Export",
+                    p.surface_2,
+                    p.text_primary,
+                    Some(p.border_stroke()),
+                    p.focus_ring,
+                    scale,
+                )
+                .clicked()
+                {
+                    app.transfer_sheet_open = true;
+                }
+            });
+        });
+    });
+    vspace(ui, 8.0);
+
     let mut deferred = None;
     let ws = app.workspace;
     let active_id = app.active_track_id.as_deref();
@@ -876,7 +1026,9 @@ fn render_discovery_home(
     let rt = app.rt.as_ref();
     let tracks: &[Track] = match ws {
         ActiveWorkspace::LocalAndRadio => &app.local_tracks,
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => &app.spotify_tracks,
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => &app.yt_tracks,
     };
 
@@ -1203,7 +1355,9 @@ fn render_classic_layout(
             let rt = app.rt.as_ref();
             let tracks: &[Track] = match ws {
                 ActiveWorkspace::LocalAndRadio => &app.local_tracks,
+                #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
                 ActiveWorkspace::Spotify => &app.spotify_tracks,
+                #[cfg(feature = "provider-youtube")]
                 ActiveWorkspace::YouTube => &app.yt_tracks,
             };
 
@@ -1362,8 +1516,20 @@ fn render_provider_status_or_connect(
     usable_w: f32,
     left_inset: f32,
 ) {
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
     let cw = (usable_w - 32.0).max(200.0);
+    #[cfg(not(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    )))]
+    let _ = usable_w;
     match app.workspace {
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify if !app.is_spotify_connected() => {
             let (badge_text, badge_col, note, primary_cta) = match &app.spotify_state {
                 ConnectionState::Expired => (
@@ -1373,13 +1539,13 @@ fn render_provider_status_or_connect(
                     "Neu anmelden",
                 ),
                 ConnectionState::Unavailable(m) => {
-                    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+                    #[cfg(feature = "provider-spotify-live")]
                     let (badge, cta) = if app.effective_spotify_client_id().is_some() {
                         ("Bereit", "Connect Spotify")
                     } else {
                         ("Client ID fehlt", "OAuth Client ID einrichten")
                     };
-                    #[cfg(not(any(feature = "spotify-standalone", feature = "spotify-approved-combined")))]
+                    #[cfg(not(feature = "provider-spotify-live"))]
                     let (badge, cta) = ("Freigabe ausstehend", "In Spotify öffnen");
                     (badge, p.warning, m.as_str(), cta)
                 }
@@ -1489,6 +1655,7 @@ fn render_provider_status_or_connect(
             }
             vspace(ui, 14.0);
         }
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube if !app.is_youtube_connected() => {
             let (badge_text, badge_col, note, primary_cta) = match &app.youtube_state {
                 ConnectionState::Expired => (
@@ -1648,9 +1815,11 @@ fn render_playlists_carousel(
     radius: u8,
 ) {
     let ws = app.workspace;
-    let playlists = match ws {
-        ActiveWorkspace::LocalAndRadio => &[][..],
+    let playlists: &[nmp_core::Playlist] = match ws {
+        ActiveWorkspace::LocalAndRadio => &[],
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => &app.spotify_playlists[..],
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => &app.yt_playlists[..],
     };
     if playlists.is_empty() {
@@ -1739,7 +1908,9 @@ fn render_tracks_carousel(
     let ws = app.workspace;
     let tracks: &[Track] = match ws {
         ActiveWorkspace::LocalAndRadio => &app.local_tracks,
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => &app.spotify_tracks,
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => &app.yt_tracks,
     };
     if tracks.is_empty() {
@@ -1747,7 +1918,9 @@ fn render_tracks_carousel(
     }
     let heading = match ws {
         ActiveWorkspace::LocalAndRadio => "Auf diesem Gerät",
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => "Spotify · Bibliothek",
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => "YouTube · Favoriten",
     };
     render_section_heading(ui, p, scale, left_inset, heading, None);
@@ -2031,12 +2204,16 @@ fn render_search_tab(
     let rt = app.rt.as_ref();
     let remote = match app.workspace {
         ActiveWorkspace::LocalAndRadio => &app.local_search_results[..],
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => &app.spotify_search_results[..],
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => &app.youtube_search_results[..],
     };
     let ws_tracks = match app.workspace {
         ActiveWorkspace::LocalAndRadio => &app.local_tracks[..],
+        #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
         ActiveWorkspace::Spotify => &app.spotify_tracks[..],
+        #[cfg(feature = "provider-youtube")]
         ActiveWorkspace::YouTube => &app.yt_tracks[..],
     };
     let cached_indices = &app.cached_search_indices[..];
@@ -2149,6 +2326,43 @@ fn render_library_tab_body(
     bottom_reserved: f32,
 ) {
     render_provider_status_or_connect(app, ui, p, scale, usable_w, left_inset);
+
+    // Accessible Library quick actions: Downloads & Import / Export (strictly >= 48 dp targets)
+    ui.horizontal(|ui| {
+        ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
+        ui.allocate_ui(vec2((usable_w - 32.0).max(180.0), MIN_TOUCH_TARGET_DP), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if small_pill_button(
+                    ui,
+                    "Downloads",
+                    p.surface_2,
+                    p.text_primary,
+                    Some(p.border_stroke()),
+                    p.focus_ring,
+                    scale,
+                )
+                .clicked()
+                {
+                    app.offline_sheet_open = true;
+                }
+                if small_pill_button(
+                    ui,
+                    "Import / Export",
+                    p.surface_2,
+                    p.text_primary,
+                    Some(p.border_stroke()),
+                    p.focus_ring,
+                    scale,
+                )
+                .clicked()
+                {
+                    app.transfer_sheet_open = true;
+                }
+            });
+        });
+    });
+    vspace(ui, 8.0);
 
     let mut deferred = None;
     let show_mono = app.layout == LayoutMode::Classic;
@@ -2420,175 +2634,191 @@ fn render_library_tab_body(
         }
 
         apply_deferred_action(app, deferred);
+        #[cfg(any(
+            feature = "provider-youtube",
+            feature = "provider-spotify-gated",
+            feature = "provider-spotify-live"
+        ))]
         return;
     }
 
-    // Cloud Library (Spotify / YouTube): Playlists & Tracks both virtualized with `show_rows`!
-    let pl_len = app.workspace_playlists().len();
-    let tr_len = app.workspace_tracks().len();
-    let pl_lbl = format!("Playlists ({pl_len})");
-    let tr_lbl = format!("Titel ({tr_len})");
-    ui.horizontal(|ui| {
-        ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
-        if filter_chip(
-            ui,
-            &pl_lbl,
-            app.cloud_library_view == CloudLibraryView::Playlists,
-            ChipStyle::OutlinedSurface,
-            p,
-            scale,
-        )
-        .clicked()
-        {
-            app.cloud_library_view = CloudLibraryView::Playlists;
-        }
-        ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-        if filter_chip(
-            ui,
-            &tr_lbl,
-            app.cloud_library_view == CloudLibraryView::Tracks,
-            ChipStyle::OutlinedSurface,
-            p,
-            scale,
-        )
-        .clicked()
-        {
-            app.cloud_library_view = CloudLibraryView::Tracks;
-        }
-    });
-    vspace(ui, 8.0);
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
+    {
+        // Cloud Library: Playlists & Tracks both virtualized with `show_rows`!
+        let pl_len = app.workspace_playlists().len();
+        let tr_len = app.workspace_tracks().len();
+        let pl_lbl = format!("Playlists ({pl_len})");
+        let tr_lbl = format!("Titel ({tr_len})");
+        ui.horizontal(|ui| {
+            ui.allocate_exact_size(vec2(left_inset + 16.0, 1.0), Sense::hover());
+            if filter_chip(
+                ui,
+                &pl_lbl,
+                app.cloud_library_view == CloudLibraryView::Playlists,
+                ChipStyle::OutlinedSurface,
+                p,
+                scale,
+            )
+            .clicked()
+            {
+                app.cloud_library_view = CloudLibraryView::Playlists;
+            }
+            ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+            if filter_chip(
+                ui,
+                &tr_lbl,
+                app.cloud_library_view == CloudLibraryView::Tracks,
+                ChipStyle::OutlinedSurface,
+                p,
+                scale,
+            )
+            .clicked()
+            {
+                app.cloud_library_view = CloudLibraryView::Tracks;
+            }
+        });
+        vspace(ui, 8.0);
 
-    let list_h = (ui.available_height() - bottom_reserved).max(120.0);
-    let ws = app.workspace;
-    let reduced_motion = app.reduced_motion;
-    let rt = app.rt.as_ref();
+        let list_h = (ui.available_height() - bottom_reserved).max(120.0);
+        let ws = app.workspace;
+        let reduced_motion = app.reduced_motion;
+        let rt = app.rt.as_ref();
 
-    match app.cloud_library_view {
-        CloudLibraryView::Playlists => {
-            let row_h = (68.0 * scale.max(1.0)).clamp(68.0, 84.0);
-            let playlists = match ws {
-                ActiveWorkspace::Spotify => &app.spotify_playlists[..],
-                ActiveWorkspace::YouTube => &app.yt_playlists[..],
-                ActiveWorkspace::LocalAndRadio => &[][..],
-            };
-            let covers = &app.playlist_covers;
-            if playlists.is_empty() {
-                render_empty_state(ui, p, scale, left_inset, "Keine Playlists vorhanden.");
-            } else {
-                ScrollArea::vertical()
-                    .id_salt(("cloud_lib_pl_rows", ws as u8))
-                    .max_height(list_h)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show_rows(ui, row_h, playlists.len(), |ui, range| {
-                        for idx in range {
-                            let pl = &playlists[idx];
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(left_inset + usable_w, row_h),
-                                Sense::click(),
-                            );
-                            resp.widget_info(|| {
-                                WidgetInfo::labeled(WidgetType::Button, true, &pl.name)
-                            });
-                            if ui.is_rect_visible(rect) {
-                                let painter = ui.painter();
-                                if resp.is_pointer_button_down_on() {
-                                    painter.rect_filled(rect, CornerRadius::ZERO, p.surface_1);
-                                }
-                                let art_r = Rect::from_min_size(
-                                    pos2(
-                                        rect.left() + left_inset + 16.0,
-                                        rect.top() + (row_h - 52.0) * 0.5,
-                                    ),
-                                    vec2(52.0, 52.0),
+        match app.cloud_library_view {
+            CloudLibraryView::Playlists => {
+                let row_h = (68.0 * scale.max(1.0)).clamp(68.0, 84.0);
+                let playlists: &[nmp_core::Playlist] = match ws {
+                    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+                    ActiveWorkspace::Spotify => &app.spotify_playlists[..],
+                    #[cfg(feature = "provider-youtube")]
+                    ActiveWorkspace::YouTube => &app.yt_playlists[..],
+                    ActiveWorkspace::LocalAndRadio => &[],
+                };
+                let covers = &app.playlist_covers;
+                if playlists.is_empty() {
+                    render_empty_state(ui, p, scale, left_inset, "Keine Playlists vorhanden.");
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt(("cloud_lib_pl_rows", ws as u8))
+                        .max_height(list_h)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show_rows(ui, row_h, playlists.len(), |ui, range| {
+                            for idx in range {
+                                let pl = &playlists[idx];
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(left_inset + usable_w, row_h),
+                                    Sense::click(),
                                 );
-                                let cover = covers
-                                    .get(&(pl.id.provider, pl.id.opaque_id.clone()))
-                                    .map(String::as_str);
-                                let art = app.artwork.get_or_fetch(
-                                    pl.id.provider,
-                                    cover,
-                                    rt,
-                                    Some(ctx),
-                                    reduced_motion,
-                                );
-                                paint_cover_art(painter, art_r, 6, art.as_ref(), &pl.name);
-                                let tx = art_r.right() + 12.0;
-                                let tw = (rect.right() - tx - 32.0).max(80.0);
-                                paint_single_line_ellipsis(
-                                    painter,
-                                    pos2(tx, rect.top() + row_h * 0.20),
-                                    tw,
-                                    &pl.name,
-                                    sfont_semibold(15.0, scale),
-                                    p.text_primary,
-                                );
-                                paint_single_line_ellipsis(
-                                    painter,
-                                    pos2(tx, rect.top() + row_h * 0.56),
-                                    tw,
-                                    pl.owner.as_deref().unwrap_or("Playlist"),
-                                    sfont_regular(12.5, scale),
-                                    p.text_secondary,
-                                );
-                                if resp.has_focus() {
-                                    paint_focus_ring(
-                                        painter,
-                                        rect.shrink(2.0),
-                                        CornerRadius::same(6),
-                                        p.focus_ring,
+                                resp.widget_info(|| {
+                                    WidgetInfo::labeled(WidgetType::Button, true, &pl.name)
+                                });
+                                if ui.is_rect_visible(rect) {
+                                    let painter = ui.painter();
+                                    if resp.is_pointer_button_down_on() {
+                                        painter.rect_filled(rect, CornerRadius::ZERO, p.surface_1);
+                                    }
+                                    let art_r = Rect::from_min_size(
+                                        pos2(
+                                            rect.left() + left_inset + 16.0,
+                                            rect.top() + (row_h - 52.0) * 0.5,
+                                        ),
+                                        vec2(52.0, 52.0),
                                     );
+                                    let cover = covers
+                                        .get(&(pl.id.provider, pl.id.opaque_id.clone()))
+                                        .map(String::as_str);
+                                    let art = app.artwork.get_or_fetch(
+                                        pl.id.provider,
+                                        cover,
+                                        rt,
+                                        Some(ctx),
+                                        reduced_motion,
+                                    );
+                                    paint_cover_art(painter, art_r, 6, art.as_ref(), &pl.name);
+                                    let tx = art_r.right() + 12.0;
+                                    let tw = (rect.right() - tx - 32.0).max(80.0);
+                                    paint_single_line_ellipsis(
+                                        painter,
+                                        pos2(tx, rect.top() + row_h * 0.20),
+                                        tw,
+                                        &pl.name,
+                                        sfont_semibold(15.0, scale),
+                                        p.text_primary,
+                                    );
+                                    paint_single_line_ellipsis(
+                                        painter,
+                                        pos2(tx, rect.top() + row_h * 0.56),
+                                        tw,
+                                        pl.owner.as_deref().unwrap_or("Playlist"),
+                                        sfont_regular(12.5, scale),
+                                        p.text_secondary,
+                                    );
+                                    if resp.has_focus() {
+                                        paint_focus_ring(
+                                            painter,
+                                            rect.shrink(2.0),
+                                            CornerRadius::same(6),
+                                            p.focus_ring,
+                                        );
+                                    }
+                                }
+                                if resp.clicked() {
+                                    deferred = Some(DeferredAction::OpenPlaylist(idx));
                                 }
                             }
-                            if resp.clicked() {
-                                deferred = Some(DeferredAction::OpenPlaylist(idx));
+                        });
+                }
+            }
+            CloudLibraryView::Tracks => {
+                let row_h = (62.0 * scale.max(1.0)).clamp(62.0, 78.0);
+                let active_id = app.active_track_id.as_deref();
+                let tracks: &[Track] = match ws {
+                    #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+                    ActiveWorkspace::Spotify => &app.spotify_tracks[..],
+                    #[cfg(feature = "provider-youtube")]
+                    ActiveWorkspace::YouTube => &app.yt_tracks[..],
+                    ActiveWorkspace::LocalAndRadio => &[],
+                };
+                if tracks.is_empty() {
+                    render_empty_state(ui, p, scale, left_inset, "Keine Titel synchronisiert.");
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt(("cloud_lib_tr_rows", ws as u8))
+                        .max_height(list_h)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show_rows(ui, row_h, tracks.len(), |ui, range| {
+                            for idx in range {
+                                let track = &tracks[idx];
+                                if render_track_row_borrowed(
+                                    &mut app.artwork,
+                                    rt,
+                                    ctx,
+                                    reduced_motion,
+                                    active_id,
+                                    ui,
+                                    p,
+                                    scale,
+                                    usable_w,
+                                    left_inset,
+                                    row_h,
+                                    48.0,
+                                    track,
+                                    show_mono,
+                                ) {
+                                    deferred = Some(DeferredAction::PlayWorkspaceTrack(idx));
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             }
         }
-        CloudLibraryView::Tracks => {
-            let row_h = (62.0 * scale.max(1.0)).clamp(62.0, 78.0);
-            let active_id = app.active_track_id.as_deref();
-            let tracks = match ws {
-                ActiveWorkspace::Spotify => &app.spotify_tracks[..],
-                ActiveWorkspace::YouTube => &app.yt_tracks[..],
-                ActiveWorkspace::LocalAndRadio => &[][..],
-            };
-            if tracks.is_empty() {
-                render_empty_state(ui, p, scale, left_inset, "Keine Titel synchronisiert.");
-            } else {
-                ScrollArea::vertical()
-                    .id_salt(("cloud_lib_tr_rows", ws as u8))
-                    .max_height(list_h)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show_rows(ui, row_h, tracks.len(), |ui, range| {
-                        for idx in range {
-                            let track = &tracks[idx];
-                            if render_track_row_borrowed(
-                                &mut app.artwork,
-                                rt,
-                                ctx,
-                                reduced_motion,
-                                active_id,
-                                ui,
-                                p,
-                                scale,
-                                usable_w,
-                                left_inset,
-                                row_h,
-                                48.0,
-                                track,
-                                show_mono,
-                            ) {
-                                deferred = Some(DeferredAction::PlayWorkspaceTrack(idx));
-                            }
-                        }
-                    });
-            }
-        }
-    }
 
-    apply_deferred_action(app, deferred);
+        apply_deferred_action(app, deferred);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2844,7 +3074,9 @@ fn render_track_row_borrowed(
                 p.text_secondary,
             );
             let badge = match track.id.provider {
+                #[cfg(feature = "provider-youtube")]
                 ProviderId::YouTubeMusic => "YT",
+                #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
                 ProviderId::Spotify => "SPOT",
                 ProviderId::Local => track.codec.as_deref().unwrap_or("PCM"),
                 _ => "AUDIO",
@@ -3152,6 +3384,7 @@ fn render_now_playing_sheet(
     let domain_prov = app.active_domain_provider();
     let (playing, pos_ms, dur_ms) = app.playback_progress();
     let dom = app.ambient_dominant_color();
+    #[cfg(feature = "provider-youtube")]
     let is_yt = app.active_domain == PlaybackDomain::YouTube && app.active_yt_video_id.is_some();
 
     egui::CentralPanel::default()
@@ -3203,7 +3436,9 @@ fn render_now_playing_sheet(
 
             let domain_lbl = match app.active_domain {
                 PlaybackDomain::Local => "ZEROLOG AUDIO ENGINE",
+                #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
                 PlaybackDomain::Spotify => "SPOTIFY",
+                #[cfg(feature = "provider-youtube")]
                 PlaybackDomain::YouTube => "YOUTUBE (OFFIZIELLER PLAYER)",
             };
             ui.painter().text(
@@ -3249,24 +3484,32 @@ fn render_now_playing_sheet(
 
             if is_landscape {
                 // Responsive 2-Column Landscape Now Playing:
-                // Left = artwork / visible >= 240x240 dp YouTube IFrame; Right = Controls + Up Next Queue
+                // Left = artwork (or visible >= 240x240 dp embedded video surface when enabled); Right = Controls + Up Next Queue
                 let col_gap = 20.0;
                 let left_w = ((usable_w - 32.0) * 0.44).clamp(256.0, 380.0);
                 let right_w = (usable_w - 32.0 - left_w - col_gap).max(240.0);
                 let art_size = (left_w - 16.0).min(remaining_h - 12.0).clamp(240.0, 340.0);
+                #[cfg(feature = "provider-youtube")]
                 let mut art_rect_screen = Rect::NOTHING;
 
                 ui.horizontal(|ui| {
                     ui.allocate_exact_size(vec2(insets.left + 16.0, remaining_h), Sense::hover());
 
-                    // Left Column: Art / Visible YouTube IFrame (>= 240x240 dp)
+                    // Left Column: Art / Visible Player Box (>= 240x240 dp)
                     ui.allocate_ui(vec2(left_w, remaining_h), |ui| {
                         ui.vertical_centered(|ui| {
                             vspace(ui, ((remaining_h - art_size) * 0.5).max(4.0));
                             let (art_r, _) =
                                 ui.allocate_exact_size(vec2(art_size, art_size), Sense::hover());
-                            art_rect_screen = art_r;
-                            if is_yt {
+                            #[cfg(feature = "provider-youtube")]
+                            {
+                                art_rect_screen = art_r;
+                            }
+                            #[cfg(feature = "provider-youtube")]
+                            let show_video_box = is_yt;
+                            #[cfg(not(feature = "provider-youtube"))]
+                            let show_video_box = false;
+                            if show_video_box {
                                 ui.painter().rect_filled(
                                     art_r,
                                     CornerRadius::same(10),
@@ -3335,6 +3578,7 @@ fn render_now_playing_sheet(
                 });
 
                 // Compliance: YouTube IFrame stays visible >= 240x240 dp on the left column!
+                #[cfg(feature = "provider-youtube")]
                 app.sync_yt_video_surface(is_yt, art_rect_screen, ctx.pixels_per_point());
             } else {
                 // Portrait Now Playing with Player / Up Next Queue Tabs
@@ -3346,6 +3590,7 @@ fn render_now_playing_sheet(
 
                 match app.now_playing_tab {
                     NowPlayingTab::Player => {
+                        #[cfg(feature = "provider-youtube")]
                         let mut art_rect_screen = Rect::NOTHING;
                         let side = 24.0;
                         let body_w = (usable_w - side * 2.0).max(220.0);
@@ -3369,8 +3614,15 @@ fn render_now_playing_sheet(
                                         vec2(art_size, art_size),
                                         Sense::hover(),
                                     );
-                                    art_rect_screen = art_r;
-                                    if is_yt {
+                                    #[cfg(feature = "provider-youtube")]
+                                    {
+                                        art_rect_screen = art_r;
+                                    }
+                                    #[cfg(feature = "provider-youtube")]
+                                    let show_video_box = is_yt;
+                                    #[cfg(not(feature = "provider-youtube"))]
+                                    let show_video_box = false;
+                                    if show_video_box {
                                         ui.painter().rect_filled(
                                             art_r,
                                             CornerRadius::same(10),
@@ -3421,10 +3673,12 @@ fn render_now_playing_sheet(
                                 vspace(ui, insets.bottom + 24.0);
                             });
 
+                        #[cfg(feature = "provider-youtube")]
                         app.sync_yt_video_surface(is_yt, art_rect_screen, ctx.pixels_per_point());
                     }
                     NowPlayingTab::UpNext => {
                         // Compliance: pause hidden YouTube viewport when Up Next replaces player view
+                        #[cfg(feature = "provider-youtube")]
                         app.sync_yt_video_surface(false, Rect::NOTHING, ctx.pixels_per_point());
                         let list_h = (ui.available_height() - insets.bottom - 12.0).max(160.0);
                         render_up_next_queue_list(
@@ -3509,7 +3763,9 @@ fn render_now_playing_controls_body(
     if let Some(u) = ext_url {
         vspace(ui, 4.0);
         let lbl = match app.active_domain {
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
             PlaybackDomain::Spotify => "In Spotify öffnen",
+            #[cfg(feature = "provider-youtube")]
             PlaybackDomain::YouTube => "Audio-Only in YouTube Music öffnen",
             PlaybackDomain::Local => "Quelle öffnen",
         };
@@ -3986,66 +4242,88 @@ fn render_profile_sheet(
             vspace(ui, 16.0);
             ui.horizontal(|ui| {
                 ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
+                #[cfg(any(
+                    feature = "provider-youtube",
+                    feature = "provider-spotify-gated",
+                    feature = "provider-spotify-live"
+                ))]
+                let accounts_heading = "Konten";
+                #[cfg(not(any(
+                    feature = "provider-youtube",
+                    feature = "provider-spotify-gated",
+                    feature = "provider-spotify-live"
+                )))]
+                let accounts_heading = "Quellen";
                 ui.label(
-                    egui::RichText::new("Konten")
+                    egui::RichText::new(accounts_heading)
                         .font(sfont_semibold(13.0, scale))
                         .color(p.text_secondary),
                 );
             });
             vspace(ui, 6.0);
 
-            let (yt_dot, _) = mode_accent(LayoutMode::Discovery, app.theme_mode);
-            let yt_sub = match &app.youtube_state {
-                ConnectionState::Connected => {
-                    format!("Verbunden · {} Playlists", app.yt_playlists.len())
+            #[cfg(feature = "provider-youtube")]
+            {
+                let (yt_dot, _) = mode_accent(LayoutMode::Discovery, app.theme_mode);
+                let yt_sub = match &app.youtube_state {
+                    ConnectionState::Connected => {
+                        format!("Verbunden · {} Playlists", app.yt_playlists.len())
+                    }
+                    ConnectionState::Expired => "Sitzung abgelaufen — neu anmelden".to_string(),
+                    ConnectionState::Unavailable(_) => "Freigabe ausstehend".to_string(),
+                    ConnectionState::Cancelled => "Anmeldung abgebrochen".to_string(),
+                    ConnectionState::Denied(_) => "Zugriff verweigert".to_string(),
+                    ConnectionState::Disconnected => {
+                        "Offizielles Google OAuth / YouTube".to_string()
+                    }
+                };
+                match render_account_row(
+                    ui,
+                    w,
+                    p,
+                    scale,
+                    "YouTube Music",
+                    &yt_sub,
+                    yt_dot,
+                    app.is_youtube_connected(),
+                ) {
+                    Some(AccountAction::Connect) => app.start_youtube_one_click_login(),
+                    Some(AccountAction::Sync) => app.sync_youtube_library(),
+                    Some(AccountAction::Disconnect) => app.disconnect_youtube(),
+                    None => {}
                 }
-                ConnectionState::Expired => "Sitzung abgelaufen — neu anmelden".to_string(),
-                ConnectionState::Unavailable(_) => "Freigabe ausstehend".to_string(),
-                ConnectionState::Cancelled => "Anmeldung abgebrochen".to_string(),
-                ConnectionState::Denied(_) => "Zugriff verweigert".to_string(),
-                ConnectionState::Disconnected => "Offizielles Google OAuth / YouTube".to_string(),
-            };
-            match render_account_row(
-                ui,
-                w,
-                p,
-                scale,
-                "YouTube Music",
-                &yt_sub,
-                yt_dot,
-                app.is_youtube_connected(),
-            ) {
-                Some(AccountAction::Connect) => app.start_youtube_one_click_login(),
-                Some(AccountAction::Sync) => app.sync_youtube_library(),
-                Some(AccountAction::Disconnect) => app.disconnect_youtube(),
-                None => {}
             }
 
-            let (sp_dot, _) = mode_accent(LayoutMode::Library, app.theme_mode);
-            let sp_sub = match &app.spotify_state {
-                ConnectionState::Connected if SPOTIFY_LIVE_API_ENABLED => {
-                    format!("Verbunden · {} Playlists", app.spotify_playlists.len())
+            #[cfg(any(feature = "provider-spotify-gated", feature = "provider-spotify-live"))]
+            {
+                let (sp_dot, _) = mode_accent(LayoutMode::Library, app.theme_mode);
+                let sp_sub = match &app.spotify_state {
+                    ConnectionState::Connected if SPOTIFY_LIVE_API_ENABLED => {
+                        format!("Verbunden · {} Playlists", app.spotify_playlists.len())
+                    }
+                    ConnectionState::Expired => "Sitzung abgelaufen — neu anmelden".to_string(),
+                    ConnectionState::Unavailable(_) => {
+                        "Freigabe ausstehend (Policy III.5)".to_string()
+                    }
+                    ConnectionState::Cancelled => "Anmeldung abgebrochen".to_string(),
+                    ConnectionState::Denied(_) => "Zugriff verweigert".to_string(),
+                    _ => "Offizielles Spotify OAuth 2.0 PKCE".to_string(),
+                };
+                match render_account_row(
+                    ui,
+                    w,
+                    p,
+                    scale,
+                    "Spotify",
+                    &sp_sub,
+                    sp_dot,
+                    app.is_spotify_connected(),
+                ) {
+                    Some(AccountAction::Connect) => app.start_spotify_one_click_login(),
+                    Some(AccountAction::Sync) => app.sync_spotify_library(),
+                    Some(AccountAction::Disconnect) => app.disconnect_spotify(),
+                    None => {}
                 }
-                ConnectionState::Expired => "Sitzung abgelaufen — neu anmelden".to_string(),
-                ConnectionState::Unavailable(_) => "Freigabe ausstehend (Policy III.5)".to_string(),
-                ConnectionState::Cancelled => "Anmeldung abgebrochen".to_string(),
-                ConnectionState::Denied(_) => "Zugriff verweigert".to_string(),
-                _ => "Offizielles Spotify OAuth 2.0 PKCE".to_string(),
-            };
-            match render_account_row(
-                ui,
-                w,
-                p,
-                scale,
-                "Spotify",
-                &sp_sub,
-                sp_dot,
-                app.is_spotify_connected(),
-            ) {
-                Some(AccountAction::Connect) => app.start_spotify_one_click_login(),
-                Some(AccountAction::Sync) => app.sync_spotify_library(),
-                Some(AccountAction::Disconnect) => app.disconnect_spotify(),
-                None => {}
             }
 
             let (loc_dot, _) = mode_accent(LayoutMode::Classic, app.theme_mode);
@@ -4070,9 +4348,28 @@ fn render_profile_sheet(
                 w,
                 p,
                 scale,
-                Icon::Settings,
-                "Einstellungen (OAuth Client ID, Design, Cache)",
+                Icon::Transfer,
+                "Import / Export (JSON, CSV, M3U8, Takeout)",
             ) {
+                app.profile_sheet_open = false;
+                app.transfer_sheet_open = true;
+            }
+            if render_sheet_nav_row(
+                ui,
+                w,
+                p,
+                scale,
+                Icon::Download,
+                "Downloads (Offline-Vault & Speicher)",
+            ) {
+                app.profile_sheet_open = false;
+                app.offline_sheet_open = true;
+            }
+            #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+            let settings_nav_label = "Einstellungen (OAuth Client ID, Design, Leistung)";
+            #[cfg(not(any(feature = "provider-youtube", feature = "provider-spotify-live")))]
+            let settings_nav_label = "Einstellungen (Design, Textgröße, Leistung)";
+            if render_sheet_nav_row(ui, w, p, scale, Icon::Settings, settings_nav_label) {
                 app.profile_sheet_open = false;
                 app.settings_sheet_open = true;
             }
@@ -4087,14 +4384,19 @@ fn render_profile_sheet(
                 app.profile_sheet_open = false;
                 app.eq_sheet_open = true;
             }
-            if render_sheet_nav_row(
-                ui,
-                w,
-                p,
-                scale,
-                Icon::Library,
-                "Datenschutz, Lizenzen & Drittanbieter",
-            ) {
+            #[cfg(any(
+                feature = "provider-youtube",
+                feature = "provider-spotify-gated",
+                feature = "provider-spotify-live"
+            ))]
+            let privacy_nav_label = "Datenschutz, Lizenzen & Drittanbieter";
+            #[cfg(not(any(
+                feature = "provider-youtube",
+                feature = "provider-spotify-gated",
+                feature = "provider-spotify-live"
+            )))]
+            let privacy_nav_label = "Datenschutz & Lizenzen";
+            if render_sheet_nav_row(ui, w, p, scale, Icon::Library, privacy_nav_label) {
                 app.profile_sheet_open = false;
                 app.privacy_sheet_open = true;
             }
@@ -4162,13 +4464,18 @@ fn render_settings_sheet(
     insets: SafeInsets,
 ) {
     let mut open = app.settings_sheet_open;
+    #[cfg(feature = "provider-youtube")]
     let mut save_and_connect_youtube = false;
+    #[cfg(feature = "provider-youtube")]
     let mut clear_youtube_client_id = false;
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     let mut save_and_connect_spotify = false;
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     let mut clear_spotify_client_id = false;
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     let mut copied_redirect_uri = false;
+    let mut open_transfer_from_settings = false;
+    let mut open_offline_from_settings = false;
 
     render_modal_sheet(
         ctx,
@@ -4189,144 +4496,152 @@ fn render_settings_sheet(
                     ui.set_width(content_w);
 
                     // 0. Developer / Internal Test OAuth (PKCE S256) — Android Keystore only
-                    let card_stroke = if app.oauth_setup_highlight {
-                        Stroke::new(2.0_f32, p.accent)
-                    } else {
-                        p.border_stroke()
-                    };
-                    egui::Frame::new()
-                        .fill(p.surface_2)
-                        .stroke(card_stroke)
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(12, 12))
-                        .show(ui, |ui| {
-                            let card_w = (content_w - 24.0).max(160.0);
-                            ui.set_width(card_w);
-                            ui.label(
-                                egui::RichText::new("Developer / Internal Test OAuth (PKCE S256)")
-                                    .font(sfont_semibold(14.0, scale))
-                                    .color(p.text_primary),
-                            );
-                            vspace(ui, 6.0);
-                            ui.label(
-                                egui::RichText::new("Redirect URI:")
-                                    .font(sfont_medium(12.0, scale))
-                                    .color(p.text_secondary),
-                            );
-                            vspace(ui, 4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                egui::Frame::new()
-                                    .fill(p.surface_1)
-                                    .stroke(p.border_stroke())
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(MOBILE_OAUTH_REDIRECT_URI)
-                                                .font(sfont_mono(12.5, scale))
-                                                .color(p.text_primary),
-                                        );
-                                    });
-                                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                                if small_pill_button(
-                                    ui,
-                                    "Copy Redirect URI",
-                                    p.surface_1,
-                                    p.text_primary,
-                                    Some(p.border_stroke()),
-                                    p.focus_ring,
-                                    scale,
-                                )
-                                .clicked()
-                                {
-                                    ui.ctx().copy_text(MOBILE_OAUTH_REDIRECT_URI.to_string());
-                                    copied_redirect_uri = true;
-                                }
-                            });
-
-                            vspace(ui, 12.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Google OAuth Client ID (*.apps.googleusercontent.com)",
-                                )
-                                .font(sfont_medium(12.5, scale))
-                                .color(p.text_primary),
-                            );
-                            vspace(ui, 6.0);
-                            egui::Frame::new()
-                                .fill(p.surface_1)
-                                .stroke(p.border_stroke())
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(10, 10))
-                                .show(ui, |ui| {
-                                    ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
-                                    ui.add(
-                                        TextEdit::singleline(&mut app.youtube_client_id_input)
-                                            .id_salt("mobile_youtube_client_id")
-                                            .frame(false)
-                                            .font(sfont_mono(12.5, scale))
-                                            .text_color(p.text_primary)
-                                            .hint_text("1234567890-xxxx.apps.googleusercontent.com")
-                                            .min_size(vec2(
-                                                (card_w - 24.0).max(140.0),
-                                                (MIN_TOUCH_TARGET_DP - 20.0).max(28.0),
-                                            )),
-                                    );
-                                });
-                            vspace(ui, 8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if small_pill_button(
-                                    ui,
-                                    "Save & Connect YouTube",
-                                    p.accent,
-                                    p.on_accent,
-                                    None,
-                                    p.focus_ring,
-                                    scale,
-                                )
-                                .clicked()
-                                {
-                                    save_and_connect_youtube = true;
-                                }
-                                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                                if small_pill_button(
-                                    ui,
-                                    "Clear",
-                                    p.surface_1,
-                                    p.text_secondary,
-                                    Some(p.border_stroke()),
-                                    p.focus_ring,
-                                    scale,
-                                )
-                                .clicked()
-                                {
-                                    clear_youtube_client_id = true;
-                                }
-                            });
-
-                            #[cfg(any(
-                                feature = "spotify-standalone",
-                                feature = "spotify-approved-combined"
-                            ))]
-                            {
-                                vspace(ui, 12.0);
+                    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+                    {
+                        let card_stroke = if app.oauth_setup_highlight {
+                            Stroke::new(2.0_f32, p.accent)
+                        } else {
+                            p.border_stroke()
+                        };
+                        egui::Frame::new()
+                            .fill(p.surface_2)
+                            .stroke(card_stroke)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(12, 12))
+                            .show(ui, |ui| {
+                                let card_w = (content_w - 24.0).max(160.0);
+                                ui.set_width(card_w);
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Spotify Developer Client ID (32-char hex)",
-                                    )
-                                    .font(sfont_medium(12.5, scale))
-                                    .color(p.text_primary),
+                                    egui::RichText::new("Developer / Internal Test OAuth (PKCE S256)")
+                                        .font(sfont_semibold(14.0, scale))
+                                        .color(p.text_primary),
                                 );
                                 vspace(ui, 6.0);
-                                egui::Frame::new()
-                                    .fill(p.surface_1)
-                                    .stroke(p.border_stroke())
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::symmetric(10, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
-                                        ui.add(
-                                            TextEdit::singleline(&mut app.spotify_client_id_input)
+                                ui.label(
+                                    egui::RichText::new("Redirect URI:")
+                                        .font(sfont_medium(12.0, scale))
+                                        .color(p.text_secondary),
+                                );
+                                vspace(ui, 4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::Frame::new()
+                                        .fill(p.surface_1)
+                                        .stroke(p.border_stroke())
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(MOBILE_OAUTH_REDIRECT_URI)
+                                                    .font(sfont_mono(12.5, scale))
+                                                    .color(p.text_primary),
+                                            );
+                                        });
+                                    ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                    if small_pill_button(
+                                        ui,
+                                        "Copy Redirect URI",
+                                        p.surface_1,
+                                        p.text_primary,
+                                        Some(p.border_stroke()),
+                                        p.focus_ring,
+                                        scale,
+                                    )
+                                    .clicked()
+                                    {
+                                        ui.ctx().copy_text(MOBILE_OAUTH_REDIRECT_URI.to_string());
+                                        copied_redirect_uri = true;
+                                    }
+                                });
+
+                                #[cfg(feature = "provider-youtube")]
+                                {
+                                    vspace(ui, 12.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Google OAuth Client ID (*.apps.googleusercontent.com)",
+                                        )
+                                        .font(sfont_medium(12.5, scale))
+                                        .color(p.text_primary),
+                                    );
+                                    vspace(ui, 6.0);
+                                    egui::Frame::new()
+                                        .fill(p.surface_1)
+                                        .stroke(p.border_stroke())
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(10, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
+                                            ui.add(
+                                                TextEdit::singleline(
+                                                    &mut app.youtube_client_id_input,
+                                                )
+                                                .id_salt("mobile_youtube_client_id")
+                                                .frame(false)
+                                                .font(sfont_mono(12.5, scale))
+                                                .text_color(p.text_primary)
+                                                .hint_text(
+                                                    "1234567890-xxxx.apps.googleusercontent.com",
+                                                )
+                                                .min_size(vec2(
+                                                    (card_w - 24.0).max(140.0),
+                                                    (MIN_TOUCH_TARGET_DP - 20.0).max(28.0),
+                                                )),
+                                            );
+                                        });
+                                    vspace(ui, 8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if small_pill_button(
+                                            ui,
+                                            "Save & Connect YouTube",
+                                            p.accent,
+                                            p.on_accent,
+                                            None,
+                                            p.focus_ring,
+                                            scale,
+                                        )
+                                        .clicked()
+                                        {
+                                            save_and_connect_youtube = true;
+                                        }
+                                        ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                        if small_pill_button(
+                                            ui,
+                                            "Clear",
+                                            p.surface_1,
+                                            p.text_secondary,
+                                            Some(p.border_stroke()),
+                                            p.focus_ring,
+                                            scale,
+                                        )
+                                        .clicked()
+                                        {
+                                            clear_youtube_client_id = true;
+                                        }
+                                    });
+                                }
+
+                                #[cfg(feature = "provider-spotify-live")]
+                                {
+                                    vspace(ui, 12.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Spotify Developer Client ID (32-char hex)",
+                                        )
+                                        .font(sfont_medium(12.5, scale))
+                                        .color(p.text_primary),
+                                    );
+                                    vspace(ui, 6.0);
+                                    egui::Frame::new()
+                                        .fill(p.surface_1)
+                                        .stroke(p.border_stroke())
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(10, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_height((MIN_TOUCH_TARGET_DP - 20.0).max(28.0));
+                                            ui.add(
+                                                TextEdit::singleline(
+                                                    &mut app.spotify_client_id_input,
+                                                )
                                                 .id_salt("mobile_spotify_client_id")
                                                 .frame(false)
                                                 .font(sfont_mono(12.5, scale))
@@ -4336,54 +4651,55 @@ fn render_settings_sheet(
                                                     (card_w - 24.0).max(140.0),
                                                     (MIN_TOUCH_TARGET_DP - 20.0).max(28.0),
                                                 )),
-                                        );
+                                            );
+                                        });
+                                    vspace(ui, 8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if small_pill_button(
+                                            ui,
+                                            "Save & Connect Spotify",
+                                            p.accent,
+                                            p.on_accent,
+                                            None,
+                                            p.focus_ring,
+                                            scale,
+                                        )
+                                        .clicked()
+                                        {
+                                            save_and_connect_spotify = true;
+                                        }
+                                        ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                                        if small_pill_button(
+                                            ui,
+                                            "Clear",
+                                            p.surface_1,
+                                            p.text_secondary,
+                                            Some(p.border_stroke()),
+                                            p.focus_ring,
+                                            scale,
+                                        )
+                                        .clicked()
+                                        {
+                                            clear_spotify_client_id = true;
+                                        }
                                     });
-                                vspace(ui, 8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if small_pill_button(
-                                        ui,
-                                        "Save & Connect Spotify",
-                                        p.accent,
-                                        p.on_accent,
-                                        None,
-                                        p.focus_ring,
-                                        scale,
-                                    )
-                                    .clicked()
-                                    {
-                                        save_and_connect_spotify = true;
-                                    }
-                                    ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                                    if small_pill_button(
-                                        ui,
-                                        "Clear",
-                                        p.surface_1,
-                                        p.text_secondary,
-                                        Some(p.border_stroke()),
-                                        p.focus_ring,
-                                        scale,
-                                    )
-                                    .clicked()
-                                    {
-                                        clear_spotify_client_id = true;
-                                    }
-                                });
-                            }
+                                }
 
-                            vspace(ui, 10.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(
-                                        "Public OAuth PKCE Client ID (no client secret). Stored in Android Keystore (AES-256-GCM). Required for personal Developer Mode testing prior to public provider approval.",
+                                vspace(ui, 10.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Public OAuth PKCE Client ID (no client secret). Stored in Android Keystore (AES-256-GCM). Required for personal Developer Mode testing prior to public provider approval.",
+                                        )
+                                        .font(sfont_regular(11.5, scale))
+                                        .color(p.text_muted),
                                     )
-                                    .font(sfont_regular(11.5, scale))
-                                    .color(p.text_muted),
-                                )
-                                .wrap(),
-                            );
-                        });
+                                    .wrap(),
+                                );
+                            });
 
-                    vspace(ui, 16.0);
+                        vspace(ui, 16.0);
+                    }
 
                     // 1. Theme Mode (Dark / Light / High Contrast)
                     ui.label(
@@ -4478,6 +4794,138 @@ fn render_settings_sheet(
 
                     vspace(ui, 16.0);
 
+                    // 3b. Adaptive Performance Profiles & Opt-In Local Perf HUD (`music-power`)
+                    ui.label(
+                        egui::RichText::new("Leistung & Energieprofil (Adaptive Performance)")
+                            .font(sfont_semibold(13.5, scale))
+                            .color(p.text_secondary),
+                    );
+                    vspace(ui, 8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (prof, lbl) in [
+                            (PerformanceProfile::Automatic, "Automatisch"),
+                            (PerformanceProfile::Balanced, "Ausgewogen"),
+                            (PerformanceProfile::Eco, "Eco"),
+                            (PerformanceProfile::ExtremePerformance, "Extreme Performance"),
+                        ] {
+                            if filter_chip(
+                                ui,
+                                lbl,
+                                app.performance_profile == prof,
+                                ChipStyle::OutlinedSurface,
+                                p,
+                                scale,
+                            )
+                            .clicked()
+                            {
+                                app.set_performance_profile(prof);
+                            }
+                        }
+                    });
+                    vspace(ui, 6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Aktiv: {} · RAM: {} MiB ({}) · Cover-Budget: {} MiB · Static Idle: 0 Hz",
+                                app.resource_budget.effective_profile.display_name(),
+                                app.system_capabilities.total_ram_mib,
+                                app.system_capabilities.memory_tier.as_str(),
+                                app.resource_budget.artwork_gpu_cache_mib,
+                            ))
+                            .font(sfont_mono(11.5, scale))
+                            .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(warn) = app.performance_profile.warning() {
+                        vspace(ui, 8.0);
+                        egui::Frame::new()
+                            .fill(blend_color(p.surface_2, p.warning, 0.16))
+                            .stroke(Stroke::new(1.25_f32, p.warning))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 20.0).max(160.0));
+                                ui.label(
+                                    egui::RichText::new(format!("⚠ {}", warn.title))
+                                        .font(sfont_semibold(12.5, scale))
+                                        .color(p.warning),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{} {}",
+                                            warn.battery_warning, warn.thermal_warning
+                                        ))
+                                        .font(sfont_regular(11.5, scale))
+                                        .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+
+                    vspace(ui, 10.0);
+                    let hud_on = app.perf_hud.is_enabled();
+                    if filter_chip(
+                        ui,
+                        if hud_on {
+                            "Diagnose-Perf-HUD (Lokal): EIN (0 Telemetrie)"
+                        } else {
+                            "Diagnose-Perf-HUD (Lokal): AUS (Opt-In)"
+                        },
+                        hud_on,
+                        ChipStyle::OutlinedSurface,
+                        p,
+                        scale,
+                    )
+                    .clicked()
+                    {
+                        app.set_perf_hud_enabled(!hud_on);
+                    }
+
+                    vspace(ui, 16.0);
+
+                    // 3c. Direct entry points for Import / Export & Downloads
+                    ui.label(
+                        egui::RichText::new("Portabilität & Offline-Downloads")
+                            .font(sfont_semibold(13.5, scale))
+                            .color(p.text_secondary),
+                    );
+                    vspace(ui, 8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        if small_pill_button(
+                            ui,
+                            "Import / Export",
+                            p.surface_2,
+                            p.text_primary,
+                            Some(p.border_stroke()),
+                            p.focus_ring,
+                            scale,
+                        )
+                        .clicked()
+                        {
+                            open_transfer_from_settings = true;
+                        }
+                        if small_pill_button(
+                            ui,
+                            "Downloads",
+                            p.surface_2,
+                            p.text_primary,
+                            Some(p.border_stroke()),
+                            p.focus_ring,
+                            scale,
+                        )
+                        .clicked()
+                        {
+                            open_offline_from_settings = true;
+                        }
+                    });
+
+                    vspace(ui, 16.0);
+
                     // 4. Artwork Cache Purge
                     let mb = app.artwork.current_bytes() as f64 / (1024.0 * 1024.0);
                     ui.label(
@@ -4509,17 +4957,39 @@ fn render_settings_sheet(
     );
     if !open {
         app.settings_sheet_open = false;
-        app.oauth_setup_highlight = false;
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        {
+            app.oauth_setup_highlight = false;
+        }
     }
+    if open_transfer_from_settings {
+        app.settings_sheet_open = false;
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        {
+            app.oauth_setup_highlight = false;
+        }
+        app.transfer_sheet_open = true;
+    } else if open_offline_from_settings {
+        app.settings_sheet_open = false;
+        #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
+        {
+            app.oauth_setup_highlight = false;
+        }
+        app.offline_sheet_open = true;
+    }
+    #[cfg(any(feature = "provider-youtube", feature = "provider-spotify-live"))]
     if copied_redirect_uri {
         app.notify(format!("Redirect URI kopiert: {MOBILE_OAUTH_REDIRECT_URI}"));
     }
-    if clear_youtube_client_id {
-        app.clear_youtube_client_id();
-    } else if save_and_connect_youtube && app.save_youtube_client_id() {
-        app.start_youtube_one_click_login();
+    #[cfg(feature = "provider-youtube")]
+    {
+        if clear_youtube_client_id {
+            app.clear_youtube_client_id();
+        } else if save_and_connect_youtube && app.save_youtube_client_id() {
+            app.start_youtube_one_click_login();
+        }
     }
-    #[cfg(any(feature = "spotify-standalone", feature = "spotify-approved-combined"))]
+    #[cfg(feature = "provider-spotify-live")]
     {
         if clear_spotify_client_id {
             app.clear_spotify_client_id();
@@ -4538,6 +5008,19 @@ fn render_privacy_sheet(
     insets: SafeInsets,
 ) {
     let mut open = app.privacy_sheet_open;
+    #[cfg(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    ))]
+    let sheet_title = "Datenschutz & Drittanbieter";
+    #[cfg(not(any(
+        feature = "provider-youtube",
+        feature = "provider-spotify-gated",
+        feature = "provider-spotify-live"
+    )))]
+    let sheet_title = "Datenschutz & Lizenzen";
+
     render_modal_sheet(
         ctx,
         p,
@@ -4545,7 +5028,7 @@ fn render_privacy_sheet(
         screen,
         insets,
         "privacy",
-        "Datenschutz & Drittanbieter",
+        sheet_title,
         0.74,
         580.0,
         &mut open,
@@ -4555,51 +5038,109 @@ fn render_privacy_sheet(
                 ui.allocate_exact_size(vec2(20.0, 1.0), Sense::hover());
                 ui.vertical(|ui| {
                     ui.set_width(content_w);
+                    #[cfg(all(
+                        feature = "provider-youtube",
+                        any(
+                            feature = "provider-spotify-gated",
+                            feature = "provider-spotify-live"
+                        )
+                    ))]
+                    let privacy_copy = "• Keine ZeroLog-Telemetrie, kein ZeroLog-Konto, kein Tracking.\n\
+                        • OAuth-Tokens werden ausschliesslich im Android Keystore (AES-256-GCM) gespeichert — niemals im Klartext.\n\
+                        • Beim Trennen oder bei Sitzungsablauf (HTTP 401) werden lokale Tokens, Cover-Caches & Metadaten sofort gelöscht.\n\
+                        • Drittanbieter (Spotify, Google/YouTube) erheben gemäss ihren eigenen Richtlinien Daten, wenn du dein Konto verbindest.\n\
+                        • Kontakt für Rechteinhaber, Compliance & Sicherheit: info@zerolog.ch\n\
+                        • Lizenz: MIT (ZeroLog-Code); Schriften: Figtree & JetBrains Mono (SIL OFL 1.1).";
+                    #[cfg(all(
+                        feature = "provider-youtube",
+                        not(any(
+                            feature = "provider-spotify-gated",
+                            feature = "provider-spotify-live"
+                        ))
+                    ))]
+                    let privacy_copy = "• Keine ZeroLog-Telemetrie, kein ZeroLog-Konto, kein Tracking.\n\
+                        • OAuth-Tokens werden ausschliesslich im Android Keystore (AES-256-GCM) gespeichert — niemals im Klartext.\n\
+                        • Beim Trennen oder bei Sitzungsablauf (HTTP 401) werden lokale Tokens, Cover-Caches & Metadaten sofort gelöscht.\n\
+                        • Drittanbieter (Google/YouTube) erheben gemäss ihren eigenen Richtlinien Daten, wenn du dein Konto verbindest.\n\
+                        • Kontakt für Rechteinhaber, Compliance & Sicherheit: info@zerolog.ch\n\
+                        • Lizenz: MIT (ZeroLog-Code); Schriften: Figtree & JetBrains Mono (SIL OFL 1.1).";
+                    #[cfg(all(
+                        not(feature = "provider-youtube"),
+                        any(
+                            feature = "provider-spotify-gated",
+                            feature = "provider-spotify-live"
+                        )
+                    ))]
+                    let privacy_copy = "• Keine ZeroLog-Telemetrie, kein ZeroLog-Konto, kein Tracking.\n\
+                        • OAuth-Tokens werden ausschliesslich im Android Keystore (AES-256-GCM) gespeichert — niemals im Klartext.\n\
+                        • Beim Trennen oder bei Sitzungsablauf (HTTP 401) werden lokale Tokens, Cover-Caches & Metadaten sofort gelöscht.\n\
+                        • Drittanbieter (Spotify) erheben gemäss ihren eigenen Richtlinien Daten, wenn du dein Konto verbindest.\n\
+                        • Kontakt für Rechteinhaber, Compliance & Sicherheit: info@zerolog.ch\n\
+                        • Lizenz: MIT (ZeroLog-Code); Schriften: Figtree & JetBrains Mono (SIL OFL 1.1).";
+                    #[cfg(not(any(
+                        feature = "provider-youtube",
+                        feature = "provider-spotify-gated",
+                        feature = "provider-spotify-live"
+                    )))]
+                    let privacy_copy = "• Keine ZeroLog-Telemetrie, kein ZeroLog-Konto, kein Tracking.\n\
+                        • Core Edition: 100% lokal (Gerätemusik, Live-Radio, Offline-Portabilität) — keine kommerziellen Cloud-Provider einkompiliert.\n\
+                        • Kontakt für Rechteinhaber, Compliance & Sicherheit: info@zerolog.ch\n\
+                        • Lizenz: MIT (ZeroLog-Code); Schriften: Figtree & JetBrains Mono (SIL OFL 1.1).";
+
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(
-                                "• Keine ZeroLog-Telemetrie, kein ZeroLog-Konto, kein Tracking.\n\
-                                 • OAuth-Tokens werden ausschliesslich im Android Keystore (AES-256-GCM) gespeichert — niemals im Klartext.\n\
-                                 • Beim Trennen oder bei Sitzungsablauf (HTTP 401) werden lokale Tokens, Cover-Caches & Metadaten sofort gelöscht.\n\
-                                 • Drittanbieter (Spotify, Google/YouTube) erheben gemäss ihren eigenen Richtlinien Daten, wenn du dein Konto verbindest.\n\
-                                 • Kontakt für Rechteinhaber, Compliance & Sicherheit: info@zerolog.ch\n\
-                                 • Lizenz: MIT (ZeroLog-Code); Schriften: Figtree & JetBrains Mono (SIL OFL 1.1).",
-                            )
-                            .font(sfont_regular(13.0, scale))
-                            .color(p.text_secondary),
+                            egui::RichText::new(privacy_copy)
+                                .font(sfont_regular(13.0, scale))
+                                .color(p.text_secondary),
                         )
                         .wrap(),
                     );
-                    vspace(ui, 14.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if small_pill_button(
-                            ui,
-                            "Spotify Rechte widerrufen",
-                            p.surface_2,
-                            p.text_primary,
-                            Some(p.border_stroke()),
-                            p.focus_ring,
-                            scale,
-                        )
-                        .clicked()
-                        {
-                            open_external_url("https://www.spotify.com/account/apps/");
-                        }
-                        ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
-                        if small_pill_button(
-                            ui,
-                            "Google Rechte widerrufen",
-                            p.surface_2,
-                            p.text_primary,
-                            Some(p.border_stroke()),
-                            p.focus_ring,
-                            scale,
-                        )
-                        .clicked()
-                        {
-                            open_external_url("https://myaccount.google.com/permissions");
-                        }
-                    });
+                    #[cfg(any(
+                        feature = "provider-youtube",
+                        feature = "provider-spotify-gated",
+                        feature = "provider-spotify-live"
+                    ))]
+                    {
+                        vspace(ui, 14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            #[cfg(any(
+                                feature = "provider-spotify-gated",
+                                feature = "provider-spotify-live"
+                            ))]
+                            {
+                                if small_pill_button(
+                                    ui,
+                                    "Spotify Rechte widerrufen",
+                                    p.surface_2,
+                                    p.text_primary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    open_external_url("https://www.spotify.com/account/apps/");
+                                }
+                                ui.allocate_exact_size(vec2(8.0, 1.0), Sense::hover());
+                            }
+                            #[cfg(feature = "provider-youtube")]
+                            {
+                                if small_pill_button(
+                                    ui,
+                                    "Google Rechte widerrufen",
+                                    p.surface_2,
+                                    p.text_primary,
+                                    Some(p.border_stroke()),
+                                    p.focus_ring,
+                                    scale,
+                                )
+                                .clicked()
+                                {
+                                    open_external_url("https://myaccount.google.com/permissions");
+                                }
+                            }
+                        });
+                    }
                 });
             });
         },
@@ -4920,4 +5461,78 @@ fn render_snackbar(
                 p.text_primary,
             );
         });
+}
+
+/// Strictly opt-in local diagnostic Perf HUD pill (top-right, respecting `insets.top` & `insets.right`).
+///
+/// Displays active performance profile, frame time ms / smoothed FPS, and `/proc/self/status` `VmRSS` MiB.
+/// Zero telemetry egress, `interactable(false)` so touch input always passes through cleanly.
+fn render_local_perf_hud_pill(
+    app: &MobileMusicApp,
+    ctx: &egui::Context,
+    p: LookPalette,
+    scale: f32,
+    screen: Rect,
+    insets: SafeInsets,
+) {
+    if !app.perf_hud.is_enabled() {
+        return;
+    }
+    let snap = app.perf_hud_snapshot();
+    let prof_short = match snap.active_profile {
+        PerformanceProfile::Automatic => "Auto",
+        PerformanceProfile::Balanced => "Bal",
+        PerformanceProfile::Eco => "Eco",
+        PerformanceProfile::ExtremePerformance => "Extreme",
+    };
+    let press_col = match snap.memory_pressure {
+        MemoryPressureLevel::Normal => p.success,
+        MemoryPressureLevel::Elevated => p.warning,
+        MemoryPressureLevel::Critical => p.danger,
+    };
+    let hud_text = format!(
+        "{prof_short} · {:.1}ms ({:.0}fps) · {:.1}MiB",
+        snap.mean_ms, snap.live_fps, snap.current_rss_mib
+    );
+
+    let usable_w = (screen.width() - insets.left - insets.right).max(180.0);
+    let pill_w = (usable_w - 24.0).clamp(160.0, 286.0);
+    let pill_h = 26.0;
+    let pos = pos2(
+        (screen.right() - insets.right - 12.0 - pill_w).max(screen.left() + insets.left + 8.0),
+        screen.top() + insets.top + 6.0,
+    );
+
+    let area_resp = egui::Area::new(Id::new("mobile_local_perf_hud_pill"))
+        .order(Order::Foreground)
+        .interactable(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+            resp.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Label,
+                    true,
+                    format!("Lokales Diagnose-Perf-HUD (0 Telemetrie): {hud_text}"),
+                )
+            });
+            ui.painter().rect(
+                r,
+                CornerRadius::same(13),
+                Color32::from_rgba_unmultiplied(p.surface_2.r(), p.surface_2.g(), p.surface_2.b(), 236),
+                Stroke::new(1.0_f32, press_col),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .circle_filled(pos2(r.left() + 10.0, r.center().y), 3.5, press_col);
+            paint_single_line_ellipsis(
+                ui.painter(),
+                pos2(r.left() + 19.0, r.top() + 5.5),
+                (pill_w - 28.0).max(80.0),
+                &hud_text,
+                sfont_mono(11.5, scale.min(1.05)),
+                p.text_primary,
+            );
+        });
+    ctx.move_to_top(area_resp.response.layer_id);
 }
