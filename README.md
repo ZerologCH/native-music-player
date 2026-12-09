@@ -1,6 +1,6 @@
 # ZeroLog Music
 
-> **ZeroLog Music is a free, open-source native Rust music player for Windows, Linux, and Android 16 — built with Concept A ("ZeroLog Swiss Console") precision design, local 100k-track playback, zero Electron, zero ZeroLog telemetry, and strict provider compliance. MIT licensed.**
+> **ZeroLog Music is a free, MIT-licensed native Rust music player for Windows, Linux, and Android 16 with local 100k-track playback, zero Electron, zero ZeroLog telemetry, and strict provider compliance.**
 
 Built in pure Rust with **`egui`/`eframe` 0.31**, **`wgpu` 24 (DX12 / Vulkan / iGPU-preferred)**, **`Symphonia`**, **SQLite FTS5**, and **WASAPI / PipeWire / Oboe (AAudio)**, ZeroLog Music delivers responsive high-refresh-rate rendering, true `0 Hz` render-on-demand idle behavior, low memory overhead, and full offline local playback without shipping an embedded browser runtime.
 
@@ -17,7 +17,7 @@ Built in pure Rust with **`egui`/`eframe` 0.31**, **`wgpu` 24 (DX12 / Vulkan / i
 
 ## Key Features
 
-- **Concept A — "ZeroLog Swiss Console" Visual Identity (WCAG 2.2 AA):**
+- **Swiss Console Visual Identity (WCAG 2.2 AA):**
   - Clean neutral matte dark/light surfaces, crisp `1 px` structural hierarchy, `Figtree` + tabular `JetBrains Mono` typography, visible keyboard focus rings, AccessKit screen-reader semantics, a collapsible **Queue Drawer**, and an optional **OKLCH-clamped artwork tint** that preserves contrast guarantees.
 - **Three Neutral Layouts — Instant Live Switch Without Stopping Playback:**
   - **`Library`** (`Ctrl+1` / `Alt+1`): Card-driven library layout with quick-access grid, shelves, and virtualized track table.
@@ -38,7 +38,7 @@ Built in pure Rust with **`egui`/`eframe` 0.31**, **`wgpu` 24 (DX12 / Vulkan / i
 
 ## Integration Availability & Compliance Status
 
-| Integration | Status in `feat/compliance-security-v021` | Playback & API Path | Notes / External Gates |
+| Integration | Current Status | Playback & API Path | Notes / External Gates |
 |---|---|---|---|
 | **Local Audio (`FLAC`/`MP3`/`AAC`/`OGG`/`WAV`)** | **`Available`** | Native `Symphonia` + 10-band EQ + WASAPI/PipeWire/AAudio | Works 100% offline with zero external accounts |
 | **Public Internet Radio** | **`Available`** | Direct HTTPS broadcast streams (SRG SSR, FluxFM, SomaFM) | User-selected public stations; SSRF & TLS verified |
@@ -59,7 +59,7 @@ crates/auth/          PKCE S256 OAuth 2.0, SecretString zeroing, OS keyring toke
 crates/gpu/           iGPU-preferred wgpu adapter ranking, 0 Hz RepaintPolicy, LRU TextureCache
 crates/providers/     Static ProviderRegistry (14 providers, compile-time spotify-standalone profile)
 crates/storage/       Bundled SQLite FTS5 partitioned library, playlists, settings & 24h/7d CoverCachePolicy
-crates/ui/            Shared Concept A Swiss Console AppViewModel & virtualized layouts
+crates/ui/            Shared Swiss Console AppViewModel & virtualized layouts
 benchmarks/           Frozen v2.0.0 benchmark protocol (README.md) & JSON schema (schema-v2.json)
 policy/               Machine-readable approval-registry.json & PROVIDER_COMPLIANCE.md matrix
 docs/                 Architecture, Desktop+Android Threat Model, Council, Parity, Gates, Partnership dossier
@@ -108,5 +108,17 @@ cd web && npm test
 > ZeroLog Music is an independent, MIT-licensed music player and is not affiliated with or endorsed by Spotify AB, Google LLC, YouTube, or VideoLAN. Third-party marks and content remain the property of their respective owners. Users connect their own accounts and remain subject to applicable service terms. Provider integrations may be limited or discontinued. ZeroLog Music does not host or redistribute provider music, bypass subscriptions, or interfere with advertisements. The software is provided "as is" under the MIT License.
 
 - **License:** [MIT License](LICENSE) (applies to ZeroLog-authored code only; see [`THIRD_PARTY_SERVICES.md`](THIRD_PARTY_SERVICES.md) and [`LEGAL.md`](LEGAL.md)).
-- **Privacy & Terms:** [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md) — zero ZeroLog telemetry; third-party services apply their own policies.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+- **Privacy & Terms:** [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md) (zero ZeroLog telemetry; third-party services apply their own policies).
 - **Compliance & Security Contact:** `info@zerolog.ch`
+
+## Related ZeroLog Projects
+
+ZeroLog Music is part of [ZeroLog Public Good](https://zerolog.ch/public-good). Related public repositories from [ZerologCH](https://github.com/ZerologCH):
+
+- [zerolog-migrate](https://github.com/ZerologCH/zerolog-migrate) (MIT) - Offline WebAssembly VMware ESXi-to-Proxmox VE migration planner and local Rust runner.
+- [zal](https://github.com/ZerologCH/zal) (BSL 1.1 source-available, converts to Apache 2.0 after 4 years) - Statically typed agent workflow language, IR, VM, and Cranelift backend.
+- [monitoring-converter](https://github.com/ZerologCH/monitoring-converter) (MIT) - Local-first Rust/WASM monitoring and alerting converter across 11 platforms.
+- [proxy-converter](https://github.com/ZerologCH/proxy-converter) (MIT) - Local-first Rust/WASM reverse proxy and Kubernetes Ingress/Gateway API converter across 12 platforms.
+- [pipeline-converter](https://github.com/ZerologCH/pipeline-converter) (MIT) - Local-first Rust/WASM CI/CD pipeline converter across 12 platforms.
+- [policy-converter](https://github.com/ZerologCH/policy-converter) (MIT) - Local-first Rust/WASM Windows GPO to Intune and PowerShell DSC converter.
